@@ -1,0 +1,317 @@
+from __future__ import annotations
+
+import argparse
+import json
+import time
+import uuid
+
+from .config import load_settings
+from .credentials import (
+    delete_minimax_key,
+    delete_seedream_key,
+    delete_youtube_key,
+    save_minimax_key,
+    save_seedream_key,
+    save_youtube_key,
+)
+from .models import Candidate, LicenseStatus
+from .presets import creator_presets
+from .radar import HotTopicRadar, TrendRadarAdapter
+from .readiness import RuntimeReadiness
+from .service import TransferService
+from .tasks import TaskExecutor, TaskQueue, Worker
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="transfer-hub")
+    parser.add_argument("--config", default="config.toml")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("init")
+    commands.add_parser("status")
+    commands.add_parser("readiness")
+    commands.add_parser("list-creators")
+    commands.add_parser("list-creator-presets")
+    commands.add_parser("seed-creator-presets")
+    candidates = commands.add_parser("list-candidates")
+    candidates.add_argument("--state")
+
+    creator = commands.add_parser("add-creator")
+    creator.add_argument("--name", required=True)
+    creator.add_argument("--url", required=True)
+    creator.add_argument("--channel-id", default="")
+    creator.add_argument("--topics", default="")
+    creator.add_argument(
+        "--license-status",
+        choices=[status.value for status in LicenseStatus],
+        default=LicenseStatus.UNKNOWN.value,
+    )
+    creator.add_argument("--authorization-ref", default="")
+
+    commands.add_parser("discover-followed")
+    commands.add_parser("dedupe-all")
+    creator_dedupe = commands.add_parser("dedupe-creator")
+    creator_dedupe.add_argument("creator_id")
+    candidate_dedupe = commands.add_parser("dedupe-candidate")
+    candidate_dedupe.add_argument("candidate_id")
+    commands.add_parser("list-dedupe-checks")
+    topic = commands.add_parser("discover-topic")
+    topic.add_argument("topic")
+
+    ingest = commands.add_parser("ingest")
+    ingest.add_argument("--source-id", required=True)
+    ingest.add_argument("--url", required=True)
+    ingest.add_argument("--creator-name", required=True)
+    ingest.add_argument("--creator-id", default="")
+    ingest.add_argument("--title", required=True)
+    ingest.add_argument("--topic", required=True)
+    ingest.add_argument("--published-at", required=True)
+    ingest.add_argument("--duration", type=int, default=0)
+    ingest.add_argument("--views", type=int, default=0)
+    ingest.add_argument("--likes", type=int, default=0)
+    ingest.add_argument("--comments", type=int, default=0)
+    ingest.add_argument("--thumbnail-url", default="")
+    ingest.add_argument(
+        "--license-status",
+        choices=[status.value for status in LicenseStatus],
+        default=LicenseStatus.UNKNOWN.value,
+    )
+    ingest.add_argument("--authorization-ref", default="")
+
+    for name in ("prepare", "approve"):
+        action = commands.add_parser(name)
+        action.add_argument("candidate_id")
+        if name == "prepare":
+            action.add_argument("--intro")
+            action.add_argument("--cover-prompt")
+            action.add_argument("--cover-reference")
+    cover = commands.add_parser("generate-cover")
+    cover.add_argument("candidate_id")
+    cover.add_argument("--prompt")
+    cover.add_argument("--reference")
+    enrich = commands.add_parser("enrich")
+    enrich.add_argument("candidate_id")
+    commands.add_parser("minimax-status")
+    commands.add_parser("minimax-probe")
+    commands.add_parser("minimax-save-key")
+    commands.add_parser("minimax-delete-key")
+    commands.add_parser("seedream-save-key")
+    commands.add_parser("seedream-delete-key")
+    commands.add_parser("youtube-status")
+    commands.add_parser("youtube-probe")
+    commands.add_parser("youtube-save-key")
+    commands.add_parser("youtube-delete-key")
+    localize = commands.add_parser("localize")
+    localize.add_argument("candidate_id")
+    localize.add_argument("--execute", action="store_true")
+    publish = commands.add_parser("publish")
+    publish.add_argument("candidate_id")
+    publish.add_argument("--execute", action="store_true")
+    publish.add_argument("--schedule")
+    outcome = commands.add_parser("record-outcome")
+    outcome.add_argument("candidate_id")
+    outcome.add_argument("--views", type=int, required=True)
+    outcome.add_argument("--likes", type=int, required=True)
+    outcome.add_argument("--comments", type=int, required=True)
+    bind = commands.add_parser("bind-publication")
+    bind.add_argument("candidate_id")
+    bind.add_argument("--bvid", required=True)
+    bind.add_argument("--published-at")
+    commands.add_parser("monitor-once")
+    commands.add_parser("train")
+    jobs = commands.add_parser("list-jobs")
+    jobs.add_argument("--status")
+    radar_job = commands.add_parser("enqueue-radar")
+    radar_job.add_argument("--topics", default="")
+    radar_job.add_argument("--limit", type=int, default=100)
+    preprocess_job = commands.add_parser("enqueue-preprocess")
+    preprocess_job.add_argument("candidate_id")
+    preprocess_job.add_argument("--skip-dedupe", action="store_true")
+    commands.add_parser("enqueue-discover-followed")
+    discover_job = commands.add_parser("enqueue-discover-topic")
+    discover_job.add_argument("topic")
+    commands.add_parser("enqueue-dedupe")
+    worker_parser = commands.add_parser("worker")
+    worker_parser.add_argument("--once", action="store_true")
+    worker_parser.add_argument("--poll-seconds", type=float, default=2)
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    service = TransferService(load_settings(args.config))
+    service.initialize()
+    radar = HotTopicRadar(
+        service.store,
+        TrendRadarAdapter(
+            service.settings.root, service.settings.trendradar_database_glob
+        ),
+    )
+    queue = TaskQueue(service.store)
+    command = args.command
+    if command == "init":
+        result = {"ok": True, "database": str(service.settings.database)}
+    elif command == "status":
+        result = service.status()
+    elif command == "readiness":
+        result = RuntimeReadiness(service.settings).inspect(
+            radar.provider.status(), service.audio_tts_status()
+        )
+    elif command == "list-creators":
+        result = service.store.list_creators(enabled_only=False)
+    elif command == "list-creator-presets":
+        result = creator_presets()
+    elif command == "seed-creator-presets":
+        result = service.seed_creator_presets()
+    elif command == "list-candidates":
+        result = service.store.list_candidates(args.state)
+    elif command == "add-creator":
+        result = service.add_creator(
+            args.name,
+            args.url,
+            args.channel_id,
+            [item.strip() for item in args.topics.split(",") if item.strip()],
+            args.license_status,
+            args.authorization_ref,
+        )
+    elif command == "discover-followed":
+        result = service.discover_followed()
+    elif command == "dedupe-all":
+        result = service.dedupe_all()
+    elif command == "dedupe-creator":
+        result = service.check_creator_duplicate(args.creator_id)
+    elif command == "dedupe-candidate":
+        result = service.check_candidate_duplicate(args.candidate_id)
+    elif command == "list-dedupe-checks":
+        result = service.store.list_dedupe_checks()
+    elif command == "discover-topic":
+        result = service.discover_topic(args.topic)
+    elif command == "ingest":
+        candidate = Candidate(
+            id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"youtube:{args.source_id}")),
+            source_id=args.source_id,
+            source_url=args.url,
+            creator_id=args.creator_id or args.creator_name,
+            creator_name=args.creator_name,
+            title=args.title,
+            topic=args.topic,
+            published_at=args.published_at,
+            duration_seconds=args.duration,
+            views=args.views,
+            likes=args.likes,
+            comments=args.comments,
+            thumbnail_url=args.thumbnail_url,
+            license_status=LicenseStatus(args.license_status),
+            authorization_ref=args.authorization_ref,
+        )
+        result = {"candidate": candidate.to_dict(), "prediction": service.ingest(candidate)}
+    elif command == "prepare":
+        result = service.prepare(
+            args.candidate_id,
+            args.intro,
+            args.cover_prompt,
+            args.cover_reference,
+        )
+    elif command == "generate-cover":
+        result = service.generate_cover(
+            args.candidate_id,
+            prompt=args.prompt,
+            reference_image=args.reference,
+        )
+    elif command == "enrich":
+        result = service.enrich_candidate(args.candidate_id)
+    elif command == "minimax-status":
+        result = service.minimax_status()
+    elif command == "minimax-probe":
+        result = service.probe_minimax()
+    elif command == "minimax-save-key":
+        result = save_minimax_key(
+            service.settings.minimax_region,
+            service.settings.minimax_credential_product,
+        )
+    elif command == "minimax-delete-key":
+        result = delete_minimax_key(
+            service.settings.minimax_region,
+            service.settings.minimax_credential_product,
+        )
+    elif command == "seedream-save-key":
+        result = save_seedream_key()
+    elif command == "seedream-delete-key":
+        result = delete_seedream_key()
+    elif command == "youtube-status":
+        result = service.youtube_status()
+    elif command == "youtube-probe":
+        result = service.probe_youtube()
+    elif command == "youtube-save-key":
+        result = save_youtube_key()
+    elif command == "youtube-delete-key":
+        result = delete_youtube_key()
+    elif command == "approve":
+        result = service.approve(args.candidate_id)
+    elif command == "localize":
+        result = service.localize(args.candidate_id, dry_run=not args.execute)
+    elif command == "publish":
+        result = service.publish(
+            args.candidate_id, execute=args.execute, schedule=args.schedule
+        )
+    elif command == "record-outcome":
+        result = service.record_outcome(
+            args.candidate_id, args.views, args.likes, args.comments
+        )
+    elif command == "bind-publication":
+        result = service.bind_publication(
+            args.candidate_id, args.bvid, args.published_at
+        )
+    elif command == "monitor-once":
+        result = service.monitor_once()
+    elif command == "train":
+        result = service.train()
+    elif command == "list-jobs":
+        result = service.store.list_jobs(args.status)
+    elif command == "enqueue-radar":
+        topics = [item.strip() for item in args.topics.split(",") if item.strip()]
+        result = queue.enqueue(
+            "radar.scan",
+            {
+                "topics": topics or service.settings.radar_default_topics,
+                "limit": args.limit,
+            },
+        )
+    elif command == "enqueue-preprocess":
+        result = queue.enqueue(
+            "candidate.preprocess",
+            {
+                "candidate_id": args.candidate_id,
+                "require_dedupe": not args.skip_dedupe,
+            },
+        )
+    elif command == "enqueue-discover-followed":
+        result = queue.enqueue("discovery.followed", {})
+    elif command == "enqueue-discover-topic":
+        result = queue.enqueue("discovery.topic", {"topic": args.topic})
+    elif command == "enqueue-dedupe":
+        result = queue.enqueue("dedupe.all", {})
+    elif command == "worker":
+        runner = Worker(
+            service.store,
+            TaskExecutor(service, radar),
+            lease_seconds=service.settings.worker_lease_seconds,
+        )
+        if args.once:
+            result = runner.run_once()
+        else:
+            try:
+                while True:
+                    current = runner.run_once()
+                    if current.get("claimed"):
+                        print(json.dumps(current, ensure_ascii=False))
+                    else:
+                        time.sleep(max(0.2, min(args.poll_seconds, 30)))
+            except KeyboardInterrupt:
+                result = {"stopped": True, "worker_id": runner.worker_id}
+    else:
+        raise AssertionError(command)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()

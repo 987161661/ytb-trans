@@ -1,0 +1,102 @@
+from pathlib import Path
+
+from transfer_hub.config import Settings
+from transfer_hub.readiness import RuntimeReadiness
+
+
+def test_readiness_never_exposes_credentials(tmp_path: Path) -> None:
+    secret = "secret-value-that-must-not-leak"
+    settings = Settings(
+        root=tmp_path,
+        database=tmp_path / "data" / "transfer.db",
+        work_dir=tmp_path / "work",
+        model_path=tmp_path / "model.json",
+        youtube_api_key=secret,
+        minimax_enabled=True,
+        minimax_api_key=secret,
+        minimax_model="MiniMax-M3",
+    )
+    settings.database.parent.mkdir()
+
+    result = RuntimeReadiness(settings).inspect({"available": False})
+
+    assert secret not in str(result)
+    checks = {check["name"]: check for check in result["checks"]}
+    assert checks["youtube_api"]["status"] == "ready"
+    assert checks["minimax_m3"]["status"] == "ready"
+
+
+def test_live_publish_requires_binary_flag_and_account(tmp_path: Path) -> None:
+    social = tmp_path / "components" / "social-auto-upload"
+    social.mkdir(parents=True)
+    (social / "sau_cli.py").write_text("", encoding="utf-8")
+    krillin = tmp_path / "krillin.exe"
+    krillin.write_text("", encoding="utf-8")
+    database = tmp_path / "data" / "transfer.db"
+    database.parent.mkdir()
+    settings = Settings(
+        root=tmp_path,
+        database=database,
+        work_dir=tmp_path / "work",
+        model_path=tmp_path / "model.json",
+        youtube_api_key="configured",
+        minimax_enabled=True,
+        minimax_api_key="configured",
+        krillin_executable=krillin,
+        social_repo=social,
+        publish_enabled=False,
+    )
+
+    result = RuntimeReadiness(settings).inspect({"available": True, "source": "fixture"})
+
+    assert result["live_publish_ready"] is False
+    checks = {check["name"]: check for check in result["checks"]}
+    assert checks["social_auto_upload"]["status"] == "degraded"
+    assert checks["bilibili_account"]["status"] == "blocked"
+    assert checks["trend_radar"]["status"] == "ready"
+
+
+def test_ai_cover_is_a_live_publish_blocker_without_seedream_key(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        root=tmp_path,
+        database=tmp_path / "data" / "transfer.db",
+        work_dir=tmp_path / "work",
+        model_path=tmp_path / "model.json",
+        cover_ai_enabled=True,
+        minimax_enabled=True,
+        minimax_api_key="configured",
+        cover_seedream_api_key="",
+    )
+    settings.database.parent.mkdir()
+
+    result = RuntimeReadiness(settings).inspect({})
+
+    checks = {check["name"]: check for check in result["checks"]}
+    assert checks["cover_generation"]["status"] == "blocked"
+    assert result["live_publish_ready"] is False
+
+
+def test_minimax_tts_readiness_reuses_configured_token_plan_key(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "data" / "transfer.db"
+    database.parent.mkdir()
+    settings = Settings(
+        root=tmp_path,
+        database=database,
+        work_dir=tmp_path / "work",
+        model_path=tmp_path / "model.json",
+        minimax_enabled=True,
+        minimax_api_key="configured-secret",
+        tts_provider="minimax-tts",
+    )
+
+    result = RuntimeReadiness(settings).inspect(
+        audio_tts_status={"available": True, "model_available": True}
+    )
+
+    checks = {check["name"]: check for check in result["checks"]}
+    assert checks["minimax_tts"]["status"] == "ready"
+    assert "configured-secret" not in str(result)

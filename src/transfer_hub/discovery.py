@@ -1,0 +1,345 @@
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+import uuid
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+import httpx
+
+from .models import Candidate, Creator, LicenseStatus
+
+
+class YouTubeDiscovery:
+    API_ROOT = "https://www.googleapis.com/youtube/v3"
+
+    def __init__(
+        self,
+        api_key: str,
+        region: str,
+        language: str,
+        max_results: int = 25,
+        lookback_days: int = 30,
+    ):
+        self.api_key = api_key
+        self.region = region
+        self.language = language
+        self.max_results = max_results
+        self.lookback_days = max(1, lookback_days)
+
+    def discover_creator(self, creator: dict[str, Any]) -> list[Candidate]:
+        if creator.get("channel_id") and self.api_key:
+            try:
+                items = self._search(channel_id=creator["channel_id"], query="")
+                return self._to_candidates(items, creator=creator, topic="followed")
+            except RuntimeError:
+                pass
+        return self._discover_with_ytdlp(creator)
+
+    def discover_topic(self, topic: str) -> list[Candidate]:
+        if self.api_key:
+            try:
+                items = self._search(query=topic)
+                return self._to_candidates(items, creator=None, topic=topic)
+            except RuntimeError:
+                pass
+        return self._discover_topic_with_ytdlp(topic)
+
+    def search_creators(self, query: str, limit: int = 8) -> list[dict[str, Any]]:
+        normalized = query.strip()
+        if not normalized:
+            raise ValueError("YouTube creator search query is required")
+        limit = max(1, min(limit, 20))
+        if self.api_key and not normalized.startswith(("http://", "https://")):
+            try:
+                payload = self._get_json(
+                    "search",
+                    {
+                        "part": "snippet",
+                        "type": "channel",
+                        "q": normalized,
+                        "maxResults": limit,
+                        "regionCode": self.region,
+                        "relevanceLanguage": self.language,
+                        "key": self.api_key,
+                    },
+                )
+                results = []
+                for item in payload.get("items", []):
+                    channel_id = item.get("id", {}).get("channelId", "")
+                    snippet = item.get("snippet") or {}
+                    if not channel_id:
+                        continue
+                    results.append(
+                        {
+                            "name": snippet.get("channelTitle") or snippet.get("title") or "",
+                            "channel_id": channel_id,
+                            "source_url": f"https://www.youtube.com/channel/{channel_id}/videos",
+                            "thumbnail_url": (
+                                snippet.get("thumbnails", {}).get("high", {}).get("url", "")
+                            ),
+                            "description": snippet.get("description", ""),
+                            "provider": "youtube_data_api",
+                        }
+                    )
+                if results:
+                    return results
+            except RuntimeError:
+                pass
+        return self._search_creators_with_ytdlp(normalized, limit)
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "configured": bool(self.api_key),
+            "key_hint": f"••••{self.api_key[-4:]}" if self.api_key else "not configured",
+            "region": self.region,
+            "language": self.language,
+        }
+
+    def probe(self) -> dict[str, Any]:
+        if not self.api_key:
+            raise RuntimeError("YOUTUBE_DATA_API_KEY is not configured")
+        payload = self._get_json(
+            "channels",
+            {
+                "part": "id",
+                "id": "UCYO_jab_esuFRV4b17AJtAw",
+                "key": self.api_key,
+            },
+        )
+        verified = bool(payload.get("items"))
+        if not verified:
+            raise RuntimeError("YouTube API returned no channel for the probe")
+        return {**self.status(), "api_verified": True}
+
+    def _search(self, query: str, channel_id: str = "") -> list[dict[str, Any]]:
+        params: dict[str, Any] = {
+            "part": "snippet",
+            "type": "video",
+            "order": "date" if channel_id else "viewCount",
+            "maxResults": self.max_results,
+            "regionCode": self.region,
+            "relevanceLanguage": self.language,
+            "key": self.api_key,
+        }
+        if query:
+            params["q"] = query
+        params["publishedAfter"] = (
+            datetime.now(timezone.utc) - timedelta(days=self.lookback_days)
+        ).isoformat().replace("+00:00", "Z")
+        if channel_id:
+            params["channelId"] = channel_id
+        search = self._get_json("search", params)
+        ids = [item["id"]["videoId"] for item in search.get("items", [])]
+        if not ids:
+            return []
+        details = self._get_json(
+            "videos",
+            {"part": "snippet,statistics,contentDetails", "id": ",".join(ids), "key": self.api_key},
+        )
+        return details.get("items", [])
+
+    def _get_json(self, endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
+        url = f"{self.API_ROOT}/{endpoint}"
+        for attempt in range(2):
+            try:
+                response = httpx.get(url, params=params, timeout=30)
+                payload = response.json()
+                if response.is_success:
+                    return payload
+                message = (payload.get("error") or {}).get("message", "")
+                if response.status_code >= 500 and attempt == 0:
+                    time.sleep(0.35)
+                    continue
+                raise RuntimeError(
+                    f"YouTube API HTTP {response.status_code}: "
+                    f"{message or 'request rejected'}"
+                )
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                if attempt == 0:
+                    time.sleep(0.35)
+                    continue
+                raise RuntimeError(
+                    f"YouTube API network error: {type(exc).__name__}"
+                ) from exc
+            except json.JSONDecodeError as exc:
+                raise RuntimeError("YouTube API returned a non-JSON response") from exc
+        raise RuntimeError("YouTube API request ended without a response")
+
+    def _to_candidates(
+        self, items: list[dict[str, Any]], creator: dict[str, Any] | None, topic: str
+    ) -> list[Candidate]:
+        candidates: list[Candidate] = []
+        for item in items:
+            snippet, stats = item["snippet"], item.get("statistics", {})
+            channel_id = snippet.get("channelId", "")
+            source_id = item["id"]
+            known_creator = creator or {}
+            candidates.append(
+                Candidate(
+                    id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"youtube:{source_id}")),
+                    source_id=source_id,
+                    source_url=f"https://www.youtube.com/watch?v={source_id}",
+                    creator_id=known_creator.get("id", channel_id),
+                    creator_name=known_creator.get("name", snippet.get("channelTitle", "")),
+                    title=snippet.get("title", ""),
+                    topic=topic,
+                    published_at=snippet.get("publishedAt", ""),
+                    views=int(stats.get("viewCount", 0)),
+                    likes=int(stats.get("likeCount", 0)),
+                    comments=int(stats.get("commentCount", 0)),
+                    thumbnail_url=snippet.get("thumbnails", {}).get("high", {}).get("url", ""),
+                    license_status=LicenseStatus(known_creator.get("license_status", "unknown")),
+                    authorization_ref=known_creator.get("authorization_ref", ""),
+                    metadata={
+                        "channel_id": channel_id,
+                        "discovery": "youtube_data_api",
+                        "source_description": snippet.get("description", ""),
+                    },
+                )
+            )
+        return candidates
+
+    def _discover_with_ytdlp(self, creator: dict[str, Any]) -> list[Candidate]:
+        executable = shutil.which("yt-dlp")
+        command = [
+            *([executable] if executable else [sys.executable, "-m", "yt_dlp"]),
+            "--flat-playlist",
+            "--playlist-end",
+            str(self.max_results),
+            "--dump-single-json",
+            creator["source_url"],
+        ]
+        result = subprocess.run(command, capture_output=True, text=True, check=True, timeout=120)
+        payload = json.loads(result.stdout)
+        output: list[Candidate] = []
+        for item in payload.get("entries", []):
+            source_id = item.get("id", "")
+            if not source_id:
+                continue
+            output.append(
+                Candidate(
+                    id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"youtube:{source_id}")),
+                    source_id=source_id,
+                    source_url=item.get("url") or f"https://www.youtube.com/watch?v={source_id}",
+                    creator_id=creator["id"],
+                    creator_name=creator["name"],
+                    title=item.get("title", ""),
+                    topic=(creator.get("topics") or ["followed"])[0],
+                    published_at=item.get("timestamp")
+                    and datetime.fromtimestamp(item["timestamp"], timezone.utc).isoformat()
+                    or "",
+                    duration_seconds=int(item.get("duration") or 0),
+                    views=int(item.get("view_count") or 0),
+                    thumbnail_url=item.get("thumbnail") or "",
+                    license_status=LicenseStatus(creator.get("license_status", "unknown")),
+                    authorization_ref=creator.get("authorization_ref", ""),
+                    metadata={"discovery": "yt-dlp-flat-playlist"},
+                )
+            )
+        return output
+
+    def _discover_topic_with_ytdlp(self, topic: str) -> list[Candidate]:
+        executable = shutil.which("yt-dlp")
+        command = [
+            *([executable] if executable else [sys.executable, "-m", "yt_dlp"]),
+            "--flat-playlist",
+            "--playlist-end",
+            str(self.max_results),
+            "--dump-single-json",
+            f"ytsearch{self.max_results}:{topic}",
+        ]
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=True, timeout=120
+        )
+        payload = json.loads(result.stdout)
+        output: list[Candidate] = []
+        for item in payload.get("entries", []):
+            source_id = item.get("id", "")
+            if not source_id:
+                continue
+            thumbnails = item.get("thumbnails") or []
+            thumbnail = item.get("thumbnail") or (
+                thumbnails[-1].get("url", "") if thumbnails else ""
+            )
+            channel_id = item.get("channel_id") or item.get("uploader_id") or ""
+            output.append(
+                Candidate(
+                    id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"youtube:{source_id}")),
+                    source_id=source_id,
+                    source_url=item.get("url")
+                    or f"https://www.youtube.com/watch?v={source_id}",
+                    creator_id=channel_id,
+                    creator_name=item.get("channel") or item.get("uploader") or "",
+                    title=item.get("title", ""),
+                    topic=topic,
+                    published_at=item.get("timestamp")
+                    and datetime.fromtimestamp(
+                        item["timestamp"], timezone.utc
+                    ).isoformat()
+                    or "",
+                    duration_seconds=int(item.get("duration") or 0),
+                    views=int(item.get("view_count") or 0),
+                    thumbnail_url=thumbnail,
+                    license_status=LicenseStatus.UNKNOWN,
+                    metadata={
+                        "channel_id": channel_id,
+                        "discovery": "yt-dlp-search-fallback",
+                        "api_fallback": True,
+                    },
+                )
+            )
+        return output
+
+    def _search_creators_with_ytdlp(
+        self, query: str, limit: int
+    ) -> list[dict[str, Any]]:
+        executable = shutil.which("yt-dlp")
+        target = query if query.startswith(("http://", "https://")) else f"ytsearch{limit}:{query}"
+        command = [
+            *([executable] if executable else [sys.executable, "-m", "yt_dlp"]),
+            "--flat-playlist",
+            "--playlist-end",
+            str(limit),
+            "--dump-single-json",
+            target,
+        ]
+        result = subprocess.run(
+            command, capture_output=True, text=True, check=True, timeout=120
+        )
+        payload = json.loads(result.stdout)
+        entries = payload.get("entries") or [payload]
+        unique: dict[str, dict[str, Any]] = {}
+        for item in entries:
+            channel_id = item.get("channel_id") or item.get("uploader_id") or ""
+            name = item.get("channel") or item.get("uploader") or payload.get("channel") or ""
+            channel_url = (
+                item.get("channel_url")
+                or item.get("uploader_url")
+                or payload.get("channel_url")
+                or query
+            )
+            if not channel_id and not channel_url:
+                continue
+            key = channel_id or channel_url
+            thumbnails = item.get("thumbnails") or []
+            unique.setdefault(
+                key,
+                {
+                    "name": name or channel_id or "YouTube Creator",
+                    "channel_id": channel_id,
+                    "source_url": channel_url.rstrip("/") + "/videos"
+                    if channel_url and not channel_url.rstrip("/").endswith("/videos")
+                    else channel_url,
+                    "thumbnail_url": thumbnails[-1].get("url", "") if thumbnails else "",
+                    "description": "",
+                    "provider": "yt-dlp",
+                },
+            )
+        return list(unique.values())[:limit]

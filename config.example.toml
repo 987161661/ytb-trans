@@ -1,0 +1,118 @@
+[app]
+database = "data/transfer_hub.db"
+work_dir = "work"
+model_path = "data/models/engagement_mlp.json"
+publish_enabled = false
+unattended_mode = false
+embedded_worker = false
+prediction_min_samples = 20
+prediction_success_smape = 0.30
+
+[network]
+# Optional local HTTPS proxy used by thumbnail download and Seedream generation.
+https_proxy = ""
+
+[youtube]
+# 使用 YouTube Data API 做主题热门雷达；不要提交真实密钥。
+api_key_env = "YOUTUBE_DATA_API_KEY"
+region_code = "US"
+relevance_language = "zh-Hans"
+max_results = 25
+
+[youtube_radar]
+# 直接检索符合方向的 YouTube 热门视频；TrendRadar 仅保留为可选灵感源。
+categories = ["biology documentary", "physics explainer", "mathematics visualization", "artificial intelligence"]
+lookback_days = 30
+per_source_limit = 5
+
+[dedupe]
+timeout_seconds = 20
+max_results = 20
+
+[radar]
+# TrendRadar 作为独立 GPL-3.0 组件运行，主控只读取其 SQLite 输出。
+database_glob = "components/TrendRadar/output/news/**/*.db"
+topics = ["生物", "物理", "数学", "人工智能", "AI"]
+max_items = 100
+
+[tasks]
+lease_seconds = 900
+
+[minimax]
+# 中国区使用 cn，国际区使用 global；不要用同一密钥盲试两个区域。
+enabled = false
+region = "cn"
+credential_product = "token_plan"
+api_key_env = "MINIMAX_API_KEY"
+model = "MiniMax-M3"
+timeout_seconds = 60
+# 封面视觉分析使用 MiniMax Token Plan 官方 understand_image MCP。
+vision_command = "uvx"
+vision_package = "minimax-coding-plan-mcp"
+vision_timeout_seconds = 120
+
+[krillinai]
+repo_dir = "components/KrillinAI"
+executable = "components/KrillinAI/build/krillinai-cli.exe"
+origin_language = "en"
+target_language = "zh_cn"
+tts_provider = "minimax-tts"
+tts_voice = "male-qn-qingse"
+
+[minimax_tts]
+# 复用 [minimax] 对应区域和保存在系统凭据库中的 Token Plan Key。
+model = "speech-2.8-hd"
+voice_id = "male-qn-qingse"
+speed = 1.0
+volume = 1.0
+pitch = 0
+timeout_seconds = 120
+# Semantic-chunk dubbing v1: subtitle cues stay unchanged, while adjacent
+# sentences are synthesized in one request for continuous delivery.
+emotion = ""
+pronunciations = []
+chunk_min_seconds = 6.0
+chunk_target_seconds = 14.0
+chunk_max_seconds = 22.0
+chunk_gap_ms = 800
+chunk_max_chars = 120
+tempo_min = 0.92
+tempo_max = 1.08
+boundary_fade_ms = 40
+
+[audio_separator]
+# Fixed production stage: remove English narration while preserving BGM/SFX.
+enabled = true
+python = ".venv-audio-separator/Scripts/python.exe"
+script = "scripts/audio_separator_smoke.py"
+model_dir = "work/audio_separator_models"
+preset = "instrumental_clean"
+timeout_seconds = 21600
+background_volume = 1.0
+voice_volume = 1.0
+
+[social_auto_upload]
+repo_dir = "components/social-auto-upload"
+python = ".venv/Scripts/python.exe"
+account = "creator"
+bilibili_tid = 201
+upload_line = "cnbd"
+upload_limit = 1
+tags = ["知识", "科普", "翻译"]
+
+[cover]
+width = 1920
+height = 1080
+brand = "知识译站"
+accent = "#00A1D6"
+# Seedream 5.0 Pro 只从环境变量读取密钥，不要把真实 Key 写进本文件。
+ai_enabled = false
+api_key_env = "ARK_API_KEY"
+# 中国火山方舟：cn-beijing + doubao-*；BytePlus 国际区：
+# ap-southeast-1/eu-west-1 + dola-*。
+region = "cn-beijing"
+model = "doubao-seedream-5-0-pro-260628"
+# Lite 建议使用 "2K"；Pro 也支持 "1K"/"2K"。
+request_size = "2K"
+timeout_seconds = 180
+watermark = false

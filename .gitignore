@@ -1,0 +1,16 @@
+.venv/
+.venv-*/
+.hf-home/
+.test-tmp/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+data/
+work/
+*.log
+components/**/.venv/
+config.toml
+components/social-auto-upload-main.zip
+components/KrillinAI/build/
+components/social-auto-upload/.venv/

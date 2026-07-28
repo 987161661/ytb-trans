@@ -1,0 +1,247 @@
+from __future__ import annotations
+
+import threading
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from transfer_hub.storage import Store
+from transfer_hub.tasks import TaskExecutor, TaskQueue, Worker
+
+
+class _SlowExecutor:
+    def __init__(self, delay: float = 1.2):
+        self.delay = delay
+
+    def execute(self, job):
+        time.sleep(self.delay)
+        return {"job_id": job["id"], "ok": True}
+
+
+class _BlockingExecutor:
+    def __init__(self):
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def execute(self, job):
+        self.started.set()
+        self.release.wait(timeout=5)
+        return {"ok": True}
+
+
+class _ProductionService:
+    def __init__(self, store, published=False):
+        self.store = store
+        self.published = published
+
+    def run_production(self, candidate_id, *, execute_publish=None, stage_callback=None):
+        stage_callback(
+            "subtitle_full_context",
+            "started",
+            {"candidate_id": candidate_id},
+        )
+        stage_callback(
+            "subtitle_full_context",
+            "succeeded",
+            {"candidate_id": candidate_id},
+        )
+        return {"candidate_id": candidate_id, "published": self.published}
+
+
+class _UnusedRadar:
+    pass
+
+
+class TaskHardeningTest(unittest.TestCase):
+    def make_store(self, directory: str) -> Store:
+        store = Store(Path(directory) / "test.sqlite3")
+        store.initialize()
+        return store
+
+    def test_concurrent_claim_is_atomic(self) -> None:
+        with TemporaryDirectory() as directory:
+            store = self.make_store(directory)
+            job = TaskQueue(store).enqueue("monitor.once", {})
+            barrier = threading.Barrier(3)
+            claimed = []
+
+            def claim(worker_id: str) -> None:
+                barrier.wait()
+                now = datetime.now(timezone.utc)
+                claimed.append(
+                    store.claim_job(
+                        worker_id,
+                        now.isoformat(),
+                        (now + timedelta(seconds=30)).isoformat(),
+                    )
+                )
+
+            threads = [
+                threading.Thread(target=claim, args=(f"worker-{index}",))
+                for index in range(2)
+            ]
+            for thread in threads:
+                thread.start()
+            barrier.wait()
+            for thread in threads:
+                thread.join()
+
+            winners = [item for item in claimed if item is not None]
+            self.assertEqual(len(winners), 1)
+            self.assertEqual(winners[0]["id"], job["id"])
+            self.assertEqual(store.get_job(job["id"])["attempts"], 1)
+
+    def test_worker_heartbeat_keeps_long_job_owned(self) -> None:
+        with TemporaryDirectory() as directory:
+            store = self.make_store(directory)
+            job = TaskQueue(store).enqueue("monitor.once", {})
+            result = Worker(
+                store,
+                _SlowExecutor(),
+                worker_id="slow-worker",
+                lease_seconds=1,
+            ).run_once()
+
+            self.assertEqual(result["job"]["status"], "succeeded")
+            receipt = store.job_receipt(job["id"])
+            self.assertGreaterEqual(receipt["summary"]["heartbeats"], 2)
+            self.assertTrue(receipt["summary"]["terminal"])
+
+    def test_expired_last_attempt_becomes_dead(self) -> None:
+        with TemporaryDirectory() as directory:
+            store = self.make_store(directory)
+            job = TaskQueue(store).enqueue(
+                "monitor.once", {}, max_attempts=1
+            )
+            claimed_at = datetime.now(timezone.utc)
+            store.claim_job(
+                "abandoned-worker",
+                claimed_at.isoformat(),
+                (claimed_at + timedelta(seconds=30)).isoformat(),
+            )
+            old = claimed_at - timedelta(minutes=1)
+            store.renew_job_lease(
+                job["id"],
+                "abandoned-worker",
+                old.isoformat(),
+                (old + timedelta(seconds=1)).isoformat(),
+            )
+            now = datetime.now(timezone.utc)
+
+            self.assertIsNone(
+                store.claim_job(
+                    "recovery-worker",
+                    now.isoformat(),
+                    (now + timedelta(seconds=30)).isoformat(),
+                )
+            )
+            recovered = store.get_job(job["id"])
+            self.assertEqual(recovered["status"], "dead")
+            self.assertEqual(recovered["attempts"], 1)
+            self.assertIn(
+                "lease_expired_dead",
+                [event["event"] for event in store.job_events(job["id"])],
+            )
+
+    def test_running_cancel_wins_over_late_completion(self) -> None:
+        with TemporaryDirectory() as directory:
+            store = self.make_store(directory)
+            job = TaskQueue(store).enqueue("monitor.once", {})
+            executor = _BlockingExecutor()
+            worker = Worker(
+                store, executor, worker_id="cancel-worker", lease_seconds=30
+            )
+            thread = threading.Thread(target=worker.run_once)
+            thread.start()
+            self.assertTrue(executor.started.wait(timeout=2))
+
+            cancelled = store.cancel_job(job["id"])
+            self.assertEqual(cancelled["status"], "cancelled")
+            executor.release.set()
+            thread.join(timeout=3)
+
+            self.assertEqual(store.get_job(job["id"])["status"], "cancelled")
+            events = [event["event"] for event in store.job_events(job["id"])]
+            self.assertIn("completion_discarded", events)
+
+    def test_metrics_capture_queue_health(self) -> None:
+        with TemporaryDirectory() as directory:
+            store = self.make_store(directory)
+            TaskQueue(store).enqueue("monitor.once", {}, idempotency_key="ready")
+            running = TaskQueue(store).enqueue(
+                "monitor.once", {}, idempotency_key="running"
+            )
+            now = datetime.now(timezone.utc)
+            claimed = store.claim_job(
+                "metrics-worker",
+                now.isoformat(),
+                (now + timedelta(seconds=30)).isoformat(),
+            )
+
+            metrics = store.job_metrics(now.isoformat())
+            self.assertEqual(metrics["total"], 2)
+            self.assertEqual(metrics["by_status"]["running"], 1)
+            self.assertEqual(metrics["queued_ready"], 1)
+            self.assertEqual(metrics["attempts_total"], 1)
+            self.assertEqual(
+                store.job_receipt(claimed["id"])["summary"]["attempts_started"],
+                1,
+            )
+
+    def test_production_executor_persists_internal_stage_events(self) -> None:
+        with TemporaryDirectory() as directory:
+            store = self.make_store(directory)
+            job = TaskQueue(store).enqueue(
+                "candidate.production",
+                {"candidate_id": "candidate-1", "execute_publish": None},
+            )
+
+            result = TaskExecutor(
+                _ProductionService(store), _UnusedRadar()
+            ).execute(job)
+
+            self.assertFalse(result["published"])
+            stage_events = [
+                event
+                for event in store.job_events(job["id"])
+                if event["event"].startswith("stage_")
+            ]
+            self.assertEqual(
+                [event["event"] for event in stage_events],
+                ["stage_running", "stage_succeeded"],
+            )
+            self.assertEqual(
+                stage_events[0]["payload"]["stage"],
+                "subtitle_full_context",
+            )
+
+    def test_published_production_schedules_automatic_12h_feedback(self) -> None:
+        with TemporaryDirectory() as directory:
+            store = self.make_store(directory)
+            job = TaskQueue(store).enqueue(
+                "candidate.production",
+                {"candidate_id": "candidate-1", "execute_publish": None},
+            )
+            before = datetime.now(timezone.utc)
+
+            TaskExecutor(
+                _ProductionService(store, published=True), _UnusedRadar()
+            ).execute(job)
+
+            feedback = [
+                item
+                for item in store.list_jobs(limit=10)
+                if item["kind"] == "monitor.once"
+            ]
+            self.assertEqual(len(feedback), 1)
+            available = datetime.fromisoformat(feedback[0]["available_at"])
+            self.assertGreaterEqual(
+                available,
+                before + timedelta(hours=11, minutes=59),
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,24 @@
+# Upstream component revisions used when this skeleton was created.
+# Refresh deliberately and rerun the adapter contract tests after upgrades.
+
+[KrillinAI]
+repository = "https://github.com/krillinai/KrillinAI.git"
+revision = "22ee0645efbaeaefb1694769cd59eae3f06fbba8"
+path = "components/KrillinAI"
+cli_path = "components/KrillinAI/build/krillinai-cli.exe"
+cli_sha256 = "437D8AAFE883A8D4452DACD554B003A97BAA75136B9A6CE9A2B67600D26428ED"
+
+[social-auto-upload]
+repository = "https://github.com/dreammis/social-auto-upload.git"
+revision = "dde0eacb91268de2680825396eea873f8d8ddb38"
+archive_sha256 = "981FCBF7898C27F0603807D319C82C8CE0275CE9C77F63F920B08F72EC62392A"
+path = "components/social-auto-upload"
+
+[TrendRadar]
+repository = "https://github.com/sansan0/TrendRadar.git"
+version = "6.10.0"
+revision = "8ee2602"
+license = "GPL-3.0"
+path = "components/TrendRadar"
+integration = "separate-process SQLite output"
+install_status = "installed: 2026-07-26"

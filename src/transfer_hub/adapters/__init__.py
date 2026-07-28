@@ -1,0 +1,2 @@
+"""External component adapters."""
+

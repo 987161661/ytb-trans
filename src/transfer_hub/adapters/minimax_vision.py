@@ -1,0 +1,299 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+from typing import Any, Callable
+
+
+VisionTransport = Callable[[Path, str, float], str]
+
+
+class MiniMaxVisionError(RuntimeError):
+    pass
+
+
+class MiniMaxVisionClient:
+    """Calls MiniMax Token Plan's official understand_image MCP tool."""
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        region: str,
+        command: str = "uvx",
+        package: str = "minimax-coding-plan-mcp",
+        timeout_seconds: float = 120,
+        transport: VisionTransport | None = None,
+    ):
+        self.api_key = api_key.strip()
+        self.region = region
+        self.command = command
+        self.package = package
+        self.timeout_seconds = timeout_seconds
+        self.transport = transport or self._mcp_transport
+
+    def localize_cover(
+        self,
+        reference: Path,
+        candidate: dict[str, Any],
+        *,
+        additional_instruction: str | None = None,
+    ) -> dict[str, Any]:
+        if not self.api_key:
+            raise MiniMaxVisionError(
+                "MiniMax cover analysis requires MINIMAX_API_KEY"
+            )
+        if not reference.is_file():
+            raise FileNotFoundError(f"cover reference does not exist: {reference}")
+        if reference.stat().st_size > 20 * 1024 * 1024:
+            raise ValueError("MiniMax understand_image accepts images up to 20 MB")
+        prompt = self._analysis_prompt(candidate, additional_instruction)
+        raw = self.transport(reference, prompt, self.timeout_seconds)
+        try:
+            parsed = self._parse_json(raw)
+            response_format = "json"
+        except MiniMaxVisionError:
+            parsed = self._fallback_plan(raw)
+            response_format = "minimax_text"
+        detected = parsed.get("detected_text")
+        seedream_prompt = parsed.get("seedream_prompt")
+        if not isinstance(detected, list):
+            raise MiniMaxVisionError("MiniMax cover plan omitted detected_text array")
+        normalized: list[dict[str, str]] = []
+        for item in detected:
+            if not isinstance(item, dict):
+                raise MiniMaxVisionError("detected_text entries must be objects")
+            source = str(item.get("source") or "").strip()
+            chinese = str(item.get("chinese") or "").strip()
+            if not source or not chinese:
+                raise MiniMaxVisionError(
+                    "each detected_text entry requires source and chinese"
+                )
+            normalized.append({"source": source, "chinese": chinese})
+        if not isinstance(seedream_prompt, str) or len(seedream_prompt.strip()) < 30:
+            raise MiniMaxVisionError(
+                "MiniMax cover plan omitted a usable seedream_prompt"
+            )
+        final_prompt = seedream_prompt.strip()
+        missing = [
+            item["chinese"]
+            for item in normalized
+            if item["chinese"] not in final_prompt
+        ]
+        if missing:
+            quoted = "、".join(f"“{text}”" for text in missing)
+            final_prompt += f"\n必须在对应原文字位置准确写入中文：{quoted}。"
+        return {
+            "protocol": "minimax-cover-localization-v1",
+            "detected_text": normalized,
+            "seedream_prompt": final_prompt,
+            "response_format": response_format,
+            "raw_response": raw,
+        }
+
+    def status(self) -> dict[str, Any]:
+        return {
+            "configured": bool(self.api_key),
+            "region": self.region,
+            "command": self.command,
+            "package": self.package,
+        }
+
+    @staticmethod
+    def _analysis_prompt(
+        candidate: dict[str, Any], additional_instruction: str | None
+    ) -> str:
+        context = {
+            "source_title": str(candidate.get("title") or ""),
+            "topic": str(candidate.get("topic") or ""),
+            "creator": str(candidate.get("creator_name") or ""),
+        }
+        extra = (additional_instruction or "").strip()
+        return (
+            "你是视频封面本地化编辑。请仔细查看输入的原视频封面，识别其中所有可见文字、"
+            "主体、人物、构图、配色、光影、字体风格和文字位置。目标不是重新设计封面，"
+            "而是在尽量保持原图风格和视觉结构不变的前提下，把图内外语文字自然地本地化"
+            "为简体中文。\n"
+            f"视频上下文：{json.dumps(context, ensure_ascii=False)}。\n"
+            f"补充要求：{extra or '无'}。\n"
+            "请只返回严格 JSON，不要 Markdown，结构为："
+            '{"detected_text":[{"source":"原文","chinese":"忠实且适合封面的简体中文"}],'
+            '"seedream_prompt":"给图片编辑模型的完整中文指令"}。\n'
+            "seedream_prompt 必须明确要求：以输入封面为唯一参考；保持人物身份、表情、"
+            "主体、背景、构图、镜头、色彩、光影、图形元素和整体风格不变；只把识别出的"
+            "原文字替换为对应中文；中文放回原来的位置并匹配原字体的大小、粗细、颜色、"
+            "描边、阴影、倾斜和排版；删除被替换的原文字；不增加新人物、新物体、Logo、"
+            "水印、边框或额外文案。提示词中逐项写出原文到中文的替换关系。"
+        )
+
+    @staticmethod
+    def _parse_json(value: str) -> dict[str, Any]:
+        cleaned = re.sub(
+            r"^```(?:json)?\s*|\s*```$", "", value.strip(), flags=re.I
+        ).strip()
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError as exc:
+            match = re.search(r"\{[\s\S]*\}", cleaned)
+            if not match:
+                raise MiniMaxVisionError(
+                    "MiniMax image analysis returned non-JSON content"
+                ) from exc
+            try:
+                parsed = json.loads(match.group(0))
+            except json.JSONDecodeError as nested:
+                raise MiniMaxVisionError(
+                    "MiniMax image analysis returned invalid JSON"
+                ) from nested
+        if not isinstance(parsed, dict):
+            raise MiniMaxVisionError("MiniMax cover plan must be a JSON object")
+        return parsed
+
+    @staticmethod
+    def _fallback_plan(value: str) -> dict[str, Any]:
+        content = value.strip()
+        lowered = content.casefold()
+        if len(content) < 80:
+            raise MiniMaxVisionError(
+                "MiniMax image analysis returned content too short to use safely"
+            )
+        if any(
+            marker in lowered
+            for marker in (
+                "error calling tool",
+                "api request failed",
+                "unauthorized",
+                "invalid api key",
+                "internal server error",
+                "图片理解失败",
+                "调用失败",
+                "请求失败",
+            )
+        ):
+            raise MiniMaxVisionError(
+                "MiniMax image analysis returned an upstream error"
+            )
+        if not re.search(r"[\u3400-\u9fff]", content):
+            raise MiniMaxVisionError(
+                "MiniMax image analysis returned no Chinese localization guidance"
+            )
+        prompt = (
+            f"{content}\n\n"
+            "执行约束：以输入的原视频封面为唯一参考，保持人物身份与表情、主体、"
+            "背景、构图、镜头、配色、光影、图形元素和整体风格不变。只将分析中"
+            "识别出的外语文字替换为对应简体中文，中文必须放回原文字位置并匹配"
+            "原字体大小、粗细、颜色、描边、阴影、倾斜和排版；彻底删除被替换的"
+            "原文字；不增加新人物、新物体、Logo、水印、边框或额外文案。"
+        )
+        return {"detected_text": [], "seedream_prompt": prompt}
+
+    def _mcp_transport(self, image: Path, prompt: str, timeout: float) -> str:
+        host = (
+            "https://api.minimaxi.com"
+            if self.region == "cn"
+            else "https://api.minimax.io"
+        )
+        env = os.environ.copy()
+        env.update(
+            {
+                "MINIMAX_API_KEY": self.api_key,
+                "MINIMAX_API_HOST": host,
+                "MINIMAX_MCP_BASE_PATH": str(image.parent),
+                "MINIMAX_API_RESOURCE_MODE": "local",
+            }
+        )
+        messages = [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": "transfer-hub",
+                        "version": "0.3.0",
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized",
+                "params": {},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "understand_image",
+                    "arguments": {
+                        "prompt": prompt,
+                        "image_source": str(image.resolve()),
+                    },
+                },
+            },
+        ]
+        creationflags = (
+            subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        )
+        try:
+            process = subprocess.Popen(
+                [self.command, self.package, "-y"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                env=env,
+                creationflags=creationflags,
+            )
+        except OSError as exc:
+            raise MiniMaxVisionError(
+                f"failed to start MiniMax vision MCP via {self.command}: {exc}"
+            ) from exc
+        wire = "".join(
+            json.dumps(message, ensure_ascii=False) + "\n" for message in messages
+        )
+        try:
+            stdout, stderr = process.communicate(wire, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            process.kill()
+            process.communicate()
+            raise MiniMaxVisionError(
+                f"MiniMax image analysis timed out after {timeout:g}s"
+            ) from exc
+        response: dict[str, Any] | None = None
+        for line in stdout.splitlines():
+            try:
+                message = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if message.get("id") == 2:
+                response = message
+        if response is None:
+            detail = stderr.strip()[-1000:]
+            raise MiniMaxVisionError(
+                f"MiniMax vision MCP returned no tool result: {detail}"
+            )
+        if response.get("error"):
+            raise MiniMaxVisionError(
+                f"MiniMax understand_image failed: {response['error']}"
+            )
+        result = response.get("result") or {}
+        if result.get("isError"):
+            raise MiniMaxVisionError(
+                f"MiniMax understand_image failed: {result.get('content')}"
+            )
+        texts = [
+            str(item.get("text") or "")
+            for item in result.get("content") or []
+            if isinstance(item, dict) and item.get("type") == "text"
+        ]
+        content = "\n".join(text for text in texts if text).strip()
+        if not content:
+            raise MiniMaxVisionError("MiniMax understand_image returned no text")
+        return content

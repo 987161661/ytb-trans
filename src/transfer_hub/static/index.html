@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>译界观测台</title>
+  <link rel="stylesheet" href="/assets/app.css?v=19">
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="#overview" aria-label="返回总览">
+        <span class="brand-mark">Y↗B</span>
+        <span><b>译界观测台</b><small>TRANSFER OBSERVATORY</small></span>
+      </a>
+      <nav aria-label="主导航">
+        <a class="active" href="#overview" data-page-link="overview"><span>总</span>运行总览</a>
+        <a href="#pipeline-monitor" data-page-link="pipeline-monitor"><span>链</span>链路监控</a>
+        <a href="#radar" data-page-link="radar"><span>雷</span>视频雷达</a>
+        <a href="#creators" data-page-link="creators"><span>人</span>博主管理</a>
+        <a href="#candidates" data-page-link="candidates"><span>片</span>候选预加工</a>
+        <a href="#jobs" data-page-link="jobs"><span>队</span>任务控制</a>
+        <a href="#readiness" data-page-link="readiness"><span>检</span>运行依赖</a>
+        <a href="#settings" data-page-link="settings"><span>账</span>账号配置</a>
+      </nav>
+      <div class="side-foot">
+        <span id="system-dot" class="status-dot"></span>
+        <span id="system-copy">连接主控中</span>
+        <small>发布始终需要授权与人工批准</small>
+      </div>
+    </aside>
+
+    <main>
+      <header class="topbar">
+        <div>
+          <p class="eyebrow" id="page-kicker">CONTROL ROOM</p>
+          <h1 id="page-title">运行总览</h1>
+          <p id="page-description" class="page-description">从热点到成片，掌握当前系统脉搏。</p>
+        </div>
+        <div class="header-actions">
+          <button class="button ghost" id="refresh-button">刷新观测</button>
+          <button class="button primary" data-action="worker">执行下一任务</button>
+        </div>
+      </header>
+
+      <div id="page-alert" class="page-alert" role="alert" hidden>
+        <div>
+          <strong id="page-alert-title">数据同步中断</strong>
+          <span id="page-alert-copy"></span>
+        </div>
+        <button class="button small" id="alert-retry" type="button">重新连接</button>
+      </div>
+
+      <section class="section module-page overview-page active" id="overview" data-page="overview" aria-labelledby="page-title">
+        <div class="overview-status">
+          <div>
+            <p class="eyebrow">LIVE SNAPSHOT</p>
+            <h2>今日控制面</h2>
+          </div>
+          <span class="mono" id="last-updated">SYNC —</span>
+        </div>
+        <div class="metric-strip" id="metrics" aria-label="核心指标"></div>
+        <div class="overview-flow" aria-label="内容生产流程">
+          <div class="flow-rail" aria-hidden="true"><i></i></div>
+          <a href="#radar" data-page-jump="radar"><span>01</span><b>发现</b><small>雷达与博主</small></a>
+          <a href="#candidates" data-page-jump="candidates"><span>02</span><b>筛选</b><small>去重与预测</small></a>
+          <a href="#candidates" data-page-jump="candidates"><span>03</span><b>生产</b><small>字幕与配音</small></a>
+          <a href="#jobs" data-page-jump="jobs"><span>04</span><b>执行</b><small>租约任务</small></a>
+          <a href="#pipeline-monitor" data-page-jump="pipeline-monitor"><span>05</span><b>追踪</b><small>证据与回执</small></a>
+        </div>
+        <div class="overview-guidance">
+          <strong>发布门禁</strong>
+          <p>真实投稿必须同时具备合法授权、授权证明、人工批准和发布开关。</p>
+          <a href="#settings" data-page-jump="settings">检查发布账号 →</a>
+        </div>
+      </section>
+
+      <section class="section module-page pipeline-section" id="pipeline-monitor" data-page="pipeline-monitor">
+        <div class="section-head compact">
+          <div>
+            <p class="eyebrow">PRODUCTION SIGNAL TOPOLOGY</p>
+            <h2>生产信号拓扑</h2>
+            <p>跟随当前任务穿过真实生产路径；节点显示处理状态，连接线显示信号正在传递。</p>
+          </div>
+          <div class="pipeline-summary">
+            <span id="pipeline-mark" class="clearance-mark">同步中</span>
+            <span id="pipeline-copy">正在建立链路快照</span>
+          </div>
+        </div>
+
+        <div class="pipeline-live-strip" aria-live="polite">
+          <div class="pipeline-focus-summary">
+            <span class="live-signal-dot" aria-hidden="true"></span>
+            <div class="pipeline-focus-copy">
+              <b id="pipeline-focus-title">等待生产事件</b>
+              <small id="pipeline-live-id" class="mono">Candidate — · Run —</small>
+            </div>
+          </div>
+          <span id="pipeline-live-stage" class="pipeline-live-stage">IDLE</span>
+          <p id="pipeline-live-copy">下一项任务进入队列后，信号会在拓扑中开始流动。</p>
+          <time id="pipeline-live-time" class="mono">—</time>
+        </div>
+
+        <div class="pipeline-workbench">
+          <div class="pipeline-topology-frame">
+            <svg id="pipeline-edge-layer" class="pipeline-edge-layer" aria-hidden="true">
+              <defs>
+                <marker id="topology-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto">
+                  <path d="M 0 0 L 8 4 L 0 8 z"></path>
+                </marker>
+                <marker id="topology-arrow-live" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto">
+                  <path d="M 0 0 L 8 4 L 0 8 z"></path>
+                </marker>
+                <marker id="topology-arrow-fault" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto">
+                  <path d="M 0 0 L 8 4 L 0 8 z"></path>
+                </marker>
+              </defs>
+              <g id="pipeline-edge-paths"></g>
+            </svg>
+            <div class="topology-coordinate">
+              <span>DISCOVER</span><span>PACKAGE</span><span>LOCALIZE</span><span>RELEASE & LOOP</span>
+            </div>
+            <div id="pipeline-stages" class="pipeline-stages" aria-label="端到端生产拓扑">
+              <div class="empty-state">等待链路快照。</div>
+            </div>
+            <div id="pipeline-project-legend" class="pipeline-project-legend" aria-label="视频项目颜色" hidden></div>
+            <div class="topology-legend" aria-label="链路状态图例">
+              <span><i class="legend-running"></i>当前节点</span>
+              <span><i class="legend-ready"></i>已有证据</span>
+              <span><i class="legend-blocked"></i>故障或阻断</span>
+              <span><i class="legend-unwired"></i>未接通</span>
+            </div>
+          </div>
+
+          <aside class="pipeline-inspector">
+            <article id="fault-panel" class="fault-panel">
+              <p class="eyebrow">STAGE INSPECTOR</p>
+              <h3>等待链路快照</h3>
+              <p>选择拓扑节点查看阶段证据。</p>
+            </article>
+            <section class="trace-console">
+            <header>
+              <div>
+                <p class="eyebrow">RECENT SIGNALS</p>
+                <h3>最近事件</h3>
+              </div>
+              <div class="trace-actions">
+                <button class="filter active" type="button" data-pipeline-stage="all">全部节点</button>
+                <button class="filter" type="button" data-pipeline-events-scope="all">查看全部历史</button>
+              </div>
+            </header>
+            <div id="pipeline-events" class="pipeline-events">
+              <div class="empty-state">尚无运行事件。</div>
+            </div>
+            </section>
+          </aside>
+        </div>
+      </section>
+
+      <section class="section module-page readiness-section" id="readiness" data-page="readiness">
+        <div class="section-head compact">
+          <div>
+            <p class="eyebrow">LAUNCH CLEARANCE</p>
+            <h2>运行依赖</h2>
+            <p>发布链路所需的凭据、命令与组件。阻断项不会影响后台其余区域加载。</p>
+          </div>
+          <div class="readiness-summary">
+            <span id="readiness-mark" class="clearance-mark">检查中</span>
+            <span id="readiness-copy">正在核对运行环境</span>
+          </div>
+        </div>
+        <div id="readiness-grid" class="readiness-grid" aria-live="polite">
+          <div class="empty-state">等待依赖检查结果。</div>
+        </div>
+      </section>
+
+      <section class="section module-page" id="radar" data-page="radar">
+        <div class="section-head">
+          <div>
+            <p class="eyebrow">YOUTUBE VIDEO RADAR</p>
+            <h2>YouTube 高价值视频雷达</h2>
+            <p>同时扫描固定关注博主的新视频和指定热门品类，并逐条检查 B 站是否已有同源搬运。</p>
+          </div>
+          <form class="inline-form radar-form" id="youtube-radar-form">
+            <label>
+              <span>YouTube 热门品类，用逗号分隔</span>
+              <input id="youtube-categories" value="biology documentary,physics explainer,mathematics visualization,artificial intelligence">
+            </label>
+            <div class="radar-switches">
+              <label><input id="include-followed" type="checkbox" checked> 扫描关注博主</label>
+              <label><input id="radar-dedupe" type="checkbox" checked> 自动执行 B 站去重</label>
+            </div>
+            <button class="button primary" type="submit">扫描 YouTube 视频</button>
+          </form>
+        </div>
+        <div id="radar-status" class="provider-banner">两路视频源：关注博主 + 热门品类。TrendRadar 仅保留为可选灵感组件。</div>
+        <div id="radar-grid" class="radar-grid empty-state">等待第一批 YouTube 视频候选。</div>
+      </section>
+
+      <section class="section module-page creator-section" id="creators" data-page="creators">
+        <div class="section-head compact">
+          <div>
+            <p class="eyebrow">CREATOR WATCHLIST</p>
+            <h2>关注博主管理</h2>
+            <p>查看雷达固定扫描的频道，或搜索 YouTube 后一键加入观察清单。</p>
+          </div>
+          <span id="creator-count" class="clearance-mark">0 ENABLED</span>
+        </div>
+        <div id="creator-list" class="creator-list empty-state">正在读取关注博主清单。</div>
+        <div class="creator-workbench">
+          <article class="creator-search-panel">
+            <form id="creator-search-form">
+              <label>
+                <span>搜索博主名称或粘贴频道链接</span>
+                <div class="search-control">
+                  <input id="creator-search-query" placeholder="例如：Kurzgesagt 或 https://youtube.com/@kurzgesagt">
+                  <button class="button primary" type="submit">搜索 YouTube</button>
+                </div>
+              </label>
+            </form>
+            <div id="creator-search-results" class="creator-search-results empty-state">
+              输入博主名或频道链接，搜索结果会显示在这里。
+            </div>
+          </article>
+          <article class="creator-manual-panel">
+            <p class="eyebrow">MANUAL ENTRY</p>
+            <h3>手动添加频道</h3>
+            <form id="creator-add-form">
+              <label><span>博主名称</span><input id="creator-add-name" required placeholder="频道显示名称"></label>
+              <label><span>频道链接</span><input id="creator-add-url" required placeholder="https://www.youtube.com/@channel/videos"></label>
+              <label><span>频道 ID（可选）</span><input id="creator-add-channel-id" placeholder="UC…"></label>
+              <label><span>关注主题，用逗号分隔</span><input id="creator-add-topics" placeholder="物理, 科普"></label>
+              <button class="button ghost" type="submit">加入关注清单</button>
+            </form>
+          </article>
+        </div>
+      </section>
+
+      <section class="section module-page" id="candidates" data-page="candidates">
+        <div class="section-head compact">
+          <div>
+            <p class="eyebrow">SELECTION & PREPROCESS</p>
+            <h2>候选预加工区</h2>
+          </div>
+          <div class="button-row">
+            <button class="button ghost" data-action="discover">抓取关注博主</button>
+            <button class="button ghost" data-action="dedupe">批量去重</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>候选</th><th>来源</th><th>状态</th><th>12h 预测</th><th>智能产物</th><th></th></tr></thead>
+            <tbody id="candidate-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="section module-page" id="jobs" data-page="jobs">
+        <div class="section-head compact">
+          <div>
+            <p class="eyebrow">LEASED EXECUTION</p>
+            <h2>任务控制台</h2>
+          </div>
+          <div class="job-toolbar">
+            <div class="job-filters" role="group" aria-label="任务状态筛选">
+              <button class="filter active" type="button" data-job-filter="all">全部</button>
+              <button class="filter" type="button" data-job-filter="active">待执行</button>
+              <button class="filter" type="button" data-job-filter="failed">需处理</button>
+            </div>
+            <p class="queue-note">幂等 · 租约回收 · 指数退避 · 死信审计</p>
+          </div>
+        </div>
+        <div id="job-list" class="job-list empty-state">任务队列为空。</div>
+      </section>
+
+      <section class="section module-page" id="settings" data-page="settings">
+        <div class="section-head compact">
+          <div>
+            <p class="eyebrow">LOCAL ACCOUNT VAULT</p>
+            <h2>B 站账号鉴权</h2>
+            <p>使用哔哩哔哩手机客户端扫码登录。Cookie 只保存到本机 social-auto-upload 组件目录。</p>
+          </div>
+          <span id="bilibili-auth-mark" class="clearance-mark">检查中</span>
+        </div>
+        <div class="auth-layout">
+          <article class="auth-card">
+            <div>
+              <small>发布账号</small>
+              <h3 id="bilibili-account">creator</h3>
+              <p id="bilibili-auth-copy">正在检查本机会话。</p>
+            </div>
+            <button class="button primary" id="bilibili-auth-start" type="button">生成登录二维码</button>
+          </article>
+          <article class="qr-card" id="bilibili-qr-card" hidden>
+            <img id="bilibili-qr" alt="B 站扫码登录二维码">
+            <div>
+              <strong>请在 3 分钟内扫码</strong>
+              <p>打开哔哩哔哩 App → 扫一扫 → 在手机上确认。</p>
+            </div>
+          </article>
+        </div>
+        <div id="publisher-status" class="publisher-status">
+          <div><small>投稿运行时</small><strong id="publisher-runtime">检查中</strong></div>
+          <div><small>转载声明</small><strong>YouTube 原链接 · copyright=2</strong></div>
+          <div><small>默认分区</small><strong id="publisher-tid">—</strong></div>
+          <div><small>真实发布</small><strong id="publisher-switch">关闭</strong></div>
+          <div><small>运行模式</small><strong id="unattended-switch">人工门禁</strong></div>
+          <button class="button small ghost" id="publisher-probe" type="button">检测发布组件</button>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="drawer-scrim" class="drawer-scrim" hidden></div>
+  <aside id="job-drawer" class="job-drawer" aria-labelledby="drawer-title" aria-hidden="true">
+    <header class="drawer-head">
+      <div>
+        <p class="eyebrow">EXECUTION RECEIPT</p>
+        <h2 id="drawer-title">任务详情</h2>
+      </div>
+      <button class="icon-button" id="drawer-close" type="button" aria-label="关闭任务详情">×</button>
+    </header>
+    <div id="drawer-content" class="drawer-content">
+      <div class="empty-state">选择一条任务查看执行证据。</div>
+    </div>
+  </aside>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/assets/app.js?v=20" defer></script>
+</body>
+</html>
