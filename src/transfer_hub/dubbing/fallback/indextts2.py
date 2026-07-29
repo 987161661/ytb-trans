@@ -95,10 +95,21 @@ class IndexTTS2Provider:
             "response_format": "wav",
             "emotion": self._emotion(request.emotion),
             "emotion_strength": self._emotion_strength(request.emotion),
-            "speed": min(max(float(request.speed), 0.8), 1.2),
+            # The installed IndexTTS2 release rejects `speed` as an unused
+            # generation kwarg when it differs from 1.0. Timing is corrected
+            # later by the provider-neutral scheduler/post-tempo stage.
+            "speed": 1.0,
         }
         response = self.client.post("/v1/audio/speech", json=payload)
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            detail = response.text.strip()[:1000]
+            raise RuntimeError(
+                "IndexTTS2 gateway rejected "
+                f"{request.utterance_id} with HTTP {response.status_code}: "
+                f"{detail or '<empty response>'}"
+            ) from exc
         content = response.content
         if (
             len(content) < 44
@@ -125,6 +136,9 @@ class IndexTTS2Provider:
             "bytes": len(content),
             "source_audio_uploaded": False,
             "synthetic_reference_verified": True,
+            "requested_speed": float(request.speed),
+            "applied_speed": 1.0,
+            "speed_control": "provider-neutral-post-tempo",
             "tail_padding": tail_padding,
             "output": str(output),
         }

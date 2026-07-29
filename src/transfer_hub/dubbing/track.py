@@ -12,6 +12,7 @@ import numpy as np
 from ..config import Settings
 from .contracts import (
     ScheduledUtterance,
+    SourceAudioDisposition,
     SourceAudioAnalysis,
     SynthesisResult,
 )
@@ -61,6 +62,7 @@ class TrackAssembler:
         video_duration_ms: int,
         source_audio: Path | None = None,
         source_analysis: SourceAudioAnalysis | None = None,
+        preserved_source_spans: Sequence[SourceAudioDisposition] = (),
     ) -> dict[str, Any]:
         if not self.ffmpeg:
             raise FileNotFoundError("ffmpeg is required for elastic dubbing")
@@ -98,6 +100,38 @@ class TrackAssembler:
             )
         event_count = 0
         skipped_english_events = 0
+        preserved_span_count = 0
+        preserved_duration_ms = 0
+        if preserved_source_spans and (
+            source_audio is None or not source_audio.is_file()
+        ):
+            raise FileNotFoundError(
+                "source audio is required to preserve untranslated vocal spans"
+            )
+        for index, span in enumerate(preserved_source_spans, start=1):
+            if span.action != "preserve" or span.end_ms <= span.start_ms:
+                continue
+            assert source_audio is not None
+            span_path = (
+                normalized_dir / f"source-preserved-{index:04d}.wav"
+            )
+            self._extract_event(
+                source_audio,
+                span_path,
+                span.start_ms,
+                span.end_ms,
+            )
+            frames = self._read_pcm(span_path)
+            start_sample = round(span.start_ms * self.SAMPLE_RATE / 1000)
+            end_sample = min(start_sample + len(frames), total_samples)
+            if end_sample > start_sample:
+                mix[start_sample:end_sample] += frames[
+                    : end_sample - start_sample
+                ].astype(np.int32)
+                preserved_span_count += 1
+                preserved_duration_ms += round(
+                    (end_sample - start_sample) * 1000 / self.SAMPLE_RATE
+                )
         if (
             source_audio is not None
             and source_analysis is not None
@@ -143,6 +177,8 @@ class TrackAssembler:
             "segments": len(placements),
             "source_events_reinserted": event_count,
             "source_events_skipped_english": skipped_english_events,
+            "preserved_source_spans": preserved_span_count,
+            "preserved_source_duration_ms": preserved_duration_ms,
             "voice_peak_before_limiter": peak_before,
             "voice_limiter_gain": voice_gain,
             "placements": placements,

@@ -69,6 +69,7 @@ credential_product = "token_plan"
 api_key_env = "MINIMAX_API_KEY"
 model = "MiniMax-M3"
 timeout_seconds = 60
+max_transient_attempts = 6
 # 封面视觉分析使用 MiniMax Token Plan 官方 understand_image MCP。
 vision_command = "uvx"
 vision_package = "minimax-coding-plan-mcp"
@@ -177,3 +178,25 @@ timeout_seconds = 180
 watermark = false
 # 留空时 Seedream 直连；如需代理，请在这里单独配置。
 https_proxy = ""
+
+[localization]
+# 新任务默认使用的端到端本地化引擎。活动任务会冻结引擎、版本和配置指纹。
+default_engine = "native"
+native_profile = "native-production"
+quality_gate_version = "localization-quality-v1"
+
+[youdub]
+# YouDub 保持独立虚拟环境；机器桥接复用其现有 .env、SQLite 和 Cookie。
+repo_dir = "components/YouDub-webui"
+python = "components/YouDub-webui/.venv/Scripts/python.exe"
+machine_script = "scripts/youdub-machine-interface.py"
+profile = "default"
+timeout_seconds = 21600
+translate_concurrency = 4
+
+[acceptance]
+# 最终无人值守验收：每个引擎两个成片，最多尝试八个授权候选。
+per_engine = 2
+max_attempts = 8
+max_duration_seconds = 300
+seed = "transfer-hub-modular-v1"

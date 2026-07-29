@@ -8,15 +8,17 @@ import pytest
 
 from transfer_hub.config import Settings
 from transfer_hub.dubbing import (
+    PROTOCOL,
     SourceAudioAnalysis,
     SourceTurn,
+    SubtitleCue,
     SynthesisResult,
 )
 from transfer_hub.dubbing.pipeline import (
     DubbingPipelineV2,
     ProviderSynthesisError,
 )
-from transfer_hub.dubbing.core import DubbingTimingError
+from transfer_hub.dubbing.core import DubbingScriptBuilder, DubbingTimingError
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -120,13 +122,27 @@ class FakeAnalyzer:
 
 
 class FakeAssembler:
+    def __init__(self):
+        self.preserved_source_spans = ()
+
     def video_duration_ms(self, _video):
         return 5000
 
-    def assemble_voice_track(self, scheduled, artifacts, output, **_kwargs):
+    def assemble_voice_track(self, scheduled, artifacts, output, **kwargs):
         assert len(scheduled) == len(artifacts)
+        self.preserved_source_spans = kwargs.get(
+            "preserved_source_spans", ()
+        )
         _write_wav(output, 5.0)
-        return {"duration_ms": 5000, "segments": len(scheduled)}
+        return {
+            "duration_ms": 5000,
+            "segments": len(scheduled),
+            "preserved_source_spans": len(self.preserved_source_spans),
+            "preserved_source_duration_ms": sum(
+                item.end_ms - item.start_ms
+                for item in self.preserved_source_spans
+            ),
+        }
 
     def mux(self, _video, _voice, _background, output, **_kwargs):
         output.write_bytes(b"video-with-v2-audio")
@@ -202,6 +218,57 @@ def test_pipeline_excludes_audited_music_and_orphan_tail_cues_from_tts(
     assert {
         item["mode"] for item in script["cue_reconciliations"]
     } >= {"non_speech_event", "orphan_tail_caption"}
+
+
+def test_pipeline_preserves_analyzed_vocals_outside_localized_dialogue(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    subtitle = tmp_path / "target.srt"
+    _subtitle(subtitle, [(1000, 3000, "需要本地化的对白。")])
+    source = tmp_path / "speech.wav"
+    video = tmp_path / "video.mp4"
+    _write_wav(source, 5.0)
+    video.write_bytes(b"video")
+    analysis = SourceAudioAnalysis(
+        model_versions={"diarization": "sortformer"},
+        turns=(
+            SourceTurn("performer", 0, 1000),
+            SourceTurn("narrator", 1000, 3000),
+            SourceTurn("performer", 3000, 5000),
+        ),
+    )
+    assembler = FakeAssembler()
+    pipeline = DubbingPipelineV2(
+        settings,
+        primary_provider=FakeProvider("minimax-speech-2.8"),
+        fallback_provider=FakeProvider("indextts2"),
+        analyzer=FakeAnalyzer(analysis),
+        assembler=assembler,
+    )
+    workdir = tmp_path / "localization"
+
+    receipt = pipeline.run(
+        subtitle,
+        video,
+        source,
+        workdir,
+        background_audio=None,
+        creator_id="creator",
+    )
+
+    assert [
+        (item.start_ms, item.end_ms)
+        for item in assembler.preserved_source_spans
+    ] == [(0, 1000), (3000, 5000)]
+    assert receipt["source_content_plan"]["preserved_duration_ms"] == 3000
+    plan = json.loads(
+        (workdir / "source_content_plan.json").read_text(encoding="utf-8")
+    )
+    assert plan["unassigned_vocal_duration_ms"] == 0
+    assert [
+        item["action"] for item in plan["dispositions"]
+    ] == ["preserve", "translate", "preserve"]
 
 
 def test_midrun_primary_failure_requires_a_new_whole_video_fallback_run(
@@ -304,6 +371,203 @@ def test_midrun_primary_failure_requires_a_new_whole_video_fallback_run(
     )
 
 
+def test_transient_primary_preflight_does_not_route_to_fallback(
+    tmp_path: Path,
+) -> None:
+    class TransientPreflightProvider(FakeProvider):
+        def preflight(self, _voice_ids):
+            return {
+                "available": False,
+                "retryable": True,
+                "provider": self.provider_name,
+                "error": "MiniMax TTS network error: ConnectError",
+            }
+
+    settings = _settings(tmp_path)
+    subtitle = tmp_path / "target.srt"
+    _subtitle(subtitle, [(0, 2000, "主提供方应在网络恢复后重试。")])
+    source = tmp_path / "speech.wav"
+    background = tmp_path / "background.wav"
+    video = tmp_path / "video.mp4"
+    _write_wav(source, 2.0)
+    _write_wav(background, 5.0)
+    video.write_bytes(b"video")
+    fallback = FakeProvider("indextts2")
+    workdir = tmp_path / "localization"
+    pipeline = DubbingPipelineV2(
+        settings,
+        primary_provider=TransientPreflightProvider(
+            "minimax-speech-2.8"
+        ),
+        fallback_provider=fallback,
+        analyzer=FakeAnalyzer(
+            SourceAudioAnalysis(
+                model_versions={"diarization": "sortformer"},
+                turns=(SourceTurn("speaker_a", 0, 2000),),
+            )
+        ),
+        assembler=FakeAssembler(),
+    )
+
+    with pytest.raises(
+        ProviderSynthesisError,
+        match="preflight is temporarily unavailable",
+    ):
+        pipeline.run(
+            subtitle,
+            video,
+            source,
+            workdir,
+            background_audio=background,
+            creator_id="creator-1",
+        )
+
+    assert fallback.calls == []
+    interrupted = json.loads(
+        (workdir / "dubbing_run_receipt.json").read_text(encoding="utf-8")
+    )
+    assert interrupted["fallback_required"] is False
+    assert interrupted["retryable"] is True
+
+
+@pytest.mark.parametrize(
+    "stored_version",
+    [None, "semantic-segmentation-v0"],
+    ids=["missing", "mismatched"],
+)
+def test_fallback_resume_rejects_stale_semantic_segmentation(
+    tmp_path: Path,
+    stored_version: str | None,
+) -> None:
+    settings = _settings(tmp_path)
+    workdir = tmp_path / "localization"
+    workdir.mkdir()
+    cues = [SubtitleCue(1, 0, 2_000, "必须保留完整语义。")]
+    analysis = SourceAudioAnalysis(
+        model_versions={"diarization": "sortformer"},
+        turns=(SourceTurn("speaker_a", 0, 2_000),),
+    )
+    script = DubbingScriptBuilder().build(
+        cues,
+        analysis,
+        {
+            "speaker_a": {
+                "role": "host",
+                "cloud_voice_id": "voice-a",
+                "local_voice_ref": "a.wav",
+            }
+        },
+    )
+    payload = script.to_dict()
+    if stored_version is None:
+        payload.pop("semantic_segmentation_version")
+    else:
+        payload["semantic_segmentation_version"] = stored_version
+    (workdir / "dubbing_script.json").write_text(
+        json.dumps(payload, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (workdir / "speaker_cast.json").write_text("{}", encoding="utf-8")
+    pipeline = DubbingPipelineV2(
+        settings,
+        primary_provider=FakeProvider("minimax-speech-2.8"),
+        fallback_provider=FakeProvider("indextts2"),
+        analyzer=FakeAnalyzer(analysis),
+        assembler=FakeAssembler(),
+    )
+
+    with pytest.raises(RuntimeError, match="frozen input"):
+        pipeline._load_resume_script(workdir, cues)
+
+
+def test_transient_primary_network_failure_retries_primary_before_fallback(
+    tmp_path: Path,
+) -> None:
+    pipeline = DubbingPipelineV2(
+        _settings(tmp_path),
+        primary_provider=FakeProvider("minimax-speech-2.8"),
+        fallback_provider=FakeProvider("indextts2"),
+        analyzer=FakeAnalyzer(
+            SourceAudioAnalysis(
+                model_versions={},
+                turns=(SourceTurn("speaker_a", 0, 2_000),),
+            )
+        ),
+        assembler=FakeAssembler(),
+    )
+    workdir = tmp_path / "localization"
+    workdir.mkdir()
+    (workdir / "dubbing_run_receipt.json").write_text(
+        json.dumps(
+            {
+                "status": "interrupted",
+                "protocol": PROTOCOL,
+                "fallback_required": True,
+                "provider": "minimax-speech-2.8",
+                "runs": [
+                    {
+                        "first_error": (
+                            "RuntimeError: MiniMax TTS network error: ConnectError"
+                        )
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert pipeline._fallback_resume_receipt(workdir) is None
+
+
+def test_local_validation_503_retries_primary_instead_of_routing_fallback(
+    tmp_path: Path,
+) -> None:
+    class UnavailableValidationAnalyzer(FakeAnalyzer):
+        def validate_speech(self, _audio_path, _expected_text):
+            raise RuntimeError(
+                "503 Service Unavailable from local speech validation"
+            )
+
+    settings = _settings(tmp_path)
+    subtitle = tmp_path / "target.srt"
+    _subtitle(subtitle, [(0, 2000, "本地校验服务恢复后应重试。")])
+    source = tmp_path / "speech.wav"
+    video = tmp_path / "video.mp4"
+    _write_wav(source, 2.0)
+    video.write_bytes(b"video")
+    workdir = tmp_path / "localization"
+    pipeline = DubbingPipelineV2(
+        settings,
+        primary_provider=FakeProvider("minimax-speech-2.8"),
+        fallback_provider=FakeProvider("indextts2"),
+        analyzer=UnavailableValidationAnalyzer(
+            SourceAudioAnalysis(
+                model_versions={"diarization": "sortformer"},
+                turns=(SourceTurn("speaker_a", 0, 2000),),
+            )
+        ),
+        assembler=FakeAssembler(),
+    )
+
+    with pytest.raises(ProviderSynthesisError, match="503 Service"):
+        pipeline.run(
+            subtitle,
+            video,
+            source,
+            workdir,
+            background_audio=None,
+            creator_id="creator",
+        )
+
+    interrupted = json.loads(
+        (workdir / "dubbing_run_receipt.json").read_text(encoding="utf-8")
+    )
+    assert interrupted["fallback_required"] is False
+    assert interrupted["retryable"] is True
+    assert interrupted["fallback_policy"] == "retry-primary-preflight"
+    assert pipeline._fallback_resume_receipt(workdir) is None
+
+
 def test_validation_failure_splits_once_without_changing_text(
     tmp_path: Path,
 ) -> None:
@@ -353,6 +617,79 @@ def test_validation_failure_splits_once_without_changing_text(
     assert "".join(item["expected_text"] for item in validation["segments"]) == (
         "第一句。第二句。"
     )
+    assert result["retry_count"] == 1
+
+
+def test_failed_split_child_is_resynthesized_once_without_lowering_quality(
+    tmp_path: Path,
+) -> None:
+    class OneFlakyChildAnalyzer(FakeAnalyzer):
+        def __init__(self, analysis: SourceAudioAnalysis) -> None:
+            super().__init__(analysis)
+            self.calls_by_text: dict[str, int] = {}
+
+        def validate_speech(self, _audio_path, expected_text):
+            call = self.calls_by_text.get(expected_text, 0) + 1
+            self.calls_by_text[expected_text] = call
+            is_parent = "。" in expected_text[:-1]
+            is_first_child_first_attempt = (
+                expected_text.startswith("第一句") and call == 1
+            )
+            transcript = (
+                expected_text[:-2] + expected_text[-1:]
+                if is_parent or is_first_child_first_attempt
+                else expected_text
+            )
+            return {
+                "transcript": transcript,
+                "words": [
+                    {"text": transcript, "start_ms": 0, "end_ms": 400}
+                ],
+                "audio_duration_ms": 500,
+                "clipped": False,
+                "long_silence_ms": 0,
+            }
+
+    settings = _settings(tmp_path)
+    subtitle = tmp_path / "target.srt"
+    text = "第一句足够长用于校验。第二句也足够长用于校验。"
+    _subtitle(subtitle, [(0, 3000, text)])
+    source = tmp_path / "speech.wav"
+    background = tmp_path / "background.wav"
+    video = tmp_path / "video.mp4"
+    _write_wav(source, 3.0)
+    _write_wav(background, 5.0)
+    video.write_bytes(b"video")
+    provider = FakeProvider("minimax-speech-2.8")
+    workdir = tmp_path / "localization"
+    pipeline = DubbingPipelineV2(
+        settings,
+        primary_provider=provider,
+        fallback_provider=FakeProvider("indextts2"),
+        analyzer=OneFlakyChildAnalyzer(
+            SourceAudioAnalysis(
+                model_versions={"diarization": "sortformer"},
+                turns=(SourceTurn("speaker_a", 0, 3000),),
+            )
+        ),
+        assembler=FakeAssembler(),
+    )
+
+    result = pipeline.run(
+        subtitle,
+        video,
+        source,
+        workdir,
+        background_audio=background,
+        creator_id="creator-1",
+    )
+
+    assert provider.calls == [
+        text,
+        "第一句足够长用于校验。",
+        "第二句也足够长用于校验。",
+        "第一句足够长用于校验。",
+    ]
     assert result["retry_count"] == 1
 
 

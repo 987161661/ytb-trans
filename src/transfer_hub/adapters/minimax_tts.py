@@ -28,6 +28,10 @@ VOICE_ENDPOINTS = {
 }
 
 
+class MiniMaxTTSTransientError(RuntimeError):
+    pass
+
+
 def tts_endpoint_for(region: str) -> str:
     try:
         return TTS_ENDPOINTS[region.casefold()]
@@ -91,7 +95,7 @@ class MiniMaxTTSAdapter:
         body = self._post_json(
             self.voice_endpoint,
             {"voice_type": "system"},
-            attempts=2,
+            attempts=self.settings.minimax_max_transient_attempts,
         )
         voices = tuple(
             str(item.get("voice_id"))
@@ -112,9 +116,18 @@ class MiniMaxTTSAdapter:
             }
         try:
             available = self.available_system_voices()
+        except MiniMaxTTSTransientError as exc:
+            return {
+                "available": False,
+                "retryable": True,
+                "provider": self.provider_name,
+                "model": self.model_name,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
         except (httpx.HTTPError, RuntimeError, ValueError) as exc:
             return {
                 "available": False,
+                "retryable": False,
                 "provider": self.provider_name,
                 "model": self.model_name,
                 "error": f"{type(exc).__name__}: {exc}",
@@ -186,7 +199,11 @@ class MiniMaxTTSAdapter:
             payload["pronunciation_dict"] = {
                 "tone": self.settings.minimax_tts_pronunciations
             }
-        body = self._post_json(self.endpoint, payload, attempts=3)
+        body = self._post_json(
+            self.endpoint,
+            payload,
+            attempts=self.settings.minimax_max_transient_attempts,
+        )
         encoded = (body.get("data") or {}).get("audio")
         if not isinstance(encoded, str) or not encoded:
             raise RuntimeError("MiniMax TTS response has no audio data")
@@ -251,18 +268,31 @@ class MiniMaxTTSAdapter:
                     message = str(
                         base_resp.get("status_msg") or "provider error"
                     )
-                    if "rate limit" in message.casefold() and attempt + 1 < attempts:
-                        time.sleep(5 * (attempt + 1))
-                        continue
+                    if "rate limit" in message.casefold():
+                        if attempt + 1 < attempts:
+                            time.sleep(5 * (attempt + 1))
+                            continue
+                        raise MiniMaxTTSTransientError(
+                            f"MiniMax TTS provider error: {message}"
+                        )
                     raise RuntimeError(
                         f"MiniMax TTS provider error: {message}"
                     )
                 return body
             except httpx.HTTPStatusError as exc:
-                last_error = RuntimeError(
+                error_type = (
+                    MiniMaxTTSTransientError
+                    if exc.response.status_code == 429
+                    or exc.response.status_code >= 500
+                    else RuntimeError
+                )
+                last_error = error_type(
                     f"MiniMax TTS HTTP {exc.response.status_code}: request rejected"
                 )
-                if exc.response.status_code == 429 and attempt + 1 < attempts:
+                if (
+                    exc.response.status_code == 429
+                    or exc.response.status_code >= 500
+                ) and attempt + 1 < attempts:
                     retry_after = exc.response.headers.get("Retry-After")
                     delay = self._retry_after_seconds(
                         retry_after,
@@ -272,7 +302,7 @@ class MiniMaxTTSAdapter:
                     continue
                 raise last_error from exc
             except httpx.HTTPError as exc:
-                last_error = RuntimeError(
+                last_error = MiniMaxTTSTransientError(
                     f"MiniMax TTS network error: {type(exc).__name__}"
                 )
                 if attempt + 1 < attempts:

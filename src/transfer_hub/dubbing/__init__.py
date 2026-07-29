@@ -1,11 +1,14 @@
 from .contracts import (
     PROTOCOL,
     QUALITY_GATE_VERSION,
+    SOURCE_CONTENT_PLAN_VERSION,
     CueReconciliation,
     DubbingScript,
     DubbingUtterance,
     ScheduledUtterance,
     SourceAudioAnalysis,
+    SourceAudioDisposition,
+    SourceContentPlan,
     SourceEvent,
     SourceTurn,
     SpeechValidation,
@@ -15,6 +18,7 @@ from .contracts import (
     TTSProvider,
     normalize_spoken_text,
 )
+from .content import build_source_content_plan
 from .core import (
     DubbingScheduler,
     DubbingScriptBuilder,
@@ -27,6 +31,7 @@ from .core import (
 __all__ = [
     "PROTOCOL",
     "QUALITY_GATE_VERSION",
+    "SOURCE_CONTENT_PLAN_VERSION",
     "CueReconciliation",
     "DubbingScheduler",
     "DubbingScript",
@@ -35,6 +40,8 @@ __all__ = [
     "DubbingUtterance",
     "ScheduledUtterance",
     "SourceAudioAnalysis",
+    "SourceAudioDisposition",
+    "SourceContentPlan",
     "SourceEvent",
     "SourceTurn",
     "SpeechValidation",
@@ -45,5 +52,6 @@ __all__ = [
     "TTSProvider",
     "VoiceCaster",
     "normalize_spoken_text",
+    "build_source_content_plan",
     "split_once_at_punctuation",
 ]

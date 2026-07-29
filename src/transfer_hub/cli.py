@@ -6,6 +6,7 @@ import time
 import uuid
 
 from .config import load_settings
+from .composition import TransferHubCompositionRoot
 from .credentials import (
     delete_minimax_key,
     delete_seedream_key,
@@ -16,10 +17,7 @@ from .credentials import (
 )
 from .models import Candidate, LicenseStatus
 from .presets import creator_presets
-from .radar import HotTopicRadar, TrendRadarAdapter
 from .readiness import RuntimeReadiness
-from .service import TransferService
-from .tasks import TaskExecutor, TaskQueue, Worker
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -107,6 +105,13 @@ def build_parser() -> argparse.ArgumentParser:
     localize = commands.add_parser("localize")
     localize.add_argument("candidate_id")
     localize.add_argument("--execute", action="store_true")
+    localize.add_argument("--engine", choices=("native", "youdub"))
+    localize.add_argument("--profile")
+    acceptance = commands.add_parser("accept-localization-engines")
+    acceptance.add_argument(
+        "--report",
+        default="work/acceptance/localization-acceptance.json",
+    )
     publish = commands.add_parser("publish")
     publish.add_argument("candidate_id")
     publish.add_argument("--execute", action="store_true")
@@ -142,15 +147,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main() -> None:
     args = build_parser().parse_args()
-    service = TransferService(load_settings(args.config))
-    service.initialize()
-    radar = HotTopicRadar(
-        service.store,
-        TrendRadarAdapter(
-            service.settings.root, service.settings.trendradar_database_glob
-        ),
-    )
-    queue = TaskQueue(service.store)
+    composition = TransferHubCompositionRoot(load_settings(args.config))
+    service = composition.service
+    radar = composition.radar
+    queue = composition.queue
     command = args.command
     if command == "init":
         result = {"ok": True, "database": str(service.settings.database)}
@@ -258,7 +258,20 @@ def main() -> None:
     elif command == "approve":
         result = service.approve(args.candidate_id)
     elif command == "localize":
-        result = service.localize(args.candidate_id, dry_run=not args.execute)
+        if args.execute:
+            result = service.localize_with_engine(
+                args.candidate_id,
+                engine_id=args.engine,
+                profile=args.profile,
+            )
+        else:
+            result = service.localize(
+                args.candidate_id, dry_run=not args.execute
+            )
+    elif command == "accept-localization-engines":
+        result = service.run_localization_acceptance(
+            report_path=args.report,
+        )
     elif command == "publish":
         result = service.publish(
             args.candidate_id, execute=args.execute, schedule=args.schedule
@@ -301,11 +314,7 @@ def main() -> None:
     elif command == "enqueue-dedupe":
         result = queue.enqueue("dedupe.all", {})
     elif command == "worker":
-        runner = Worker(
-            service.store,
-            TaskExecutor(service, radar),
-            lease_seconds=service.settings.worker_lease_seconds,
-        )
+        runner = composition.worker()
         if args.once:
             result = runner.run_once()
         else:

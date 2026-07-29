@@ -77,18 +77,23 @@ class MiniMaxClient:
         model: str = "MiniMax-M3",
         timeout_seconds: float = 60,
         https_proxy: str = "",
+        max_transient_attempts: int = 6,
         transport: Transport | None = None,
     ):
+        if max_transient_attempts < 1:
+            raise ValueError("max_transient_attempts must be at least 1")
         self.api_key = api_key.strip()
         self.region = region
         self.model = model
         self.timeout_seconds = timeout_seconds
         self.https_proxy = https_proxy.strip()
+        self.max_transient_attempts = max_transient_attempts
         self.endpoint = endpoint_for(region)
         self.stream_endpoint = stream_endpoint_for(region)
         self._uses_default_transport = transport is None
         self.transport = transport or self._http_transport
         self.last_completion_content = ""
+        self.last_translation_generation_calls = 0
 
     def status(self) -> dict[str, Any]:
         return {
@@ -134,7 +139,6 @@ class MiniMaxClient:
             temperature=temperature,
             timeout_seconds=timeout_seconds,
             stream=self._uses_default_transport,
-            max_attempts=2,
         )
         cleaned = strip_thinking(content)
         try:
@@ -245,11 +249,16 @@ class MiniMaxClient:
         raise RuntimeError(f"MiniMax returned no contract-valid candidate analysis: {last_error}")
 
     def translate_subtitles_once(
-        self, cues: list[dict[str, Any]]
+        self,
+        cues: list[dict[str, Any]],
+        *,
+        target_locale: str = "zh_cn",
     ) -> list[dict[str, Any]]:
         """Translate one complete subtitle transcript in one streamed generation."""
         if not cues:
             raise ValueError("subtitle cues are empty")
+        if not target_locale.strip():
+            raise ValueError("subtitle target locale is empty")
         expected_ids = [int(cue["id"]) for cue in cues]
         payload = {
             "task": (
@@ -262,10 +271,10 @@ class MiniMaxClient:
                 "优先采用自然中文语序，避免英语句法和生硬直译",
                 "统一数学术语、人名和专有名词",
                 "修复自动字幕中明显的大小写与标点问题",
-                "translations 数组第 N 个字符串必须对应输入 cues 第 N 项",
-                "translations 条数必须与 cues 条数完全一致，不要输出 id 或其他字段",
-                "每个字符串只放该时间片应显示的中文，不含序号、时间码或解释",
-                "每个字符串必须非空；承接上句的短片段也必须分配对应中文",
+                "translations 中每项必须只包含输入 cue 的原始整数 id 和对应中文 text",
+                "每个输入 id 必须恰好出现一次，不得遗漏、重复、增加或改号",
+                "每个 text 只放该时间片应显示的中文，不含序号、时间码或解释",
+                "每个 text 必须非空；承接上句的短片段也必须分配对应中文",
                 (
                     "字幕正文中的引用、强调和术语一律使用中文全角引号“”或书名号《》，"
                     "严禁在字幕正文中使用 ASCII 双引号 U+0022"
@@ -277,8 +286,29 @@ class MiniMaxClient:
             ],
             "schema": {"translations": ["Chinese subtitle for cue 1", "..."]},
             "valid_example": {"translations": ["一座“复杂性孤岛”", "下一条字幕"]},
+            "target_locale": target_locale,
             "cues": cues,
         }
+        payload["schema"] = {
+            "translations": [
+                {"id": "exact integer cue id from input", "text": "Chinese subtitle"}
+            ]
+        }
+        payload["contract"] = {
+            "expected_ids": expected_ids,
+            "rules": [
+                "Return every expected id exactly once.",
+                "Do not add, omit, merge, split, or renumber cue ids.",
+                "Array order is not significant; id is the mapping key.",
+            ],
+        }
+        payload["valid_example"] = {
+            "translations": [
+                {"id": 1, "text": "第一条字幕。"},
+                {"id": 2, "text": "下一条字幕。"},
+            ]
+        }
+        self.last_translation_generation_calls = 0
         content = self._complete(
             [
                 {
@@ -296,9 +326,44 @@ class MiniMaxClient:
             temperature=0.05,
             timeout_seconds=max(self.timeout_seconds, 300),
             stream=True,
-            max_attempts=3,
         )
-        return self.parse_subtitle_translations(content, expected_ids)
+        self.last_translation_generation_calls = 1
+        try:
+            return self.parse_subtitle_translations(content, expected_ids)
+        except RuntimeError as contract_error:
+            payload["contract_repair"] = {
+                "reason": str(contract_error),
+                "expected_count": len(expected_ids),
+                "expected_ids": expected_ids,
+                "instruction": (
+                    "Regenerate the complete translation. Return every expected id "
+                    "exactly once, with no missing, duplicate, or extra ids."
+                ),
+            }
+        content = self._complete(
+            [
+                {
+                    "role": "system",
+                    "content": (
+                        "Return one strict JSON object matching the requested schema. "
+                        "Preserve every input cue id exactly once."
+                    ),
+                },
+                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+            ],
+            max_completion_tokens=32768,
+            temperature=0.05,
+            timeout_seconds=max(self.timeout_seconds, 300),
+            stream=True,
+        )
+        self.last_translation_generation_calls = 2
+        try:
+            return self.parse_subtitle_translations(content, expected_ids)
+        except RuntimeError as exc:
+            raise RuntimeError(
+                "MiniMax subtitle translation failed its id contract after one repair: "
+                f"{exc}"
+            ) from exc
 
     @staticmethod
     def parse_subtitle_translations(
@@ -326,12 +391,41 @@ class MiniMaxClient:
         translations = parsed.get("translations") if isinstance(parsed, dict) else None
         if not isinstance(translations, list):
             raise RuntimeError("MiniMax subtitle translation has no translations array")
-        if len(translations) != len(expected_ids):
+        if all(isinstance(item, str) for item in translations):
+            if len(translations) != len(expected_ids):
+                raise RuntimeError(
+                    "MiniMax subtitle translation did not preserve cue count"
+                )
+            id_to_text = dict(zip(expected_ids, translations, strict=True))
+        elif all(isinstance(item, dict) for item in translations):
+            id_to_text: dict[int, Any] = {}
+            for item in translations:
+                if set(item) != {"id", "text"}:
+                    raise RuntimeError(
+                        "MiniMax subtitle translation has an invalid item schema"
+                    )
+                cue_id = item["id"]
+                if isinstance(cue_id, bool) or not isinstance(cue_id, int):
+                    raise RuntimeError(
+                        "MiniMax subtitle translation has an invalid cue id"
+                    )
+                if cue_id in id_to_text:
+                    raise RuntimeError(
+                        "MiniMax subtitle translation has duplicate cue ids"
+                    )
+                id_to_text[cue_id] = item["text"]
+            if set(id_to_text) != set(expected_ids):
+                raise RuntimeError(
+                    "MiniMax subtitle translation did not preserve cue ids"
+                )
+        else:
             raise RuntimeError(
-                "MiniMax subtitle translation did not preserve cue count"
+                "MiniMax subtitle translation mixes incompatible item types"
             )
+
         normalized: list[dict[str, Any]] = []
-        for cue_id, text_value in zip(expected_ids, translations, strict=True):
+        for cue_id in expected_ids:
+            text_value = id_to_text[cue_id]
             if not isinstance(text_value, str):
                 raise RuntimeError("MiniMax subtitle translation has invalid text")
             text = text_value.strip()
@@ -352,7 +446,7 @@ class MiniMaxClient:
         temperature: float,
         timeout_seconds: float | None = None,
         stream: bool = False,
-        max_attempts: int = 2,
+        max_attempts: int | None = None,
     ) -> str:
         if not self.api_key:
             raise RuntimeError("MINIMAX_API_KEY is not configured")
@@ -372,7 +466,8 @@ class MiniMaxClient:
         )
         endpoint = self.stream_endpoint if stream else self.endpoint
         response = None
-        for attempt in range(max_attempts):
+        attempt_limit = max_attempts or self.max_transient_attempts
+        for attempt in range(attempt_limit):
             try:
                 response = transport(
                     endpoint,
@@ -385,7 +480,7 @@ class MiniMaxClient:
                 )
                 break
             except MiniMaxTransientError:
-                if attempt + 1 >= max_attempts:
+                if attempt + 1 >= attempt_limit:
                     raise
                 time.sleep(min(5.0 * (2**attempt), 60.0))
         if response is None:

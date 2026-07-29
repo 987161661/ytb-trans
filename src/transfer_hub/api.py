@@ -13,13 +13,13 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .bilibili_auth import BilibiliAuthManager
+from .composition import TransferHubCompositionRoot
 from .config import load_settings
 from .presets import creator_presets
-from .radar import HotTopicRadar, TrendRadarAdapter
 from .readiness import RuntimeReadiness
 from .pipeline_monitor import pipeline_snapshot
 from .service import TransferService
-from .tasks import TaskExecutor, TaskQueue, Worker
+from .tasks import TaskQueue, Worker
 
 
 _worker_stop = threading.Event()
@@ -62,24 +62,23 @@ app.mount("/assets", StaticFiles(directory=STATIC_DIR), name="assets")
 
 
 @lru_cache
-def service() -> TransferService:
-    instance = TransferService(load_settings())
-    instance.initialize()
-    return instance
+def composition() -> TransferHubCompositionRoot:
+    return TransferHubCompositionRoot(load_settings())
 
 
 @lru_cache
-def radar() -> HotTopicRadar:
-    settings = service().settings
-    return HotTopicRadar(
-        service().store,
-        TrendRadarAdapter(settings.root, settings.trendradar_database_glob),
-    )
+def service() -> TransferService:
+    return composition().service
+
+
+@lru_cache
+def radar():
+    return composition().radar
 
 
 @lru_cache
 def task_queue() -> TaskQueue:
-    return TaskQueue(service().store)
+    return composition().queue
 
 
 @lru_cache
@@ -88,11 +87,7 @@ def bilibili_auth() -> BilibiliAuthManager:
 
 
 def worker() -> Worker:
-    return Worker(
-        service().store,
-        TaskExecutor(service(), radar()),
-        lease_seconds=service().settings.worker_lease_seconds,
-    )
+    return composition().worker()
 
 
 class CreatorInput(BaseModel):
@@ -162,6 +157,10 @@ class PreprocessJobInput(BaseModel):
 
 class LocalizationJobInput(BaseModel):
     execute: bool = True
+    engine_id: str | None = Field(
+        default=None, pattern=r"^(native|youdub)$"
+    )
+    profile: str | None = Field(default=None, min_length=1, max_length=120)
 
 
 class ProductionCampaignInput(BaseModel):
@@ -396,11 +395,24 @@ def enqueue_localize(
     body: LocalizationJobInput,
     background_tasks: BackgroundTasks,
 ) -> dict:
-    candidate = _call(service().store.get_candidate, candidate_id)
+    app_service = service()
+    candidate = _call(app_service.store.get_candidate, candidate_id)
+    selected_engine = (
+        body.engine_id or app_service.settings.localization_default_engine
+    )
     job = task_queue().enqueue(
         "candidate.localize",
-        {"candidate_id": candidate_id, "execute": body.execute},
-        idempotency_key=f"localize:v4:{candidate_id}:{candidate.get('source_id')}:{body.execute}",
+        {
+            "candidate_id": candidate_id,
+            "execute": body.execute,
+            "engine_id": selected_engine,
+            "profile": body.profile,
+        },
+        idempotency_key=(
+            f"localize:v5:{candidate_id}:{candidate.get('source_id')}:"
+            f"{body.execute}:{selected_engine}:"
+            f"{body.profile or 'default'}"
+        ),
         priority=8,
         max_attempts=2,
     )

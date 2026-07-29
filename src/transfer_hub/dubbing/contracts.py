@@ -11,6 +11,8 @@ from typing import Any, Mapping, Protocol, runtime_checkable
 
 PROTOCOL = "speaker-aware-elastic-dubbing-v2"
 QUALITY_GATE_VERSION = "speech-integrity-gate-v2.3"
+SEMANTIC_SEGMENTATION_VERSION = "semantic-segmentation-v8"
+SOURCE_CONTENT_PLAN_VERSION = "source-content-plan-v1"
 
 
 def normalize_spoken_text(value: str) -> str:
@@ -34,6 +36,34 @@ class SourceEvent:
     end_ms: int
     contains_english: bool = False
     confidence: float = 0.0
+
+
+@dataclass(frozen=True)
+class SourceAudioDisposition:
+    action: str
+    start_ms: int
+    end_ms: int
+    evidence: str
+    confidence: float = 1.0
+
+    @property
+    def duration_ms(self) -> int:
+        return max(self.end_ms - self.start_ms, 0)
+
+
+@dataclass(frozen=True)
+class SourceContentPlan:
+    protocol: str
+    version: str
+    source_audio_sha256: str
+    input_hash: str
+    dispositions: tuple[SourceAudioDisposition, ...]
+    preserved_duration_ms: int
+    translated_duration_ms: int
+    unassigned_vocal_duration_ms: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -168,6 +198,7 @@ class CueReconciliation:
 class DubbingScript:
     protocol: str
     quality_gate_version: str
+    semantic_segmentation_version: str
     source_text_sha256: str
     source_cue_count: int
     speaker_limit: int
@@ -211,6 +242,9 @@ class DubbingScript:
             protocol=str(payload.get("protocol") or ""),
             quality_gate_version=str(
                 payload.get("quality_gate_version") or ""
+            ),
+            semantic_segmentation_version=str(
+                payload.get("semantic_segmentation_version") or ""
             ),
             source_text_sha256=str(payload.get("source_text_sha256") or ""),
             source_cue_count=int(payload.get("source_cue_count") or 0),

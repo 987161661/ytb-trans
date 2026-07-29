@@ -9,6 +9,7 @@ from pathlib import Path
 
 from transfer_hub.config import Settings
 from transfer_hub.adapters.minimax import CandidateIntelligence
+from transfer_hub.dubbing.spoken_text import SPOKEN_TEXT_PROTOCOL
 from transfer_hub.models import Candidate, LicenseStatus
 from transfer_hub.pipeline_monitor import pipeline_snapshot
 from transfer_hub.service import TransferService
@@ -99,7 +100,7 @@ def add_valid_dubbing_v2_evidence(
         },
         "spoken_text_plan": {
             "ok": True,
-            "protocol": "minimax-spoken-text-v3-timing-aware-reviewed",
+            "protocol": SPOKEN_TEXT_PROTOCOL,
             "model": "MiniMax-M3",
             "input_hash": "plan-hash",
             "utterance_count": 1,
@@ -592,7 +593,9 @@ class VerticalSliceTest(unittest.TestCase):
                 "full-context-once-v2",
             )
 
-    def test_native_chinese_audio_uses_source_dubbing_and_subtitles(self) -> None:
+    def test_native_chinese_audio_reviews_official_subtitles_before_render(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             service = TransferService(settings(root))
@@ -602,10 +605,15 @@ class VerticalSliceTest(unittest.TestCase):
             service.approve("candidate-23")
             source_video = root / "native-chinese.mp4"
             source_subtitle = root / "native-chinese.srt"
+            reviewed_subtitle = root / "reviewed-chinese.srt"
             final_video = root / "native-chinese-final.mp4"
             source_video.write_bytes(b"native chinese audio")
             source_subtitle.write_text(
                 "1\n00:00:00,000 --> 00:00:01,000\n原生中文字幕。\n",
+                encoding="utf-8",
+            )
+            reviewed_subtitle.write_text(
+                "1\n00:00:00,000 --> 00:00:01,000\n全文审校中文字幕。\n",
                 encoding="utf-8",
             )
             final_video.write_bytes(b"rendered native localization")
@@ -620,29 +628,62 @@ class VerticalSliceTest(unittest.TestCase):
                 },
             )
 
-            def must_not_run(*_args, **_kwargs):
-                raise AssertionError("native Chinese media must bypass generated localization")
+            observed = {}
 
-            service.translate_subtitles_once = must_not_run
+            def translate(candidate_id, *, reference_language):
+                observed["translation"] = (
+                    candidate_id,
+                    reference_language,
+                )
+                return {
+                    "translated_subtitle": str(reviewed_subtitle),
+                    "generated": True,
+                    "source": (
+                        "minimax_full_context_from_english_"
+                        "official_comparison"
+                    ),
+                    "target_locale": "zh_cn",
+                }
+
+            def must_not_run(*_args, **_kwargs):
+                raise AssertionError("native Chinese audio must bypass dubbing")
+
+            service._translate_subtitles_once = translate
             service.separate_audio = must_not_run
             service.krillin.run = must_not_run
-            service.krillin.run_native_localization = lambda *_args, **_kwargs: {
-                "ok": True,
-                "dry_run": False,
-                "localization_mode": "native_target",
-                "artifacts": {
-                    "native_audio_video": str(source_video),
-                    "native_target_subtitle": str(source_subtitle),
-                    "target_subtitle": str(source_subtitle),
-                    "final_video": str(final_video),
-                },
-            }
+
+            def run_native(*_args, prepared_subtitle=None, **_kwargs):
+                observed["prepared_subtitle"] = prepared_subtitle
+                return {
+                    "ok": True,
+                    "dry_run": False,
+                    "localization_mode": "native_target",
+                    "artifacts": {
+                        "native_audio_video": str(source_video),
+                        "native_target_subtitle": str(reviewed_subtitle),
+                        "target_subtitle": str(reviewed_subtitle),
+                        "final_video": str(final_video),
+                    },
+                }
+
+            service.krillin.run_native_localization = run_native
 
             result = service.localize("candidate-23", dry_run=False)
             quality = service.quality_gate("candidate-23")
 
             self.assertEqual(result["localization_mode"], "native_target")
-            self.assertEqual(result["subtitle_stage"]["source"], "youtube_native")
+            self.assertEqual(
+                observed["translation"],
+                ("candidate-23", "zh-Hans"),
+            )
+            self.assertEqual(
+                observed["prepared_subtitle"], reviewed_subtitle
+            )
+            self.assertEqual(
+                result["subtitle_stage"]["source"],
+                "minimax_full_context_from_english_official_comparison",
+            )
+            self.assertTrue(result["subtitle_stage"]["generated"])
             self.assertFalse(result["audio_separation_stage"]["planned"])
             self.assertEqual(
                 quality["required_artifacts"],

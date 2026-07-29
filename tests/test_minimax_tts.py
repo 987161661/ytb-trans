@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import wave
 from io import BytesIO
 from pathlib import Path
@@ -262,6 +263,73 @@ def test_krillin_prepares_full_context_subtitle_for_dubbing(
         encoding="utf-8"
     ).endswith("自然中文。\n")
     assert (workdir / "bilingual_srt.srt").exists()
+
+
+def test_native_localization_deterministically_selects_prepared_subtitle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from transfer_hub.adapters import krillinai as krillin_module
+    from transfer_hub.adapters.krillinai import KrillinAIAdapter
+
+    executable = tmp_path / "krillinai-cli.exe"
+    executable.write_bytes(b"synthetic executable")
+    configured = Settings(
+        **{
+            **_settings(tmp_path).__dict__,
+            "krillin_executable": executable,
+            "krillin_repo": tmp_path,
+        }
+    )
+    adapter = KrillinAIAdapter(configured)
+    adapter._yt_dlp_executable = lambda: "yt-dlp"
+    workdir = tmp_path / "localization"
+    workdir.mkdir()
+    (workdir / "origin_video.mp4").write_bytes(b"native video")
+    prepared = tmp_path / "minimax-reviewed.srt"
+    prepared.write_text(
+        "1\n00:00:00,000 --> 00:00:01,000\nMiniMax全文审校字幕。\n",
+        encoding="utf-8",
+    )
+    stale_official = workdir / "native_target_subtitle.zh-TW.srt"
+    stale_official.write_text(
+        "1\n00:00:00,000 --> 00:00:01,000\n旧官方字幕。\n",
+        encoding="utf-8",
+    )
+    future_ns = prepared.stat().st_mtime_ns + 10_000_000_000
+    os.utime(stale_official, ns=(future_ns, future_ns))
+
+    class Completed:
+        returncode = 0
+        stdout = '{"ok": true}\n'
+        stderr = ""
+
+    monkeypatch.setattr(
+        krillin_module.subprocess,
+        "run",
+        lambda *_args, **_kwargs: Completed(),
+    )
+
+    result = adapter.run_native_localization(
+        "https://youtube.test/video",
+        workdir,
+        {
+            "mode": "native_audio_official_subtitle",
+            "audio_language": "zh-CN",
+            "subtitle_language": "zh-TW",
+            "audio_format_id": "audio-zh",
+            "video_format_id": "video-1080",
+        },
+        prepared_subtitle=prepared,
+        dry_run=False,
+    )
+
+    selected = Path(result["artifacts"]["native_target_subtitle"])
+    target = Path(result["artifacts"]["target_subtitle"])
+    assert selected.name == "native_target_subtitle.asr.srt"
+    assert "MiniMax全文审校字幕。" in selected.read_text(encoding="utf-8")
+    assert "MiniMax全文审校字幕。" in target.read_text(encoding="utf-8")
+    assert "旧官方字幕。" not in target.read_text(encoding="utf-8")
 
 
 def test_krillin_production_run_rejects_missing_contextual_subtitle(

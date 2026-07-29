@@ -94,7 +94,7 @@ def test_index_fallback_sends_only_synthetic_reference(
             spoken_text="你好，欢迎回来。",
             voice_id="unused-cloud-voice",
             local_voice_ref=settings.dubbing_local_voice_refs[0],
-            speed=1.0,
+            speed=1.15,
             pitch=0,
             volume=1.0,
             emotion="happy",
@@ -105,6 +105,7 @@ def test_index_fallback_sends_only_synthetic_reference(
     assert output.read_bytes()[:4] == b"RIFF"
     assert observed["voice_ref"] == settings.dubbing_local_voice_refs[0]
     assert observed["input"] == "你好，欢迎回来。"
+    assert observed["speed"] == 1.0
     assert "source_audio" not in observed
     assert "api_key" not in observed
 

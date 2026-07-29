@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from pathlib import Path
 from typing import Mapping, Sequence
 
@@ -14,9 +15,13 @@ from .contracts import (
 
 
 _NON_SPEECH_EVENT = re.compile(
-    r"^(?:(?:\[|【)\s*(?:音乐|music|掌声|applause|笑声|laughter)"
-    r"\s*(?:\]|】)\s*)+$",
+    r"^(?:\[[^\]]+\]|【[^】]+】|"
+    r"(?:(?:\[|【)\s*(?:音乐|music|掌声|applause|笑声|laughter)"
+    r"\s*(?:\]|】)\s*)+)$",
     re.IGNORECASE,
+)
+_DISPLAY_SPEAKER_LABEL = re.compile(
+    r"^\s*[\w\u3400-\u9fff·]{1,12}[：:]\s*(?=[“\"‘'])"
 )
 
 
@@ -161,9 +166,13 @@ def reconcile_spoken_cues(
 
     spoken: list[SubtitleCue] = []
     audit: list[CueReconciliation] = []
+    cross_cue_non_speech = _cross_cue_non_speech_ids(cues)
     for cue in cues:
         mode = ""
-        if _NON_SPEECH_EVENT.fullmatch(cue.text.strip()):
+        if (
+            cue.index in cross_cue_non_speech
+            or _NON_SPEECH_EVENT.fullmatch(cue.text.strip())
+        ):
             mode = "non_speech_event"
         else:
             available_tail_ms = max(video_duration_ms - cue.start_ms, 0)
@@ -179,6 +188,33 @@ def reconcile_spoken_cues(
             ):
                 mode = "orphan_tail_caption"
         if not mode:
+            stripped_text = _DISPLAY_SPEAKER_LABEL.sub("", cue.text)
+            if stripped_text != cue.text:
+                speech_start_ms = min(
+                    (
+                        turn.start_ms
+                        for turn in analysis.turns
+                        if cue.start_ms < turn.start_ms < cue.end_ms
+                    ),
+                    default=cue.start_ms,
+                )
+                audit.append(
+                    CueReconciliation(
+                        cue_id=cue.index,
+                        display_start_ms=cue.start_ms,
+                        display_end_ms=cue.end_ms,
+                        ownership_start_ms=speech_start_ms,
+                        ownership_end_ms=min(cue.end_ms, video_duration_ms),
+                        mode="display_only_speaker_label",
+                        speaker_coverage_ms={},
+                        confidence=1.0,
+                    )
+                )
+                cue = replace(
+                    cue,
+                    start_ms=speech_start_ms,
+                    text=stripped_text,
+                )
             spoken.append(cue)
             continue
         audit.append(
@@ -194,6 +230,30 @@ def reconcile_spoken_cues(
             )
         )
     return spoken, audit
+
+
+def _cross_cue_non_speech_ids(
+    cues: Sequence[SubtitleCue],
+) -> set[int]:
+    excluded: set[int] = set()
+    pending: list[int] = []
+    closing = ""
+    for cue in cues:
+        text = cue.text.strip()
+        if not pending:
+            if text.startswith("[") and "]" not in text:
+                pending = [cue.index]
+                closing = "]"
+            elif text.startswith("【") and "】" not in text:
+                pending = [cue.index]
+                closing = "】"
+            continue
+        pending.append(cue.index)
+        if closing in text:
+            excluded.update(pending)
+            pending = []
+            closing = ""
+    return excluded
 
 
 def _split_subtitle_range(
@@ -357,13 +417,60 @@ def write_aligned_srt(
         start_ms = item.start_ms + max(first_start, 0)
         end_ms = item.start_ms + max(last_end, first_start + 1)
         end_ms = min(end_ms, item.end_ms)
-        cues.append((start_ms, end_ms, item.utterance.subtitle_text))
+        chunks = _rolling_text_chunks(item.utterance.subtitle_text)
+        audible_ms = max(end_ms - start_ms, len(chunks))
+        weights = [
+            max(_spoken_character_count(text), 1)
+            for text in chunks
+        ]
+        total_weight = sum(weights)
+        consumed = 0
+        for text, weight in zip(chunks, weights, strict=True):
+            chunk_start = start_ms + round(
+                audible_ms * consumed / total_weight
+            )
+            consumed += weight
+            chunk_end = start_ms + round(
+                audible_ms * consumed / total_weight
+            )
+            cues.append(
+                (
+                    chunk_start,
+                    min(max(chunk_end, chunk_start + 1), end_ms),
+                    text,
+                )
+            )
     cues.sort(key=lambda value: (value[0], value[1]))
     blocks = [
         f"{index}\n{format_timestamp(start)} --> {format_timestamp(end)}\n{text}"
         for index, (start, end, text) in enumerate(cues, start=1)
     ]
     path.write_text("\n\n".join(blocks) + "\n", encoding="utf-8")
+
+
+def _rolling_text_chunks(text: str, *, max_chars: int = 28) -> list[str]:
+    if len(text) <= max_chars:
+        return [text]
+    chunks: list[str] = []
+    remaining = text
+    safe = "，。！？；：,.!?;:"
+    while len(remaining) > max_chars:
+        window = remaining[:max_chars]
+        candidates = [
+            index + 1
+            for index, character in enumerate(window)
+            if character in safe and index + 1 >= max_chars // 2
+        ]
+        boundary = candidates[-1] if candidates else max_chars
+        chunks.append(remaining[:boundary])
+        remaining = remaining[boundary:]
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
+def _spoken_character_count(text: str) -> int:
+    return sum(character.isalnum() for character in text)
 
 
 def format_timestamp(value_ms: int) -> str:

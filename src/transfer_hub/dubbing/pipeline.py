@@ -17,6 +17,7 @@ from ..config import Settings
 from .analysis import LocalAudioAnalysisClient
 from .contracts import (
     PROTOCOL,
+    SEMANTIC_SEGMENTATION_VERSION,
     DubbingScript,
     DubbingUtterance,
     SourceAudioAnalysis,
@@ -35,6 +36,7 @@ from .core import (
     VoiceCaster,
     split_once_at_punctuation,
 )
+from .content import build_source_content_plan
 from .fallback.indextts2 import IndexTTS2Provider
 from .spoken_text import (
     IdentitySpokenTextPlanner,
@@ -196,7 +198,7 @@ class DubbingPipelineV2:
                     "speakers": voice_cast,
                 },
             )
-            script = DubbingScriptBuilder(
+            script_builder = DubbingScriptBuilder(
                 min_utterance_ms=round(
                     self.settings.dubbing_utterance_min_seconds * 1000
                 ),
@@ -208,7 +210,8 @@ class DubbingPipelineV2:
                 max_speaker_gap_ms=round(
                     self.settings.dubbing_max_drift_seconds * 1000
                 ),
-            ).build(cues, analysis, voice_cast)
+            )
+            script = script_builder.build(cues, analysis, voice_cast)
             script = replace(
                 script,
                 cue_reconciliations=(
@@ -219,6 +222,15 @@ class DubbingPipelineV2:
             script = self.spoken_text_planner.plan(script, workdir)
             script.write(workdir / "dubbing_script.json")
 
+        source_content_plan = build_source_content_plan(
+            analysis,
+            script.utterances,
+            video_duration_ms=video_duration_ms,
+        )
+        self._write_json(
+            workdir / "source_content_plan.json",
+            source_content_plan.to_dict(),
+        )
         cloud_voices = tuple(
             dict.fromkeys(
                 item.cloud_voice_id for item in script.utterances
@@ -263,32 +275,58 @@ class DubbingPipelineV2:
                         provider = self.primary_provider
                     except ProviderSynthesisError as exc:
                         runs.append(dict(exc.run_receipt))
+                        retryable = self._is_transient_provider_failure(exc)
                         self._write_interrupted_primary_receipt(
                             workdir,
                             started_at=started_at,
                             analysis_cache_hit=analysis_cache_hit,
                             failed_run=exc.run_receipt,
+                            fallback_required=not retryable,
+                            retryable=retryable,
                         )
                         self._report(
                             stage_callback,
                             "dubbing",
                             "failed",
                             provider=self.primary_provider.provider_name,
-                            fallback_required=True,
+                            fallback_required=not retryable,
+                            retryable=retryable,
                         )
                         raise
                 else:
-                    runs.append(
-                        {
-                            "provider_run_id": uuid.uuid4().hex,
-                            "provider": self.primary_provider.provider_name,
-                            "model": self.primary_provider.model_name,
-                            "status": "unavailable",
-                            "preflight": primary_preflight,
-                            "started_at": self._now(),
-                            "ended_at": self._now(),
-                        }
-                    )
+                    unavailable_run = {
+                        "provider_run_id": uuid.uuid4().hex,
+                        "provider": self.primary_provider.provider_name,
+                        "model": self.primary_provider.model_name,
+                        "status": "unavailable",
+                        "preflight": primary_preflight,
+                        "started_at": self._now(),
+                        "ended_at": self._now(),
+                    }
+                    runs.append(unavailable_run)
+                    if primary_preflight.get("retryable") is True:
+                        self._write_interrupted_primary_receipt(
+                            workdir,
+                            started_at=started_at,
+                            analysis_cache_hit=analysis_cache_hit,
+                            failed_run=unavailable_run,
+                            fallback_required=False,
+                            retryable=True,
+                        )
+                        self._report(
+                            stage_callback,
+                            "dubbing",
+                            "failed",
+                            provider=self.primary_provider.provider_name,
+                            fallback_required=False,
+                            retryable=True,
+                        )
+                        raise ProviderSynthesisError(
+                            f"{self.primary_provider.provider_name} preflight "
+                            "is temporarily unavailable: "
+                            f"{primary_preflight.get('error') or 'unknown error'}",
+                            unavailable_run,
+                        )
                     fallback_from = self.primary_provider.provider_name
                     segments, provider_run = self._run_fallback(
                         script.utterances,
@@ -384,6 +422,11 @@ class DubbingPipelineV2:
             video_duration_ms=video_duration_ms,
             source_audio=source_speech_path,
             source_analysis=analysis,
+            preserved_source_spans=tuple(
+                item
+                for item in source_content_plan.dispositions
+                if item.action == "preserve"
+            ),
         )
         subtitle_output = workdir / "dubbing_subtitle.srt"
         write_aligned_srt(
@@ -482,19 +525,40 @@ class DubbingPipelineV2:
                         for item in final_script.utterances
                     )
                 )
-                == normalize_spoken_text("".join(cue.text for cue in cues))
+                == normalize_spoken_text(
+                    "".join(
+                        item.spoken_text
+                        for item in final_script.utterances
+                    )
+                )
             ),
             "spoken_text_plan_applied": (
                 workdir / "spoken_text_plan.json"
             ).is_file(),
             "speech_cropped": False,
             "source_audio_uploaded": False,
+            "source_content_plan": {
+                "version": source_content_plan.version,
+                "input_hash": source_content_plan.input_hash,
+                "preserved_duration_ms": (
+                    source_content_plan.preserved_duration_ms
+                ),
+                "translated_duration_ms": (
+                    source_content_plan.translated_duration_ms
+                ),
+                "unassigned_vocal_duration_ms": (
+                    source_content_plan.unassigned_vocal_duration_ms
+                ),
+            },
             "analysis_model_release": analysis_release,
             "assembly": assembly,
             "mix": mix,
             "artifacts": {
                 "source_audio_analysis": str(
                     workdir / "source_audio_analysis.json"
+                ),
+                "source_content_plan": str(
+                    workdir / "source_content_plan.json"
                 ),
                 "speaker_cast": str(workdir / "speaker_cast.json"),
                 "dubbing_script": str(workdir / "dubbing_script.json"),
@@ -607,6 +671,28 @@ class DubbingPipelineV2:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
+        runs = payload.get("runs") or []
+        last_error = (
+            str(runs[-1].get("first_error") or "").casefold()
+            if runs and isinstance(runs[-1], Mapping)
+            else ""
+        )
+        transient_primary_markers = (
+            "network error",
+            "connecterror",
+            "timeout",
+            "unexpected_eof",
+            "connection reset",
+            "429 too many requests",
+            "502 bad gateway",
+            "503 service unavailable",
+            "504 gateway timeout",
+        )
+        if any(
+            marker in last_error
+            for marker in transient_primary_markers
+        ):
+            return None
         if (
             payload.get("protocol") == PROTOCOL
             and payload.get("status") == "interrupted"
@@ -638,6 +724,8 @@ class DubbingPipelineV2:
             script.protocol != PROTOCOL
             or script.quality_gate_version
             != self.settings.dubbing_quality_gate_version
+            or script.semantic_segmentation_version
+            != SEMANTIC_SEGMENTATION_VERSION
             or script.source_text_sha256 != expected_source_hash
             or script.source_cue_count != len(cues)
             or script.speaker_limit != self.settings.dubbing_speaker_limit
@@ -656,6 +744,8 @@ class DubbingPipelineV2:
         started_at: str,
         analysis_cache_hit: bool,
         failed_run: Mapping[str, Any],
+        fallback_required: bool = True,
+        retryable: bool = False,
     ) -> None:
         receipt = {
             "ok": False,
@@ -665,9 +755,14 @@ class DubbingPipelineV2:
             "quality_gate_version": self.settings.dubbing_quality_gate_version,
             "provider": self.primary_provider.provider_name,
             "model": self.primary_provider.model_name,
-            "fallback_required": True,
+            "fallback_required": fallback_required,
+            "retryable": retryable,
             "fallback_provider": self.fallback_provider.provider_name,
-            "fallback_policy": "new-run-whole-video",
+            "fallback_policy": (
+                "new-run-whole-video"
+                if fallback_required
+                else "retry-primary-preflight"
+            ),
             "successful_segment_cache_preserved": True,
             "mixed_provider_output_allowed": False,
             "analysis_cache_hit": analysis_cache_hit,
@@ -694,6 +789,28 @@ class DubbingPipelineV2:
         if not runs or not isinstance(runs[-1], Mapping):
             return None
         return str(runs[-1].get("provider_run_id") or "") or None
+
+    @staticmethod
+    def _is_transient_provider_failure(exc: BaseException) -> bool:
+        detail = str(exc).casefold()
+        if isinstance(exc, ProviderSynthesisError):
+            detail += " " + str(
+                exc.run_receipt.get("first_error") or ""
+            ).casefold()
+        return any(
+            marker in detail
+            for marker in (
+                "network error",
+                "connecterror",
+                "timeout",
+                "unexpected_eof",
+                "connection reset",
+                "429 too many requests",
+                "502 bad gateway",
+                "503 service unavailable",
+                "504 gateway timeout",
+            )
+        )
 
     def _run_fallback(
         self,
@@ -860,13 +977,51 @@ class DubbingPipelineV2:
             if not segment.validation.passed
         ]
         if failed:
-            raise DubbingValidationError(
-                f"{utterance.utterance_id} failed after one punctuation split: "
-                + "; ".join(
-                    ",".join(segment.validation.failures)
-                    for segment in failed
+            replacements: dict[str, _ValidatedSegment] = {}
+            still_failed: list[_ValidatedSegment] = []
+            for segment in failed:
+                child = segment.utterance
+                resynthesis = replace(
+                    child,
+                    utterance_id=f"{child.utterance_id}-r2",
+                    input_hash=stable_hash(
+                        {
+                            "protocol": PROTOCOL,
+                            "parent": child.input_hash,
+                            "recovery": "same-text-resynthesis",
+                            "attempt": 2,
+                        }
+                    ),
+                    retry_count=2,
                 )
-            )
+                recovered = self._one_attempt(
+                    provider,
+                    resynthesis,
+                    analysis,
+                    workdir,
+                    limiter,
+                    retry_count=2,
+                    speed_multiplier=speed_multiplier,
+                )
+                replacements[child.utterance_id] = recovered
+                if not recovered.validation.passed:
+                    still_failed.append(recovered)
+            retried = [
+                replacements.get(
+                    segment.utterance.utterance_id,
+                    segment,
+                )
+                for segment in retried
+            ]
+            if still_failed:
+                raise DubbingValidationError(
+                    f"{utterance.utterance_id} failed after one punctuation "
+                    "split and one same-text resynthesis: "
+                    + "; ".join(
+                        ",".join(segment.validation.failures)
+                        for segment in still_failed
+                    )
+                )
         if normalize_spoken_text(
             "".join(segment.utterance.spoken_text for segment in retried)
         ) != normalize_spoken_text(utterance.spoken_text):

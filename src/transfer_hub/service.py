@@ -13,6 +13,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from .application.acceptance import UnattendedLocalizationAcceptanceRunner
+from .application.localization import LocalizationApplication
 from .adapters.audio_separator import AudioSeparationError, STAGE_VERSION
 from .adapters.comfyui_cover import ComfyUICoverClient
 from .adapters.krillinai import KrillinAIAdapter
@@ -25,12 +27,25 @@ from .adapters.social_upload import (
     format_bilibili_title,
 )
 from .config import Settings
+from .credential_safety import (
+    build_credential_guard,
+    create_verified_snapshot,
+)
+from .credentials import (
+    get_minimax_key,
+    get_seedream_key,
+    get_youtube_key,
+)
 from .cover_typography import (
     LocalTypographyRenderer,
     primary_title_replacement,
     request_typography_plan,
 )
-from .dubbing.contracts import PROTOCOL
+from .dubbing.contracts import (
+    PROTOCOL,
+    SEMANTIC_SEGMENTATION_VERSION,
+    SOURCE_CONTENT_PLAN_VERSION,
+)
 from .dedupe import (
     BilibiliSearch,
     candidate_queries,
@@ -65,6 +80,22 @@ from .subtitle_compare import (
     write_comparison_markdown,
     write_translated_srt,
 )
+from .core.localization import LocalizationRequest
+from .core.plugins import (
+    Capability,
+    PluginDescriptor,
+    PluginHealth,
+)
+from .plugins.localization.native import NativeLocalizationEngine
+from .plugins.localization.quality import LocalizationQualityGate
+from .plugins.localization.youdub import (
+    YouDubLocalizationEngine,
+    YouDubMachineClient,
+)
+from .runtime.registry import (
+    PluginRegistry,
+    configuration_fingerprint,
+)
 
 
 AUTHORIZED = {
@@ -72,11 +103,50 @@ AUTHORIZED = {
     LicenseStatus.AUTHORIZED.value,
     LicenseStatus.CC_ALLOWED.value,
 }
-FULL_CONTEXT_SUBTITLE_PROTOCOL = "full-context-m3-stream-text-array-v4"
+FULL_CONTEXT_SUBTITLE_PROTOCOL = "full-context-m3-stream-id-map-v5"
+SUBTITLE_POLICY = "english-source-minimax-required"
 CANDIDATE_INTELLIGENCE_PROTOCOL = (
     "full-source-subtitle-intelligence-v4-guan-click-title-tournament"
 )
 StageCallback = Callable[[str, str, dict[str, Any]], None]
+
+
+class _LocalizationEnginePlugin:
+    """Expose one engine instance through the generic plugin registry."""
+
+    def __init__(self, engine: Any) -> None:
+        self.engine = engine
+        descriptor = engine.descriptor
+        self._descriptor = PluginDescriptor(
+            plugin_id=descriptor.engine_id,
+            plugin_version=descriptor.engine_version,
+            capabilities=(Capability.VIDEO_LOCALIZATION,),
+            profiles=tuple(descriptor.profiles),
+            configuration_schema_version=(
+                descriptor.configuration_schema_version
+            ),
+            artifact_schema_versions=dict(
+                descriptor.artifact_schema_versions
+            ),
+        )
+
+    @property
+    def descriptor(self) -> PluginDescriptor:
+        return self._descriptor
+
+    def health(self) -> PluginHealth:
+        return PluginHealth(available=True, status="ready")
+
+    def preflight(self, configuration: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "ready": True,
+            "plugin_id": self._descriptor.plugin_id,
+            "plugin_version": self._descriptor.plugin_version,
+            "configuration_schema_version": (
+                self._descriptor.configuration_schema_version
+            ),
+            "configuration_keys": tuple(sorted(configuration)),
+        }
 
 
 class TransferService:
@@ -132,6 +202,7 @@ class TransferService:
             model=settings.minimax_model,
             timeout_seconds=settings.minimax_timeout_seconds,
             https_proxy=settings.network_https_proxy,
+            max_transient_attempts=settings.minimax_max_transient_attempts,
         )
         self.topic_editor = PiTopicEditorClient(
             api_key=settings.minimax_api_key,
@@ -1478,6 +1549,79 @@ class TransferService:
             )
             raise
 
+    def preprocess_for_localization_acceptance(
+        self, candidate_id: str
+    ) -> dict[str, Any]:
+        """Prepare localization inputs and prove the cover source is usable."""
+        candidate = self.store.get_candidate(candidate_id)
+        if candidate["state"] in {
+            CandidateState.REJECTED.value,
+            CandidateState.PUBLISHED.value,
+            CandidateState.FAILED.value,
+        }:
+            raise ValueError(
+                "candidate cannot be prepared for localization from "
+                f"state={candidate['state']}"
+            )
+        existing_artifacts = self.store.artifacts(candidate_id)
+        required = {
+            "cover_reference",
+            "source_subtitle",
+            "intelligence",
+            "description",
+        }
+        if (
+            candidate["state"] == CandidateState.APPROVED.value
+            and required <= existing_artifacts.keys()
+            and all(
+                Path(existing_artifacts[kind]).is_file()
+                and Path(existing_artifacts[kind]).stat().st_size > 0
+                for kind in required
+            )
+        ):
+            return {
+                "candidate_id": candidate_id,
+                "state": candidate["state"],
+                "cover_source": existing_artifacts["cover_reference"],
+                "cached": True,
+                "publish_package_generated": False,
+            }
+        thumbnail_url = str(candidate.get("thumbnail_url") or "").strip()
+        if not thumbnail_url:
+            raise FileNotFoundError(
+                "candidate has no cover source for acceptance preflight"
+            )
+        workdir = self.settings.work_dir / candidate_id
+        workdir.mkdir(parents=True, exist_ok=True)
+        cover_reference = workdir / "acceptance_cover_reference.jpg"
+        if (
+            not cover_reference.is_file()
+            or cover_reference.stat().st_size <= 0
+        ):
+            self.cover.download_reference(thumbnail_url, cover_reference)
+        self.store.save_artifact(
+            candidate_id,
+            "cover_reference",
+            cover_reference,
+            {"acceptance_preflight": True},
+        )
+        intelligence = self.enrich_candidate(candidate_id)
+        description = self.prepare_description(
+            candidate_id,
+            str(intelligence.get("intro") or "") or None,
+        )
+        prepared = self.store.update_candidate(
+            candidate_id, state=CandidateState.PREPARED.value
+        )
+        return {
+            "candidate_id": candidate_id,
+            "state": prepared["state"],
+            "cover_source": str(cover_reference),
+            "intelligence": intelligence,
+            "description": description,
+            "publish_package_generated": False,
+        }
+
     def minimax_status(self) -> dict[str, Any]:
         return {
             **self.minimax.status(),
@@ -1682,6 +1826,7 @@ class TransferService:
         dry_run: bool = True,
         *,
         stage_callback: StageCallback | None = None,
+        _persist_projection: bool = True,
     ) -> dict[str, Any]:
         candidate = self.store.get_candidate(candidate_id)
         self._require_approved(candidate)
@@ -1693,9 +1838,14 @@ class TransferService:
                 "origin": self.settings.origin_language,
                 "target": self.settings.target_language,
                 "voice": self.settings.tts_voice,
+                "subtitle_policy": SUBTITLE_POLICY,
                 "subtitle_protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
                 "subtitle_model": self.settings.minimax_model,
                 "dubbing_protocol": self.krillin.active_tts_protocol,
+                "semantic_segmentation_version": (
+                    SEMANTIC_SEGMENTATION_VERSION
+                ),
+                "spoken_text_protocol": SPOKEN_TEXT_PROTOCOL,
                 "dubbing_rollout_mode": self.settings.dubbing_rollout_mode,
                 "tts_model": self.settings.minimax_tts_model,
                 "tts_cloud_voice_pool": self.settings.dubbing_cloud_voice_pool,
@@ -1736,12 +1886,40 @@ class TransferService:
             )
             route_mode = localization_route["mode"]
             if route_mode == "native_audio_official_subtitle":
-                subtitle_stage = {
-                    "protocol": "youtube-native-target-v1",
-                    "source": "youtube_native",
-                    "language": localization_route["subtitle_language"],
-                    "generated": False,
-                }
+                if dry_run:
+                    subtitle_stage = {
+                        "protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
+                        "model": self.settings.minimax_model,
+                        "source": (
+                            "minimax_full_context_from_english_"
+                            "official_comparison"
+                        ),
+                        "reference_language": localization_route[
+                            "subtitle_language"
+                        ],
+                        "target_locale": self.settings.target_language,
+                        "generated": True,
+                        "planned": True,
+                    }
+                else:
+                    self._notify_stage(
+                        stage_callback, "subtitle_full_context", "started"
+                    )
+                    subtitle_stage = self._translate_subtitles_once(
+                        candidate_id,
+                        reference_language=localization_route[
+                            "subtitle_language"
+                        ],
+                    )
+                    prepared_subtitle = Path(
+                        subtitle_stage["translated_subtitle"]
+                    )
+                    self._notify_stage(
+                        stage_callback,
+                        "subtitle_full_context",
+                        "succeeded",
+                        result=subtitle_stage,
+                    )
                 audio_stage = {
                     "stage_version": STAGE_VERSION,
                     "planned": False,
@@ -1749,12 +1927,6 @@ class TransferService:
                     "reason": "native_target_audio",
                 }
                 if not dry_run:
-                    self._notify_stage(
-                        stage_callback,
-                        "subtitle_full_context",
-                        "succeeded",
-                        result=subtitle_stage,
-                    )
                     self._notify_stage(
                         stage_callback,
                         "audio_separation",
@@ -1775,9 +1947,14 @@ class TransferService:
                     candidate["source_url"],
                     workdir,
                     localization_route,
+                    prepared_subtitle=prepared_subtitle,
                     dry_run=dry_run,
                     stage_callback=stage_callback if not dry_run else None,
                 )
+                if prepared_subtitle is not None:
+                    result["artifacts"]["minimax_contextual_subtitle"] = str(
+                        prepared_subtitle
+                    )
             elif route_mode == "native_audio_asr_subtitle" and not dry_run:
                 self._notify_stage(
                     stage_callback, "subtitle_full_context", "started"
@@ -1833,42 +2010,22 @@ class TransferService:
                     workdir / "native_audio_for_asr.wav"
                 )
             elif not dry_run:
-                if route_mode == "official_subtitle_dubbing":
-                    official_subtitle = self.krillin.download_official_subtitle(
-                        candidate["source_url"],
-                        localization_route["subtitle_language"],
-                        workdir,
-                        stem="official_target_subtitle",
-                    )
-                    normalized = normalize_srt_layout(
-                        official_subtitle.read_text(encoding="utf-8-sig")
-                    )
-                    if not normalized.strip():
-                        raise ValueError(
-                            "official Chinese subtitle produced no valid cues"
-                        )
-                    official_subtitle.write_text(normalized, encoding="utf-8")
-                    subtitle_stage = {
-                        "protocol": "youtube-official-target-v1",
-                        "source": "youtube_official",
-                        "language": localization_route["subtitle_language"],
-                        "generated": False,
-                        "translated_subtitle": str(official_subtitle),
-                    }
-                    prepared_subtitle = official_subtitle
-                    self._notify_stage(
-                        stage_callback,
-                        "subtitle_full_context",
-                        "succeeded",
-                        result=subtitle_stage,
-                    )
                 operations: dict[str, Callable[[], dict[str, Any]]] = {
                     "subtitle_full_context": (
-                        lambda: self.translate_subtitles_once(candidate_id)
+                        (
+                            lambda: self._translate_subtitles_once(
+                                candidate_id,
+                                reference_language=localization_route[
+                                    "subtitle_language"
+                                ],
+                            )
+                        )
+                        if route_mode == "official_subtitle_dubbing"
+                        else lambda: self.translate_subtitles_once(
+                            candidate_id
+                        )
                     )
                 }
-                if route_mode == "official_subtitle_dubbing":
-                    operations.pop("subtitle_full_context")
                 if self.settings.audio_separator_enabled:
                     operations["audio_separation"] = lambda: self.separate_audio(
                         candidate_id
@@ -1910,11 +2067,10 @@ class TransferService:
                         }
                         for future in as_completed(futures):
                             parallel_results[futures[future]] = future.result()
-                if route_mode != "official_subtitle_dubbing":
-                    subtitle_stage = parallel_results["subtitle_full_context"]
-                    prepared_subtitle = Path(
-                        subtitle_stage["translated_subtitle"]
-                    )
+                subtitle_stage = parallel_results["subtitle_full_context"]
+                prepared_subtitle = Path(
+                    subtitle_stage["translated_subtitle"]
+                )
                 if self.settings.audio_separator_enabled:
                     audio_stage = parallel_results["audio_separation"]
                     prepared_background = Path(
@@ -1961,23 +2117,394 @@ class TransferService:
                 "preset": self.settings.audio_separator_preset,
                 "planned": self.settings.audio_separator_enabled,
             }
-            for kind, path in result.get("artifacts", {}).items():
-                self.store.save_artifact(candidate_id, kind, Path(path))
-            status = "planned" if dry_run else "succeeded"
-            self.store.add_receipt(
-                candidate_id, "localize", status, input_hash, result, started
-            )
+            if _persist_projection:
+                for kind, path in result.get("artifacts", {}).items():
+                    self.store.save_artifact(candidate_id, kind, Path(path))
+                status = "planned" if dry_run else "succeeded"
+                self.store.add_receipt(
+                    candidate_id, "localize", status, input_hash, result, started
+                )
             return result
         except Exception as exc:
-            self.store.add_receipt(
-                candidate_id,
-                "localize",
-                "failed",
-                input_hash,
-                {"error": str(exc)},
-                started,
-            )
+            if _persist_projection:
+                self.store.add_receipt(
+                    candidate_id,
+                    "localize",
+                    "failed",
+                    input_hash,
+                    {"error": str(exc)},
+                    started,
+                )
             raise
+
+    def localize_with_engine(
+        self,
+        candidate_id: str,
+        *,
+        engine_id: str | None = None,
+        profile: str | None = None,
+        job_id: str = "",
+        stage_callback: StageCallback | None = None,
+    ) -> dict[str, Any]:
+        """Run one frozen, recoverable end-to-end localization engine."""
+        candidate = self.store.get_candidate(candidate_id)
+        self._require_approved(candidate)
+        selected_engine = (
+            engine_id or self.settings.localization_default_engine
+        ).strip().lower()
+        if selected_engine not in {"native", "youdub"}:
+            raise ValueError(f"unsupported localization engine: {selected_engine}")
+        selected_profile = (
+            profile
+            or (
+                self.settings.localization_native_profile
+                if selected_engine == "native"
+                else self.settings.youdub_profile
+            )
+        ).strip()
+        engine_configuration = self._localization_engine_configuration(
+            selected_engine, selected_profile
+        )
+        engine = self._build_localization_engine(
+            selected_engine,
+            configuration_fingerprint=configuration_fingerprint(
+                engine_configuration
+            ),
+            stage_callback=stage_callback,
+        )
+        plugin = _LocalizationEnginePlugin(engine)
+        registry = PluginRegistry(
+            allowed_plugin_ids={"native", "youdub"}
+        )
+        registry.register(plugin)
+        frozen = registry.freeze(
+            Capability.VIDEO_LOCALIZATION,
+            plugin_id=selected_engine,
+            profile=selected_profile,
+            configuration=engine_configuration,
+            expected_version=plugin.descriptor.plugin_version,
+        )
+        configuration_fingerprint_value = (
+            frozen.configuration_fingerprint
+        )
+        idempotency_key = (
+            "localization-engine:v2:"
+            f"{candidate_id}:{frozen.plugin_id}:"
+            f"{frozen.plugin_version}:{frozen.profile}:"
+            f"{configuration_fingerprint_value}:"
+            f"{self.settings.localization_quality_gate_version}"
+        )
+        run_id = str(uuid.uuid5(uuid.NAMESPACE_URL, idempotency_key))
+        workspace = (
+            self.settings.work_dir
+            / candidate_id
+            / "localization"
+            / selected_engine
+        )
+        if selected_engine == "native":
+            # The legacy native implementation has stable, cache-aware paths.
+            workspace = self.settings.work_dir / candidate_id / "localization"
+        workspace.mkdir(parents=True, exist_ok=True)
+        effective_job_id = job_id.strip() or f"direct-{run_id}"
+        request = LocalizationRequest(
+            run_id=run_id,
+            job_id=effective_job_id,
+            candidate_id=candidate_id,
+            source_url=str(candidate["source_url"]),
+            source_video=None,
+            source_language=self.settings.origin_language,
+            target_language=self.settings.target_language,
+            workspace=workspace,
+            prepared_subtitle=None,
+            profile=selected_profile,
+            idempotency_key=idempotency_key,
+        )
+        application = LocalizationApplication(
+            self.store,
+            engine,
+            LocalizationQualityGate(allowed_root=workspace),
+            configuration_fingerprint=configuration_fingerprint_value,
+            quality_gate_version=self.settings.localization_quality_gate_version,
+        )
+        result = application.execute(request)
+        run = self.store.get_localization_run(run_id)
+        return {
+            "ok": True,
+            "candidate_id": candidate_id,
+            "run_id": run_id,
+            "engine_id": result.engine_id,
+            "engine_version": result.engine_version,
+            "profile": result.profile,
+            "route": result.route,
+            "artifacts": {
+                artifact.kind: str(artifact.path)
+                for artifact in result.artifacts
+            },
+            "quality": dict((run.get("result") or {}).get("quality") or {}),
+            "published": False,
+        }
+
+    def run_localization_acceptance(
+        self,
+        *,
+        report_path: str | Path = (
+            "work/acceptance/localization-acceptance.json"
+        ),
+    ) -> dict[str, Any]:
+        """Produce the bounded 2+2 engine acceptance matrix without publishing."""
+        destination = Path(report_path)
+        if not destination.is_absolute():
+            destination = self.settings.root / destination
+        runner = UnattendedLocalizationAcceptanceRunner(
+            self,
+            credential_fingerprint=self.credential_fingerprint,
+            seed=self.settings.acceptance_seed,
+            per_engine=self.settings.acceptance_per_engine,
+            max_attempts=self.settings.acceptance_max_attempts,
+            max_duration_seconds=(
+                self.settings.acceptance_max_duration_seconds
+            ),
+        )
+        snapshot, _verification = create_verified_snapshot(self.settings)
+        guard = build_credential_guard(self.settings)
+        try:
+            report = runner.run(destination)
+        except Exception:
+            current = guard.verify_snapshot(snapshot.path)
+            if not current.matches_current:
+                guard.restore_snapshot(snapshot.path)
+            raise
+        current = guard.verify_snapshot(snapshot.path)
+        if not current.matches_current:
+            guard.restore_snapshot(snapshot.path)
+            raise RuntimeError(
+                "credential guard detected drift after acceptance and "
+                "restored the verified snapshot"
+            )
+        return report.to_dict()
+
+    def credential_fingerprint(self) -> dict[str, Any]:
+        """Return only presence and hashes for credential-bearing state."""
+        credential_files = {
+            "transfer_config": self.settings.root / "config.toml",
+            "transfer_dpapi": (
+                self.settings.root / "data" / "credentials.dpapi.json"
+            ),
+            "youdub_env": self.settings.youdub_repo / ".env",
+            "bilibili_cookie": (
+                self.settings.social_repo
+                / "cookies"
+                / f"bilibili_{self.settings.bilibili_account}.json"
+            ),
+        }
+        inventory: dict[str, Any] = {
+            name: self._credential_file_fingerprint(path)
+            for name, path in credential_files.items()
+        }
+        inventory["youdub_cookies"] = self._credential_directory_fingerprint(
+            self.settings.youdub_repo / "data" / "cookies"
+        )
+        inventory["youdub_settings"] = self._youdub_settings_fingerprint(
+            self.settings.youdub_repo / "data" / "youdub.sqlite"
+        )
+        inventory["effective_credentials"] = {
+            name: {
+                "present": bool(value),
+                "sha256": (
+                    hashlib.sha256(value.encode("utf-8")).hexdigest()
+                    if value
+                    else ""
+                ),
+            }
+            for name, value in {
+                "youtube": get_youtube_key(),
+                "minimax": get_minimax_key(
+                    self.settings.minimax_region,
+                    self.settings.minimax_credential_product,
+                ),
+                "seedream": get_seedream_key(),
+            }.items()
+        }
+        return inventory
+
+    def _build_localization_engine(
+        self,
+        engine_id: str,
+        *,
+        configuration_fingerprint: str,
+        stage_callback: StageCallback | None,
+    ):
+        if engine_id == "native":
+
+            def native_runner(
+                request: LocalizationRequest,
+                *,
+                stage_callback: Callable[[str, str, dict[str, Any]], None],
+                checkpoint: dict[str, Any] | None,
+            ) -> dict[str, Any]:
+                del checkpoint
+
+                def combined_callback(
+                    stage: str, status: str, payload: dict[str, Any]
+                ) -> None:
+                    stage_callback(stage, status, payload)
+                    if stage_callback_outer is not None:
+                        stage_callback_outer(stage, status, payload)
+
+                stage_callback_outer = stage_callback_for_call
+                return self.localize(
+                    request.candidate_id,
+                    dry_run=False,
+                    stage_callback=combined_callback,
+                    _persist_projection=False,
+                )
+
+            stage_callback_for_call = stage_callback
+            return NativeLocalizationEngine(
+                native_runner,
+                engine_version=(
+                    f"{PROTOCOL}+krillin+{SOURCE_CONTENT_PLAN_VERSION}"
+                ),
+                profiles=(
+                    "default",
+                    "native-production",
+                    self.settings.localization_native_profile,
+                ),
+                configuration_fingerprint=configuration_fingerprint,
+            )
+        machine = YouDubMachineClient(
+            self.settings.youdub_python,
+            self.settings.youdub_repo,
+            self.settings.youdub_machine_script,
+            command_timeout_seconds=min(
+                300, self.settings.youdub_timeout_seconds
+            ),
+            environment_loader=lambda: {
+                "OPENAI_API_KEY": get_minimax_key(
+                    self.settings.minimax_region,
+                    self.settings.minimax_credential_product,
+                ),
+                "TRANSFER_HUB_YOUDUB_TRANSLATE_CONCURRENCY": str(
+                    self.settings.youdub_translate_concurrency
+                ),
+            },
+        )
+        return YouDubLocalizationEngine(
+            machine,
+            configuration_fingerprint=configuration_fingerprint,
+            max_runtime_seconds=self.settings.youdub_timeout_seconds,
+        )
+
+    def _localization_engine_configuration(
+        self, engine_id: str, profile: str
+    ) -> dict[str, Any]:
+        common = {
+            "engine_id": engine_id,
+            "profile": profile,
+            "origin_language": self.settings.origin_language,
+            "target_language": self.settings.target_language,
+        }
+        if engine_id == "native":
+            return {
+                **common,
+                "protocol": self.settings.dubbing_protocol,
+                "semantic_segmentation_version": (
+                    SEMANTIC_SEGMENTATION_VERSION
+                ),
+                "source_content_plan_version": SOURCE_CONTENT_PLAN_VERSION,
+                "spoken_text_protocol": SPOKEN_TEXT_PROTOCOL,
+                "subtitle_policy": SUBTITLE_POLICY,
+                "subtitle_protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
+                "quality_gate": self.settings.dubbing_quality_gate_version,
+                "tts_model": self.settings.minimax_tts_model,
+                "separator_preset": self.settings.audio_separator_preset,
+                "krillin_executable": str(self.settings.krillin_executable),
+            }
+        return {
+            **common,
+            "repo": str(self.settings.youdub_repo),
+            "python": str(self.settings.youdub_python),
+            "machine_interface": str(self.settings.youdub_machine_script),
+        }
+
+    @staticmethod
+    def _credential_file_fingerprint(path: Path) -> dict[str, Any]:
+        if not path.is_file():
+            return {"present": False, "sha256": "", "size": 0}
+        digest = hashlib.sha256()
+        size = 0
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+                size += len(chunk)
+        return {
+            "present": True,
+            "sha256": digest.hexdigest(),
+            "size": size,
+        }
+
+    @classmethod
+    def _credential_directory_fingerprint(
+        cls, path: Path
+    ) -> dict[str, Any]:
+        if not path.is_dir():
+            return {"present": False, "sha256": "", "file_count": 0}
+        entries = []
+        for item in sorted(
+            (candidate for candidate in path.rglob("*") if candidate.is_file()),
+            key=lambda candidate: candidate.as_posix(),
+        ):
+            fingerprint = cls._credential_file_fingerprint(item)
+            entries.append(
+                {
+                    "relative_path": item.relative_to(path).as_posix(),
+                    "sha256": fingerprint["sha256"],
+                    "size": fingerprint["size"],
+                }
+            )
+        return {
+            "present": True,
+            "sha256": cls._hash(entries),
+            "file_count": len(entries),
+        }
+
+    @classmethod
+    def _youdub_settings_fingerprint(
+        cls, database: Path
+    ) -> dict[str, Any]:
+        if not database.is_file():
+            return {"present": False, "sha256": "", "row_count": 0}
+        import sqlite3
+
+        try:
+            uri = f"{database.resolve().as_uri()}?mode=ro"
+            with sqlite3.connect(uri, uri=True, timeout=5) as connection:
+                rows = connection.execute(
+                    "SELECT key, value FROM settings ORDER BY key"
+                ).fetchall()
+        except (OSError, sqlite3.Error):
+            return {
+                "present": True,
+                "sha256": "",
+                "row_count": 0,
+                "readable": False,
+            }
+        return {
+            "present": True,
+            "sha256": cls._hash(
+                [
+                    {
+                        "key": str(key),
+                        "value_sha256": hashlib.sha256(
+                            str(value).encode("utf-8")
+                        ).hexdigest(),
+                    }
+                    for key, value in rows
+                ]
+            ),
+            "row_count": len(rows),
+            "readable": True,
+        }
 
     def _transcribe_native_chinese_audio(
         self,
@@ -3443,9 +3970,9 @@ class TransferService:
         )
         if (
             not source_text
-            or source_text != scripted_subtitle_text
+            or scripted_subtitle_text != scripted_spoken_text
             or scripted_spoken_text != validated_text
-            or source_text != dubbed_text
+            or scripted_subtitle_text != dubbed_text
         ):
             raise ValueError(
                 "quality gate found subtitle/script/audio text divergence"
@@ -3527,10 +4054,32 @@ class TransferService:
         }
 
     def translate_subtitles_once(self, candidate_id: str) -> dict[str, Any]:
+        return self._translate_subtitles_once(candidate_id)
+
+    def _translate_subtitles_once(
+        self,
+        candidate_id: str,
+        *,
+        reference_language: str | None = None,
+    ) -> dict[str, Any]:
         candidate = self.store.get_candidate(candidate_id)
         self._require_approved(candidate)
         workdir = self.settings.work_dir / candidate_id / "subtitle-comparison"
+        workdir.mkdir(parents=True, exist_ok=True)
         started = utc_now()
+        reference_language = (
+            reference_language
+            or str(
+                (
+                    candidate.get("metadata", {}).get(
+                        "native_localization", {}
+                    )
+                    or {}
+                ).get("subtitle_language")
+                or ""
+            )
+            or "zh-Hans,zh-CN,zh-TW,zh"
+        )
         english_path, english_caption_source = self.krillin.download_english_subtitle(
             candidate["source_url"], workdir, stem="english_official"
         )
@@ -3544,7 +4093,7 @@ class TransferService:
             try:
                 official_zh_path = self.krillin.download_official_subtitle(
                     candidate["source_url"],
-                    "zh-Hans,zh-CN,zh",
+                    reference_language,
                     workdir,
                     stem="chinese_official",
                 )
@@ -3571,11 +4120,21 @@ class TransferService:
             for cue in english_cues
         ]
         english_sha256 = hashlib.sha256(english_path.read_bytes()).hexdigest()
+        official_chinese_sha256 = (
+            hashlib.sha256(official_zh_path.read_bytes()).hexdigest()
+            if official_zh_path is not None
+            else None
+        )
+        target_locale = self.settings.target_language
         input_hash = self._hash(
             {
                 "source_url": candidate["source_url"],
                 "english_sha256": english_sha256,
+                "official_chinese_sha256": official_chinese_sha256,
+                "reference_language": reference_language,
+                "target_locale": target_locale,
                 "model": self.settings.minimax_model,
+                "subtitle_policy": SUBTITLE_POLICY,
                 "protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
             }
         )
@@ -3587,6 +4146,9 @@ class TransferService:
             translated_srt,
             english_cues,
             english_sha256,
+            official_chinese_sha256,
+            target_locale,
+            input_hash,
         )
         if cached is not None:
             source_protocol = cached.get("protocol")
@@ -3596,6 +4158,18 @@ class TransferService:
                 "cache_source_protocol": source_protocol,
                 "english_sha256": english_sha256,
                 "english_caption_source": english_caption_source,
+                "generated": True,
+                "source": (
+                    "minimax_full_context_from_english_official_comparison"
+                    if official_zh_path is not None
+                    else "minimax_full_context_from_english"
+                ),
+                "reference_language": (
+                    reference_language if official_zh_path is not None else None
+                ),
+                "official_chinese_sha256": official_chinese_sha256,
+                "target_locale": target_locale,
+                "input_hash": input_hash,
                 "cache_hit": True,
                 "generation_calls_this_run": 0,
             }
@@ -3609,6 +4183,17 @@ class TransferService:
             self.store.save_artifact(
                 candidate_id, "minimax_contextual_subtitle", translated_srt
             )
+            if official_zh_path is not None:
+                self.store.save_artifact(
+                    candidate_id,
+                    "official_chinese_reference_subtitle",
+                    official_zh_path,
+                    {
+                        "language": reference_language,
+                        "sha256": official_chinese_sha256,
+                        "usage": "comparison_only",
+                    },
+                )
             if comparison.exists():
                 self.store.save_artifact(
                     candidate_id, "subtitle_comparison", comparison
@@ -3633,14 +4218,28 @@ class TransferService:
                 and previous_failure.get("input_hash") == input_hash
                 and raw_path.is_file()
             ):
-                translations = self.minimax.parse_subtitle_translations(
-                    raw_path.read_text(encoding="utf-8"),
-                    [cue["id"] for cue in prompt_cues],
-                )
-                recovered_raw_completion = True
+                try:
+                    translations = self.minimax.parse_subtitle_translations(
+                        raw_path.read_text(encoding="utf-8"),
+                        [cue["id"] for cue in prompt_cues],
+                    )
+                    recovered_raw_completion = True
+                except RuntimeError:
+                    self.minimax.last_completion_content = ""
+                    translations = self.minimax.translate_subtitles_once(
+                        prompt_cues,
+                        target_locale=target_locale,
+                    )
+                    raw_path.write_text(
+                        self.minimax.last_completion_content,
+                        encoding="utf-8",
+                    )
             else:
                 self.minimax.last_completion_content = ""
-                translations = self.minimax.translate_subtitles_once(prompt_cues)
+                translations = self.minimax.translate_subtitles_once(
+                    prompt_cues,
+                    target_locale=target_locale,
+                )
                 raw_path.write_text(
                     self.minimax.last_completion_content,
                     encoding="utf-8",
@@ -3653,6 +4252,9 @@ class TransferService:
                 translations,
                 translated_srt,
             )
+            translated_srt_sha256 = hashlib.sha256(
+                translated_srt.read_bytes()
+            ).hexdigest()
             comparison_path = None
             if official_cues:
                 comparison_path = write_comparison_markdown(
@@ -3667,15 +4269,34 @@ class TransferService:
                 "model": self.settings.minimax_model,
                 "region": self.settings.minimax_region,
                 "protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
-                "generation_calls": 0 if recovered_raw_completion else 1,
+                "subtitle_policy": SUBTITLE_POLICY,
+                "generation_calls": (
+                    0
+                    if recovered_raw_completion
+                    else self.minimax.last_translation_generation_calls
+                ),
                 "generation_calls_this_run": (
-                    0 if recovered_raw_completion else 1
+                    0
+                    if recovered_raw_completion
+                    else self.minimax.last_translation_generation_calls
                 ),
                 "recovered_raw_completion": recovered_raw_completion,
                 "cache_hit": False,
                 "cue_count": len(english_cues),
                 "english_sha256": english_sha256,
                 "english_caption_source": english_caption_source,
+                "generated": True,
+                "source": (
+                    "minimax_full_context_from_english_official_comparison"
+                    if official_zh_path is not None
+                    else "minimax_full_context_from_english"
+                ),
+                "reference_language": (
+                    reference_language if official_zh_path is not None else None
+                ),
+                "official_chinese_sha256": official_chinese_sha256,
+                "target_locale": target_locale,
+                "input_hash": input_hash,
                 "resegmented_ids": resegmented_ids,
                 "english_subtitle": str(english_path),
                 "official_chinese_subtitle": (
@@ -3683,6 +4304,7 @@ class TransferService:
                 ),
                 "raw_completion": str(raw_path),
                 "translated_subtitle": str(translated_srt),
+                "translated_srt_sha256": translated_srt_sha256,
                 "comparison": (
                     str(comparison_path) if comparison_path else None
                 ),
@@ -3697,6 +4319,17 @@ class TransferService:
             self.store.save_artifact(
                 candidate_id, "minimax_contextual_subtitle", translated_srt
             )
+            if official_zh_path is not None:
+                self.store.save_artifact(
+                    candidate_id,
+                    "official_chinese_reference_subtitle",
+                    official_zh_path,
+                    {
+                        "language": reference_language,
+                        "sha256": official_chinese_sha256,
+                        "usage": "comparison_only",
+                    },
+                )
             if comparison_path is not None:
                 self.store.save_artifact(
                     candidate_id, "subtitle_comparison", comparison_path
@@ -3735,6 +4368,9 @@ class TransferService:
         translated_srt: Path,
         english_cues: list[Any],
         english_sha256: str,
+        official_chinese_sha256: str | None,
+        target_locale: str,
+        input_hash: str,
     ) -> dict[str, Any] | None:
         if not receipt_path.exists() or not translated_srt.exists():
             return None
@@ -3747,13 +4383,24 @@ class TransferService:
             return None
         if not receipt.get("ok") or receipt.get("model") != self.settings.minimax_model:
             return None
-        if receipt.get("protocol") not in {
-            FULL_CONTEXT_SUBTITLE_PROTOCOL,
-            "full-context-once-v1",
-        }:
+        if receipt.get("protocol") != FULL_CONTEXT_SUBTITLE_PROTOCOL:
             return None
         stored_hash = receipt.get("english_sha256")
-        if stored_hash and stored_hash != english_sha256:
+        if stored_hash != english_sha256:
+            return None
+        translated_srt_sha256 = hashlib.sha256(
+            translated_srt.read_bytes()
+        ).hexdigest()
+        if (
+            receipt.get("official_chinese_sha256")
+            != official_chinese_sha256
+            or receipt.get("target_locale") != target_locale
+            or receipt.get("generated") is not True
+            or receipt.get("input_hash") != input_hash
+            or receipt.get("subtitle_policy") != SUBTITLE_POLICY
+            or receipt.get("translated_srt_sha256")
+            != translated_srt_sha256
+        ):
             return None
         if len(translated_cues) != len(english_cues):
             return None

@@ -13,6 +13,7 @@ from transfer_hub.config import Settings
 from transfer_hub.dubbing.contracts import (
     DubbingUtterance,
     ScheduledUtterance,
+    SourceAudioDisposition,
     SourceAudioAnalysis,
     SourceEvent,
     SynthesisResult,
@@ -144,14 +145,31 @@ def test_track_assembly_and_sidechain_mux_preserve_video_duration(
         video_duration_ms=2500,
         source_audio=source_events,
         source_analysis=analysis,
+        preserved_source_spans=(
+            SourceAudioDisposition(
+                action="preserve",
+                start_ms=1800,
+                end_ms=2200,
+                evidence="untranslated_vocal_turn",
+                confidence=1.0,
+            ),
+        ),
     )
 
     assert receipt["speech_crop"] is False
     assert receipt["duration_ms"] == 2500
     assert receipt["source_events_reinserted"] == 1
     assert receipt["source_events_skipped_english"] == 1
+    assert receipt["preserved_source_spans"] == 1
+    assert receipt["preserved_source_duration_ms"] == 400
     with wave.open(str(track), "rb") as audio:
         assert audio.getnframes() == 60_000
+        audio.setpos(round(1.9 * 24_000))
+        preserved = np.frombuffer(
+            audio.readframes(round(0.1 * 24_000)),
+            dtype="<i2",
+        )
+        assert np.sqrt(np.mean(preserved.astype(np.float64) ** 2)) > 100
 
     output = tmp_path / "video_with_tts.mp4"
     mix = assembler.mux(

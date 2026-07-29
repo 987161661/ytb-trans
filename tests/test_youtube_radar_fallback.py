@@ -1,3 +1,6 @@
+import json
+from types import SimpleNamespace
+
 from transfer_hub.discovery import YouTubeDiscovery
 
 
@@ -67,6 +70,36 @@ def test_creator_discovery_falls_back_to_ytdlp_when_api_is_unreachable():
     discovery._discover_with_ytdlp = lambda value: [value["id"]]
 
     assert discovery.discover_creator(creator) == ["creator"]
+
+
+def test_creator_ytdlp_fallback_derives_thumbnail_when_flat_entry_omits_it(
+    monkeypatch,
+):
+    discovery = YouTubeDiscovery("", "US", "zh-Hans")
+    payload = {
+        "entries": [
+            {
+                "id": "video-id",
+                "url": "https://www.youtube.com/watch?v=video-id",
+                "title": "Fixture",
+            }
+        ]
+    }
+    monkeypatch.setattr(
+        "transfer_hub.discovery.subprocess.run",
+        lambda *_args, **_kwargs: SimpleNamespace(stdout=json.dumps(payload)),
+    )
+    creator = {
+        "id": "creator",
+        "name": "Creator",
+        "source_url": "https://youtube.com/@creator/videos",
+    }
+
+    candidates = discovery._discover_with_ytdlp(creator)
+
+    assert candidates[0].thumbnail_url == (
+        "https://i.ytimg.com/vi/video-id/hqdefault.jpg"
+    )
 
 
 def test_followed_creator_preserves_verified_video_native_localization():

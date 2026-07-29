@@ -334,6 +334,12 @@ class YouTubeDiscovery:
             source_id = item.get("id", "")
             if not source_id:
                 continue
+            thumbnails = item.get("thumbnails") or []
+            thumbnail = item.get("thumbnail") or (
+                thumbnails[-1].get("url", "") if thumbnails else ""
+            )
+            if not thumbnail:
+                thumbnail = f"https://i.ytimg.com/vi/{source_id}/hqdefault.jpg"
             metadata = {
                 "discovery": "yt-dlp-flat-playlist",
                 "creator_subscriber_count": int(
@@ -362,7 +368,7 @@ class YouTubeDiscovery:
                     or "",
                     duration_seconds=int(item.get("duration") or 0),
                     views=int(item.get("view_count") or 0),
-                    thumbnail_url=item.get("thumbnail") or "",
+                    thumbnail_url=thumbnail,
                     license_status=LicenseStatus(creator.get("license_status", "unknown")),
                     authorization_ref=creator.get("authorization_ref", ""),
                     metadata=metadata,
@@ -403,6 +409,8 @@ class YouTubeDiscovery:
             thumbnail = item.get("thumbnail") or (
                 thumbnails[-1].get("url", "") if thumbnails else ""
             )
+            if not thumbnail:
+                thumbnail = f"https://i.ytimg.com/vi/{source_id}/hqdefault.jpg"
             channel_id = item.get("channel_id") or item.get("uploader_id") or ""
             output.append(
                 Candidate(

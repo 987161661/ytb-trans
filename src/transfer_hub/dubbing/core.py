@@ -11,6 +11,7 @@ from typing import Any, Mapping, Sequence
 from .contracts import (
     PROTOCOL,
     QUALITY_GATE_VERSION,
+    SEMANTIC_SEGMENTATION_VERSION,
     CueReconciliation,
     DubbingScript,
     DubbingUtterance,
@@ -32,8 +33,22 @@ class DubbingScriptBuilder:
     """Build the single, character-conserving contract used by every provider."""
 
     _PUNCTUATED_FRAGMENT = re.compile(
-        r".*?[，。！？；：,.!?;:](?:[”’」』）)]*)|.+$",
+        r".*?[，、。！？；：,.!?;:](?:[”’」』）)]*)|.+$",
         re.DOTALL,
+    )
+    _SENTENCE_FRAGMENT = re.compile(
+        r".*?[。！？!?](?:[”’」』）)]*)|.+$",
+        re.DOTALL,
+    )
+    _SENTENCE_END = re.compile(r"[。！？!?](?:[”’」』）)]*)\s*$")
+    _SAFE_TTS_BOUNDARY = re.compile(
+        r"[，、。！？；：,.!?;:](?:[”’」』）)]*)\s*$"
+    )
+    _NON_SPEECH_ANNOTATION = re.compile(
+        r"^\s*(?:\[[^\]]+\]|【[^】]+】|\([^)]*\)|（[^）]*）)\s*$"
+    )
+    _INLINE_NON_SPEECH_ANNOTATION = re.compile(
+        r"\[[^\]]+\]|【[^】]+】"
     )
 
     def __init__(
@@ -202,11 +217,15 @@ class DubbingScriptBuilder:
             )
             previous_speaker_id = resolved_turns[-1].speaker_id
         bounded_fragments = [
-            (cue, bounded_text, bounded_turn)
+            (cue, sentence_text, sentence_turn)
             for cue, text, turn in fragments
             for bounded_text, bounded_turn in self._bound_fragment(
                 text,
                 turn,
+            )
+            for sentence_text, sentence_turn in self._split_sentence_fragments(
+                bounded_text,
+                bounded_turn,
             )
         ]
 
@@ -226,6 +245,20 @@ class DubbingScriptBuilder:
             )
             if utterances and self._can_join(utterances[-1], item):
                 utterances[-1] = self._join(utterances[-1], item)
+            elif utterances and self._unsafe_cross_cue_continuation(
+                utterances[-1],
+                item,
+            ):
+                if self._can_break_at_aligned_cue_boundary(
+                    utterances[-1],
+                    item,
+                ):
+                    utterances.append(item)
+                else:
+                    raise ValueError(
+                        "semantic continuation cannot satisfy the utterance "
+                        "limits at a safe semantic boundary"
+                    )
             else:
                 utterances.append(item)
 
@@ -236,6 +269,7 @@ class DubbingScriptBuilder:
         return DubbingScript(
             protocol=PROTOCOL,
             quality_gate_version=QUALITY_GATE_VERSION,
+            semantic_segmentation_version=SEMANTIC_SEGMENTATION_VERSION,
             source_text_sha256=hashlib.sha256(
                 normalize_spoken_text(source_text).encode("utf-8")
             ).hexdigest(),
@@ -244,6 +278,23 @@ class DubbingScriptBuilder:
             utterances=tuple(utterances),
             cue_reconciliations=tuple(reconciliations),
         )
+
+    def coalesce_short_orphans(
+        self,
+        script: DubbingScript,
+    ) -> DubbingScript:
+        """Re-join micro utterances after the spoken-text plan is finalized."""
+        utterances: list[DubbingUtterance] = []
+        for item in script.utterances:
+            if (
+                utterances
+                and self._is_short_orphan(item)
+                and self._can_join(utterances[-1], item)
+            ):
+                utterances[-1] = self._join(utterances[-1], item)
+            else:
+                utterances.append(item)
+        return replace(script, utterances=tuple(utterances))
 
     def _bound_fragment(
         self,
@@ -261,10 +312,7 @@ class DubbingScriptBuilder:
             if match.group(0)
         ]
         if len(pieces) < 2 or "".join(pieces) != text:
-            raise ValueError(
-                "utterance exceeds the 80-character/12-second limit and "
-                "cannot be split at a punctuation boundary"
-            )
+            pieces = self._hard_bound_pieces(text, turn)
         total_chars = max(len(text), 1)
         duration_ms = turn.duration_ms
         groups: list[tuple[str, int, int]] = []
@@ -338,6 +386,135 @@ class DubbingScriptBuilder:
                 )
             )
         return bounded
+
+    def _hard_bound_pieces(
+        self,
+        text: str,
+        turn: SourceTurn,
+    ) -> list[str]:
+        """Conservatively split an over-limit fragment without punctuation."""
+        total_chars = len(text)
+        if total_chars == 0:
+            return []
+        duration_ms = turn.duration_ms
+        pieces: list[str] = []
+        start_chars = 0
+        while start_chars < total_chars:
+            end_chars = min(start_chars + self.max_chars, total_chars)
+            while end_chars > start_chars:
+                start_ms = round(duration_ms * start_chars / total_chars)
+                end_ms = round(duration_ms * end_chars / total_chars)
+                if end_ms - start_ms <= self.max_utterance_ms:
+                    break
+                end_chars -= 1
+            if end_chars == start_chars:
+                raise ValueError(
+                    "utterance cannot satisfy the character/time limits "
+                    "without changing its text"
+                )
+            if end_chars < total_chars:
+                end_chars = self._safe_hard_boundary(
+                    text,
+                    start_chars,
+                    end_chars,
+                )
+            pieces.append(text[start_chars:end_chars])
+            start_chars = end_chars
+        if "".join(pieces) != text:
+            raise AssertionError("hard-bounded utterance split changed text")
+        return pieces
+
+    def _split_sentence_fragments(
+        self,
+        text: str,
+        turn: SourceTurn,
+    ) -> list[tuple[str, SourceTurn]]:
+        """Expose sentence endings before cross-cue joins choose TTS boundaries."""
+        coarse: list[str] = []
+        cursor = 0
+        for match in self._INLINE_NON_SPEECH_ANNOTATION.finditer(text):
+            if match.start() > cursor:
+                coarse.append(text[cursor : match.start()])
+            coarse.append(match.group(0))
+            cursor = match.end()
+        if cursor < len(text):
+            coarse.append(text[cursor:])
+        if not coarse:
+            coarse = [text]
+        pieces: list[str] = []
+        for value in coarse:
+            if self._NON_SPEECH_ANNOTATION.fullmatch(value):
+                pieces.append(value)
+                continue
+            pieces.extend(
+                match.group(0)
+                for match in self._PUNCTUATED_FRAGMENT.finditer(value)
+                if match.group(0)
+            )
+        if len(pieces) < 2 or "".join(pieces) != text:
+            return [(text, turn)]
+        total_chars = max(len(text), 1)
+        duration_ms = turn.duration_ms
+        fragments: list[tuple[str, SourceTurn]] = []
+        consumed_chars = 0
+        for piece in pieces:
+            start_chars = consumed_chars
+            consumed_chars += len(piece)
+            start_ms = turn.start_ms + round(
+                duration_ms * start_chars / total_chars
+            )
+            end_ms = turn.start_ms + round(
+                duration_ms * consumed_chars / total_chars
+            )
+            fragments.append(
+                (
+                    piece,
+                    replace(
+                        turn,
+                        start_ms=start_ms,
+                        end_ms=max(end_ms, start_ms + 1),
+                        events=tuple(
+                            event
+                            for event in turn.events
+                            if event.start_ms < end_ms
+                            and event.end_ms > start_ms
+                        ),
+                    ),
+                )
+            )
+        return fragments
+
+    def _safe_hard_boundary(
+        self,
+        text: str,
+        start_chars: int,
+        proposed_end_chars: int,
+    ) -> int:
+        for boundary in range(proposed_end_chars, start_chars, -1):
+            left = text[boundary - 1]
+            right = text[boundary]
+            if (
+                left.isspace()
+                or right.isspace()
+                or self._SAFE_TTS_BOUNDARY.search(text[start_chars:boundary])
+                or left == right
+                or self._character_group(left) != self._character_group(right)
+            ):
+                return boundary
+        raise ValueError(
+            "utterance exceeds its character/time limit without a safe "
+            "semantic boundary; refusing a possible word-internal split"
+        )
+
+    @staticmethod
+    def _character_group(value: str) -> str:
+        if "\u4e00" <= value <= "\u9fff":
+            return "han"
+        if value.isalpha():
+            return "alpha"
+        if value.isdigit():
+            return "digit"
+        return "other"
 
     @staticmethod
     def _turns_for_cue(
@@ -705,14 +882,80 @@ class DubbingScriptBuilder:
         return (
             previous.speaker_id == current.speaker_id
             and previous.source_overlap == current.source_overlap
-            and previous.original_end_ms - previous.original_start_ms
-            < self.min_utterance_ms
+            and not self._NON_SPEECH_ANNOTATION.fullmatch(
+                previous.spoken_text
+            )
+            and not self._NON_SPEECH_ANNOTATION.fullmatch(
+                current.spoken_text
+            )
+            and (
+                not self._SAFE_TTS_BOUNDARY.search(previous.spoken_text)
+                or self._SAFE_TTS_BOUNDARY.search(current.spoken_text)
+                or self._is_short_orphan(current)
+            )
+            and (
+                not self._SENTENCE_END.search(previous.spoken_text)
+                or (
+                    previous.original_end_ms - previous.original_start_ms
+                    < self.min_utterance_ms
+                    and self._SENTENCE_END.search(current.spoken_text)
+                )
+                or self._is_short_orphan(current)
+            )
             and current.original_start_ms - previous.original_end_ms
-            <= self.max_join_gap_ms
+            <= (
+                self.max_join_gap_ms
+                if self._SAFE_TTS_BOUNDARY.search(previous.spoken_text)
+                else self.max_speaker_gap_ms + self.max_boundary_intrusion_ms
+            )
             and current.original_end_ms - previous.original_start_ms
             <= self.max_utterance_ms
             and len(previous.spoken_text) + len(current.spoken_text)
             <= self.max_chars
+        )
+
+    def _is_short_orphan(self, utterance: DubbingUtterance) -> bool:
+        return (
+            utterance.original_end_ms - utterance.original_start_ms <= 500
+            and len(normalize_spoken_text(utterance.spoken_text)) <= 8
+        )
+
+    def _unsafe_cross_cue_continuation(
+        self,
+        previous: DubbingUtterance,
+        current: DubbingUtterance,
+    ) -> bool:
+        return (
+            previous.cue_ids[-1] != current.cue_ids[0]
+            and previous.speaker_id == current.speaker_id
+            and previous.source_overlap == current.source_overlap
+            and not self._NON_SPEECH_ANNOTATION.fullmatch(
+                previous.spoken_text
+            )
+            and not self._NON_SPEECH_ANNOTATION.fullmatch(
+                current.spoken_text
+            )
+            and not self._SAFE_TTS_BOUNDARY.search(previous.spoken_text)
+        )
+
+    def _can_break_at_aligned_cue_boundary(
+        self,
+        previous: DubbingUtterance,
+        current: DubbingUtterance,
+    ) -> bool:
+        combined_over_limit = (
+            current.original_end_ms - previous.original_start_ms
+            > self.max_utterance_ms
+            or len(previous.spoken_text) + len(current.spoken_text)
+            > self.max_chars
+        )
+        return (
+            combined_over_limit
+            and len(previous.cue_ids) >= 2
+            and previous.original_end_ms - previous.original_start_ms
+            >= self.min_utterance_ms
+            and current.original_start_ms - previous.original_end_ms
+            <= self.max_speaker_gap_ms + self.max_boundary_intrusion_ms
         )
 
     @staticmethod
@@ -720,9 +963,14 @@ class DubbingScriptBuilder:
         previous: DubbingUtterance, current: DubbingUtterance
     ) -> DubbingUtterance:
         text = previous.spoken_text + current.spoken_text
+        cue_ids = previous.cue_ids + tuple(
+            cue_id
+            for cue_id in current.cue_ids
+            if cue_id not in previous.cue_ids
+        )
         payload = {
             "protocol": PROTOCOL,
-            "cue_ids": [*previous.cue_ids, *current.cue_ids],
+            "cue_ids": list(cue_ids),
             "speaker_id": previous.speaker_id,
             "spoken_text": text,
             "start_ms": previous.original_start_ms,
@@ -742,7 +990,7 @@ class DubbingScriptBuilder:
         weight_total = previous_weight + current_weight
         return replace(
             previous,
-            cue_ids=previous.cue_ids + current.cue_ids,
+            cue_ids=cue_ids,
             spoken_text=text,
             subtitle_text=previous.subtitle_text + current.subtitle_text,
             original_end_ms=current.original_end_ms,
@@ -1254,15 +1502,28 @@ class SpeechValidator:
             for item in evidence.get("words") or ()
             if isinstance(item, Mapping)
         )
+        aligned_words = tuple(
+            (item, self._recognition_text(str(item.get("text") or "")))
+            for item in words
+        )
+        audible_words = tuple(
+            (item, normalized)
+            for item, normalized in aligned_words
+            if normalized
+        )
         last_expected = expected[-1:] if expected else ""
         last_word_text = (
-            self._recognition_text(str(words[-1].get("text") or ""))
-            if words
+            audible_words[-1][1]
+            if audible_words
             else ""
         )
         last_aligned = bool(last_expected and last_expected in last_word_text)
         audio_duration_ms = int(evidence.get("audio_duration_ms") or 0)
-        last_end_ms = int(words[-1].get("end_ms") or 0) if words else 0
+        last_end_ms = (
+            int(audible_words[-1][0].get("end_ms") or 0)
+            if audible_words
+            else 0
+        )
         tail_margin = max(audio_duration_ms - last_end_ms, 0)
         failures: list[str] = []
         if cer > self.max_cer:

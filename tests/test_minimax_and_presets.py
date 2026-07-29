@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from transfer_hub.adapters.minimax import (
     CandidateIntelligence,
@@ -190,6 +191,49 @@ class MiniMaxAdapterTest(unittest.TestCase):
         self.assertTrue(client.probe()["generation_verified"])
         self.assertEqual(attempts, 2)
 
+    def test_json_generation_survives_a_sustained_transient_transport_burst(
+        self,
+    ) -> None:
+        attempts = 0
+
+        def transport(_endpoint, _headers, _payload, _timeout):
+            nonlocal attempts
+            attempts += 1
+            if attempts <= 5:
+                raise MiniMaxTransientError(
+                    "ConnectError: SSL UNEXPECTED_EOF_WHILE_READING"
+                )
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                '{"topic_fit": 8,'
+                                '"selection_reason": "relevant",'
+                                '"chinese_title": "标题",'
+                                '"intro": "简介",'
+                                '"tags": ["科普"]}'
+                            )
+                        }
+                    }
+                ],
+                "base_resp": {"status_code": 0},
+            }
+
+        client = MiniMaxClient(
+            api_key="key",
+            region="cn",
+            transport=transport,
+        )
+        with patch("transfer_hub.adapters.minimax.time.sleep"):
+            result = client.generate_json_candidate(
+                system="Return JSON.",
+                prompt='{"title": "test"}',
+            )
+
+        self.assertEqual(result[0]["chinese_title"], "标题")
+        self.assertEqual(attempts, 6)
+
     def test_full_subtitle_translation_uses_extended_timeout(self) -> None:
         calls = []
 
@@ -226,6 +270,15 @@ class MiniMaxAdapterTest(unittest.TestCase):
         self.assertEqual(calls[0][3], 300)
         self.assertTrue(calls[0][2]["stream"])
         self.assertEqual(calls[0][2]["model"], "MiniMax-M3")
+        user_payload = json.loads(
+            calls[0][2]["messages"][1]["content"]
+        )
+        self.assertEqual(user_payload["target_locale"], "zh_cn")
+        self.assertEqual(
+            user_payload["cues"][0]["text"],
+            "Mathematics is broad.",
+        )
+        self.assertNotIn("official_chinese_reference", user_payload)
         prompt = calls[0][2]["messages"][0]["content"]
         self.assertIn("ASCII 双引号 U+0022", prompt)
         self.assertIn("中文全角引号", prompt)
@@ -279,6 +332,81 @@ class MiniMaxAdapterTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(RuntimeError, "cue count"):
             MiniMaxClient.parse_subtitle_translations(content, [1])
+
+    def test_subtitle_translation_maps_id_tagged_results_to_source_cues(self) -> None:
+        content = json.dumps(
+            {
+                "translations": [
+                    {"id": 9, "text": "\u7b2c\u4e8c\u6761\u3002"},
+                    {"id": 7, "text": "\u7b2c\u4e00\u6761\u3002"},
+                ]
+            },
+            ensure_ascii=False,
+        )
+
+        translated = MiniMaxClient.parse_subtitle_translations(content, [7, 9])
+
+        self.assertEqual(
+            translated,
+            [
+                {"id": 7, "text": "\u7b2c\u4e00\u6761\u3002"},
+                {"id": 9, "text": "\u7b2c\u4e8c\u6761\u3002"},
+            ],
+        )
+
+    def test_subtitle_translation_retries_once_with_id_contract_feedback(self) -> None:
+        responses = [
+            {
+                "translations": [
+                    "\u7b2c\u4e00\u6761\u3002",
+                    "\u9519\u8bef\u63d2\u5165\u7684\u4e00\u6761\u3002",
+                    "\u7b2c\u4e8c\u6761\u3002",
+                ]
+            },
+            {
+                "translations": [
+                    {"id": 7, "text": "\u7b2c\u4e00\u6761\u3002"},
+                    {"id": 9, "text": "\u7b2c\u4e8c\u6761\u3002"},
+                ]
+            },
+        ]
+        calls: list[dict[str, Any]] = []
+
+        def transport(url, headers, payload, timeout):
+            calls.append(payload)
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                responses[len(calls) - 1],
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ],
+                "base_resp": {"status_code": 0},
+            }
+
+        client = MiniMaxClient(
+            api_key="test-key",
+            region="global",
+            transport=transport,
+        )
+        translated = client.translate_subtitles_once(
+            [
+                {"id": 7, "text": "first"},
+                {"id": 9, "text": "second"},
+            ]
+        )
+
+        self.assertEqual([item["id"] for item in translated], [7, 9])
+        self.assertEqual(client.last_translation_generation_calls, 2)
+        retry_payload = json.loads(calls[1]["messages"][1]["content"])
+        self.assertEqual(
+            retry_payload["contract_repair"]["expected_ids"],
+            [7, 9],
+        )
 
     def test_empty_continuation_cue_is_deterministically_resegmented(self) -> None:
         cues = [

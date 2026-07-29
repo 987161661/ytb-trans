@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import hashlib
 import wave
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 
@@ -27,6 +28,7 @@ from transfer_hub.dubbing import (
 )
 from transfer_hub.dubbing.analysis import LocalAudioAnalysisClient
 from transfer_hub.dubbing.fallback.indextts2 import IndexTTS2Provider
+from transfer_hub.dubbing.subtitles import _rolling_text_chunks
 
 
 def _turn(
@@ -206,8 +208,28 @@ def test_script_reconciles_rolling_cue_overlap_before_speaker_assignment() -> No
     assert script.cue_reconciliations[0].display_end_ms == 4_000
     assert script.cue_reconciliations[0].ownership_end_ms == 2_000
     assert script.cue_reconciliations[0].mode == "rolling_overlap_trim"
+    assert script.to_dict()["semantic_segmentation_version"] == (
+        "semantic-segmentation-v8"
+    )
     restored = DubbingScript.from_dict(script.to_dict())
     assert restored.cue_reconciliations == script.cue_reconciliations
+    assert restored.semantic_segmentation_version == (
+        "semantic-segmentation-v8"
+    )
+
+
+def test_rolling_subtitle_chunks_preserve_text_without_long_blocks() -> None:
+    text = (
+        "想象一个数列，它让数学家和科学家着迷了数百年。"
+        "这个数列出现在自然、艺术和建筑中。"
+    )
+
+    chunks = _rolling_text_chunks(text)
+
+    assert "".join(chunks) == text
+    assert all(len(chunk) <= 28 for chunk in chunks)
+    assert not any(chunk.endswith("自然、") for chunk in chunks)
+    assert not any(chunk.startswith("艺术和建筑中") for chunk in chunks)
 
 
 def test_script_reconciles_a_tiny_next_speaker_intrusion() -> None:
@@ -440,6 +462,56 @@ def test_script_assigns_a_short_vad_gap_to_the_nearest_speaker() -> None:
     assert script.utterances[0].original_end_ms == 9_000
 
 
+def test_non_speech_annotation_is_not_a_cross_cue_continuation() -> None:
+    script = DubbingScriptBuilder(max_join_gap_ms=800).build(
+        [
+            SubtitleCue(1, 0, 500, "[音乐]"),
+            SubtitleCue(2, 3_300, 5_000, "看，这就是我的AI编程。"),
+        ],
+        SourceAudioAnalysis(
+            model_versions={},
+            turns=(_turn("speaker_a", 0, 5_000),),
+        ),
+        {
+            "speaker_a": {
+                "role": "host",
+                "cloud_voice_id": "voice-a",
+                "local_voice_ref": "a.wav",
+            }
+        },
+    )
+
+    assert [item.spoken_text for item in script.utterances] == [
+        "[音乐]",
+        "看，这就是我的AI编程。",
+    ]
+
+
+def test_inline_non_speech_annotation_exposes_a_timing_boundary() -> None:
+    script = DubbingScriptBuilder(max_utterance_ms=12_000).build(
+        [
+            SubtitleCue(1, 0, 10_500, "把学习计划做成一个[音乐]HTML"),
+            SubtitleCue(2, 10_500, 13_000, "文件。"),
+        ],
+        SourceAudioAnalysis(
+            model_versions={},
+            turns=(_turn("speaker_a", 0, 13_000),),
+        ),
+        {
+            "speaker_a": {
+                "role": "host",
+                "cloud_voice_id": "voice-a",
+                "local_voice_ref": "a.wav",
+            }
+        },
+    )
+
+    assert "[音乐]" in [item.spoken_text for item in script.utterances]
+    assert "".join(item.spoken_text for item in script.utterances) == (
+        "把学习计划做成一个[音乐]HTML文件。"
+    )
+
+
 def test_script_blocks_a_cue_too_far_from_any_speaker_turn() -> None:
     analysis = SourceAudioAnalysis(
         model_versions={},
@@ -543,24 +615,53 @@ def test_script_splits_an_over_limit_utterance_only_at_punctuation() -> None:
     assert "".join(item.spoken_text for item in script.utterances) == text
 
 
-def test_script_blocks_an_over_limit_unpunctuated_utterance() -> None:
+def test_script_splits_an_over_limit_unpunctuated_utterance() -> None:
     text = "\u7532" * 81
 
-    with pytest.raises(ValueError, match="punctuation"):
-        DubbingScriptBuilder(max_chars=80).build(
-            [SubtitleCue(1, 0, 5000, text)],
-            SourceAudioAnalysis(
-                model_versions={},
-                turns=(_turn("speaker_a", 0, 5000),),
-            ),
-            {
-                "speaker_a": {
-                    "role": "host",
-                    "cloud_voice_id": "voice-a",
-                    "local_voice_ref": "a.wav",
-                }
-            },
-        )
+    script = DubbingScriptBuilder(max_chars=80).build(
+        [SubtitleCue(1, 0, 5000, text)],
+        SourceAudioAnalysis(
+            model_versions={},
+            turns=(_turn("speaker_a", 0, 5000),),
+        ),
+        {
+            "speaker_a": {
+                "role": "host",
+                "cloud_voice_id": "voice-a",
+                "local_voice_ref": "a.wav",
+            }
+        },
+    )
+
+    assert len(script.utterances) == 2
+    assert all(len(item.spoken_text) <= 80 for item in script.utterances)
+    assert "".join(item.spoken_text for item in script.utterances) == text
+
+
+def test_script_splits_an_over_duration_unpunctuated_utterance() -> None:
+    text = "\u7532" * 28
+
+    script = DubbingScriptBuilder(max_utterance_ms=12_000).build(
+        [SubtitleCue(1, 0, 20_000, text)],
+        SourceAudioAnalysis(
+            model_versions={},
+            turns=(_turn("speaker_a", 0, 20_000),),
+        ),
+        {
+            "speaker_a": {
+                "role": "host",
+                "cloud_voice_id": "voice-a",
+                "local_voice_ref": "a.wav",
+            }
+        },
+    )
+
+    assert len(script.utterances) == 2
+    assert all(
+        item.original_end_ms - item.original_start_ms <= 12_000
+        for item in script.utterances
+    )
+    assert "".join(item.spoken_text for item in script.utterances) == text
 
 
 def test_script_joins_short_same_speaker_cues_to_the_four_second_target() -> None:
@@ -591,6 +692,297 @@ def test_script_joins_short_same_speaker_cues_to_the_four_second_target() -> Non
         (1, 2, 3),
         (4,),
     ]
+
+
+def test_same_speaker_cues_split_inside_a_word_are_one_tts_utterance() -> None:
+    script = DubbingScriptBuilder().build(
+        [
+            SubtitleCue(1, 0, 5_000, "我们必须认真制定策"),
+            SubtitleCue(2, 5_100, 10_000, "略来解决这个问题。"),
+        ],
+        SourceAudioAnalysis(
+            model_versions={},
+            turns=(_turn("speaker_a", 0, 10_000),),
+        ),
+        {
+            "speaker_a": {
+                "role": "host",
+                "cloud_voice_id": "voice-a",
+                "local_voice_ref": "a.wav",
+            }
+        },
+    )
+
+    assert len(script.utterances) == 1
+    assert script.utterances[0].cue_ids == (1, 2)
+    assert script.utterances[0].spoken_text == (
+        "我们必须认真制定策略来解决这个问题。"
+    )
+    assert script.utterances[0].subtitle_text == (
+        "我们必须认真制定策略来解决这个问题。"
+    )
+
+
+def test_long_half_captions_are_grouped_into_complete_tts_sentences() -> None:
+    texts = (
+        "如果每条字幕都被当成",
+        "一句话，语气就会中断。",
+        "所以跨字幕的半句必须",
+        "合并后再交给语音合成。",
+    )
+    cues = [
+        SubtitleCue(
+            index + 1,
+            index * 4_600,
+            index * 4_600 + 4_500,
+            text,
+        )
+        for index, text in enumerate(texts)
+    ]
+    script = DubbingScriptBuilder().build(
+        cues,
+        SourceAudioAnalysis(
+            model_versions={},
+            turns=(_turn("speaker_a", 0, 18_300),),
+        ),
+        {
+            "speaker_a": {
+                "role": "host",
+                "cloud_voice_id": "voice-a",
+                "local_voice_ref": "a.wav",
+            }
+        },
+    )
+
+    assert [item.cue_ids for item in script.utterances] == [
+        (1, 2),
+        (3, 4),
+    ]
+    assert [item.spoken_text for item in script.utterances] == [
+        texts[0] + texts[1],
+        texts[2] + texts[3],
+    ]
+    assert "".join(item.subtitle_text for item in script.utterances) == "".join(
+        texts
+    )
+
+
+def test_sentence_boundary_inside_a_cue_prevents_greedy_continuation_failure() -> None:
+    texts = (
+        "第一句话已经完整。第二句话需要我们去",
+        "应对，具体取决于",
+        "所面临的灾难。第三句话开始",
+    )
+    script = DubbingScriptBuilder(
+        min_utterance_ms=4_000,
+        max_utterance_ms=12_000,
+        max_chars=80,
+    ).build(
+        [
+            SubtitleCue(1, 0, 7_000, texts[0]),
+            SubtitleCue(2, 7_000, 10_000, texts[1]),
+            SubtitleCue(3, 10_000, 14_000, texts[2]),
+        ],
+        SourceAudioAnalysis(
+            model_versions={},
+            turns=(_turn("speaker_a", 0, 14_000),),
+        ),
+        {
+            "speaker_a": {
+                "role": "host",
+                "cloud_voice_id": "voice-a",
+                "local_voice_ref": "a.wav",
+            }
+        },
+    )
+
+    assert [item.spoken_text for item in script.utterances] == [
+        "第一句话已经完整。",
+        "第二句话需要我们去应对，",
+        "具体取决于所面临的灾难。",
+        "第三句话开始",
+    ]
+    assert "".join(item.spoken_text for item in script.utterances) == "".join(
+        texts
+    )
+
+
+def test_aligned_cue_boundary_breaks_unpunctuated_continuation_at_time_limit() -> None:
+    texts = (
+        "艺术和建筑中",
+        "它被用来分析金融",
+        "市场和设计算法这就是",
+        "斐波那契数列",
+    )
+    script = DubbingScriptBuilder(
+        min_utterance_ms=4_000,
+        max_utterance_ms=12_000,
+        max_chars=80,
+    ).build(
+        [
+            SubtitleCue(1, 0, 3_000, texts[0]),
+            SubtitleCue(2, 3_000, 6_000, texts[1]),
+            SubtitleCue(3, 6_000, 9_000, texts[2]),
+            SubtitleCue(4, 9_000, 13_800, texts[3]),
+        ],
+        SourceAudioAnalysis(
+            model_versions={},
+            turns=(_turn("speaker_a", 0, 13_800),),
+        ),
+        {
+            "speaker_a": {
+                "role": "host",
+                "cloud_voice_id": "voice-a",
+                "local_voice_ref": "a.wav",
+            }
+        },
+    )
+
+    assert [item.cue_ids for item in script.utterances] == [
+        (1, 2, 3),
+        (4,),
+    ]
+    assert "".join(item.spoken_text for item in script.utterances) == "".join(
+        texts
+    )
+
+
+def test_short_same_speaker_orphan_is_joined_before_a_hard_speaker_boundary() -> None:
+    script = DubbingScriptBuilder(
+        min_utterance_ms=4_000,
+        max_utterance_ms=12_000,
+        max_chars=80,
+    ).build(
+        [
+            SubtitleCue(
+                1,
+                9_309,
+                17_129,
+                "佩图尼亚的哼歌声……越来越戏剧化。",
+            ),
+            SubtitleCue(2, 17_129, 17_360, "平奇："),
+            SubtitleCue(
+                3,
+                17_360,
+                21_680,
+                "年轻的绝地武士们，今天你们要面对挑战。",
+            ),
+        ],
+        SourceAudioAnalysis(
+            model_versions={},
+            turns=(
+                _turn("speaker_a", 9_309, 17_360),
+                _turn("speaker_b", 17_360, 21_680),
+            ),
+        ),
+        {
+            "speaker_a": {
+                "role": "host",
+                "cloud_voice_id": "voice-a",
+                "local_voice_ref": "a.wav",
+            },
+            "speaker_b": {
+                "role": "guest_1",
+                "cloud_voice_id": "voice-b",
+                "local_voice_ref": "b.wav",
+            },
+        },
+    )
+
+    assert [item.cue_ids for item in script.utterances] == [
+        (1, 2),
+        (3,),
+    ]
+    assert script.utterances[0].spoken_text.endswith("平奇：")
+
+
+def test_short_orphan_is_rejoined_after_non_speech_becomes_spoken_text() -> None:
+    builder = DubbingScriptBuilder(
+        min_utterance_ms=4_000,
+        max_utterance_ms=12_000,
+        max_chars=80,
+    )
+    script = builder.build(
+        [
+            SubtitleCue(1, 9_309, 17_129, "[佩图尼亚在哼歌]"),
+            SubtitleCue(2, 17_129, 17_360, "平奇："),
+        ],
+        SourceAudioAnalysis(
+            model_versions={},
+            turns=(_turn("speaker_a", 9_309, 17_360),),
+        ),
+        {
+            "speaker_a": {
+                "role": "host",
+                "cloud_voice_id": "voice-a",
+                "local_voice_ref": "a.wav",
+            },
+        },
+    )
+    assert len(script.utterances) == 2
+    planned = replace(
+        script,
+        utterances=(
+            replace(script.utterances[0], spoken_text="佩图尼亚在哼歌"),
+            replace(script.utterances[1], spoken_text="平奇"),
+        ),
+    )
+
+    coalesced = builder.coalesce_short_orphans(planned)
+
+    assert len(coalesced.utterances) == 1
+    assert coalesced.utterances[0].spoken_text == "佩图尼亚在哼歌平奇"
+    assert coalesced.utterances[0].subtitle_text == "[佩图尼亚在哼歌]平奇："
+
+
+def test_over_limit_clause_may_pause_at_a_chinese_comma() -> None:
+    script = DubbingScriptBuilder(max_chars=12).build(
+        [
+            SubtitleCue(1, 0, 4_000, "如果需要重新设计，"),
+            SubtitleCue(2, 4_100, 8_000, "就必须保留完整语义。"),
+        ],
+        SourceAudioAnalysis(
+            model_versions={},
+            turns=(_turn("speaker_a", 0, 8_000),),
+        ),
+        {
+            "speaker_a": {
+                "role": "host",
+                "cloud_voice_id": "voice-a",
+                "local_voice_ref": "a.wav",
+            }
+        },
+    )
+
+    assert [item.spoken_text for item in script.utterances] == [
+        "如果需要重新设计，",
+        "就必须保留完整语义。",
+    ]
+
+
+def test_unpunctuated_hard_limit_refuses_to_split_inside_a_chinese_word() -> None:
+    with pytest.raises(ValueError, match="safe semantic boundary"):
+        DubbingScriptBuilder(max_chars=9).build(
+            [
+                SubtitleCue(
+                    1,
+                    0,
+                    6_000,
+                    "我们必须认真制定策略然后执行",
+                )
+            ],
+            SourceAudioAnalysis(
+                model_versions={},
+                turns=(_turn("speaker_a", 0, 6_000),),
+            ),
+            {
+                "speaker_a": {
+                    "role": "host",
+                    "cloud_voice_id": "voice-a",
+                    "local_voice_ref": "a.wav",
+                }
+            },
+        )
 
 
 def test_host_voice_is_stable_per_creator_without_persisting_voiceprints(
@@ -875,6 +1267,27 @@ def test_validator_rejects_missing_tail_even_when_the_file_has_audio() -> None:
     assert result.passed is False
     assert "cer" in result.failures
     assert "last_character" in result.failures
+
+
+def test_validator_ignores_trailing_punctuation_only_alignment_tokens() -> None:
+    result = SpeechValidator(max_cer=0.02, tail_margin_ms=80).validate(
+        "佩图尼亚在哼歌——或者说在'唱歌'。",
+        {
+            "transcript": "佩图尼亚在哼歌，或者说在唱歌。",
+            "words": [
+                {"text": "唱", "start_ms": 4880, "end_ms": 4960},
+                {"text": "歌", "start_ms": 4960, "end_ms": 5680},
+                {"text": "'", "start_ms": 5680, "end_ms": 5760},
+            ],
+            "audio_duration_ms": 5852,
+            "clipped": False,
+            "long_silence_ms": 0,
+        },
+    )
+
+    assert result.passed is True
+    assert result.last_character_aligned is True
+    assert result.tail_margin_ms == 172
 
 
 def test_validator_requires_protected_terms_and_eighty_ms_tail() -> None:

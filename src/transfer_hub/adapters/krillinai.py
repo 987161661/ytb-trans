@@ -451,6 +451,7 @@ class KrillinAIAdapter:
                 f"KrillinAI CLI not built: {self.settings.krillin_executable}"
             )
         workdir.mkdir(parents=True, exist_ok=True)
+        prepared_native: Path | None = None
         if prepared_subtitle is not None:
             if not prepared_subtitle.is_file():
                 raise FileNotFoundError(
@@ -507,18 +508,21 @@ class KrillinAIAdapter:
             )
             if downloaded:
                 downloaded[0].replace(origin_video)
-        subtitle_matches = sorted(
-            workdir.glob("native_target_subtitle*.srt"),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
-        )
         if not origin_video.is_file():
             raise FileNotFoundError("native audio download produced no video")
-        if not subtitle_matches:
-            raise FileNotFoundError(
-                "native subtitle download produced no target SRT"
+        if prepared_native is not None:
+            native_subtitle = prepared_native
+        else:
+            subtitle_matches = sorted(
+                workdir.glob("native_target_subtitle*.srt"),
+                key=lambda path: path.stat().st_mtime,
+                reverse=True,
             )
-        native_subtitle = subtitle_matches[0]
+            if not subtitle_matches:
+                raise FileNotFoundError(
+                    "native subtitle download produced no target SRT"
+                )
+            native_subtitle = subtitle_matches[0]
         target_subtitle = workdir / "target_language_srt.srt"
         bilingual_subtitle = workdir / "bilingual_srt.srt"
         normalized_subtitle = normalize_srt_layout(
@@ -1106,6 +1110,7 @@ class KrillinAIAdapter:
             "background_audio": "audio_separation/background_preserved.wav",
             "removed_speech": "audio_separation/speech_removed.wav",
             "source_audio_analysis": "source_audio_analysis.json",
+            "source_content_plan": "source_content_plan.json",
             "speaker_cast": "speaker_cast.json",
             "dubbing_script": "dubbing_script.json",
             "spoken_text_plan": "spoken_text_plan.json",

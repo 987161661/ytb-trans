@@ -60,6 +60,7 @@ class Settings:
     minimax_api_key: str = ""
     minimax_model: str = "MiniMax-M3"
     minimax_timeout_seconds: float = 60
+    minimax_max_transient_attempts: int = 6
     minimax_vision_command: str = "uvx"
     minimax_vision_package: str = "minimax-coding-plan-mcp"
     minimax_vision_timeout_seconds: float = 120
@@ -162,6 +163,21 @@ class Settings:
     cover_comfyui_clip: str = "qwen_3_4b.safetensors"
     cover_comfyui_vae: str = "flux2-vae.safetensors"
     cover_comfyui_steps: int = 20
+    localization_default_engine: str = "native"
+    localization_native_profile: str = "native-production"
+    localization_quality_gate_version: str = "localization-quality-v1"
+    youdub_repo: Path = Path("components/YouDub-webui")
+    youdub_python: Path = Path(
+        "components/YouDub-webui/.venv/Scripts/python.exe"
+    )
+    youdub_machine_script: Path = Path("scripts/youdub-machine-interface.py")
+    youdub_profile: str = "default"
+    youdub_timeout_seconds: int = 21600
+    youdub_translate_concurrency: int = 4
+    acceptance_per_engine: int = 2
+    acceptance_max_attempts: int = 8
+    acceptance_max_duration_seconds: int = 300
+    acceptance_seed: str = "transfer-hub-modular-v1"
 
 
 def load_settings(path: str | Path = "config.toml") -> Settings:
@@ -188,6 +204,16 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
     tasks = raw.get("tasks", {})
     audio_cpp = raw.get("audio_cpp", {})
     network = raw.get("network", {})
+    localization = raw.get("localization", {})
+    youdub = raw.get("youdub", {})
+    acceptance = raw.get("acceptance", {})
+    localization_default_engine = str(
+        localization.get("default_engine", "native")
+    ).strip().lower()
+    if localization_default_engine not in {"native", "youdub"}:
+        raise ValueError(
+            "localization.default_engine must be 'native' or 'youdub'"
+        )
     dubbing_rollout_mode = str(
         dubbing_v2.get("rollout_mode", "shadow")
     ).strip().lower()
@@ -293,6 +319,9 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
         minimax_api_key=minimax_api_key,
         minimax_model=minimax.get("model", "MiniMax-M3"),
         minimax_timeout_seconds=float(minimax.get("timeout_seconds", 60)),
+        minimax_max_transient_attempts=max(
+            1, int(minimax.get("max_transient_attempts", 6))
+        ),
         minimax_vision_command=minimax.get("vision_command", "uvx"),
         minimax_vision_package=minimax.get(
             "vision_package", "minimax-coding-plan-mcp"
@@ -535,4 +564,45 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
         cover_comfyui_steps=max(
             1, int(cover_typography.get("steps", 20))
         ),
+        localization_default_engine=localization_default_engine,
+        localization_native_profile=str(
+            localization.get("native_profile", "native-production")
+        ).strip(),
+        localization_quality_gate_version=str(
+            localization.get(
+                "quality_gate_version", "localization-quality-v1"
+            )
+        ).strip(),
+        youdub_repo=resolved(
+            youdub.get("repo_dir", "components/YouDub-webui")
+        ),
+        youdub_python=resolved(
+            youdub.get(
+                "python", "components/YouDub-webui/.venv/Scripts/python.exe"
+            )
+        ),
+        youdub_machine_script=resolved(
+            youdub.get(
+                "machine_script", "scripts/youdub-machine-interface.py"
+            )
+        ),
+        youdub_profile=str(youdub.get("profile", "default")).strip(),
+        youdub_timeout_seconds=max(
+            60, int(youdub.get("timeout_seconds", 21600))
+        ),
+        youdub_translate_concurrency=max(
+            1, min(32, int(youdub.get("translate_concurrency", 4)))
+        ),
+        acceptance_per_engine=max(
+            1, int(acceptance.get("per_engine", 2))
+        ),
+        acceptance_max_attempts=max(
+            1, int(acceptance.get("max_attempts", 8))
+        ),
+        acceptance_max_duration_seconds=max(
+            15, int(acceptance.get("max_duration_seconds", 300))
+        ),
+        acceptance_seed=str(
+            acceptance.get("seed", "transfer-hub-modular-v1")
+        ).strip(),
     )

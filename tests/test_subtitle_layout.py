@@ -159,3 +159,69 @@ def test_reconcile_spoken_cues_audits_events_and_orphan_tail_caption():
         "non_speech_event",
         "orphan_tail_caption",
     ]
+
+
+def test_reconcile_spoken_cues_excludes_annotation_split_across_rolling_cues():
+    cues = parse_srt(
+        """\
+1
+00:00:00,000 --> 00:00:01,000
+正常台词。
+
+2
+00:00:01,000 --> 00:00:02,000
+[佩图尼亚在哼歌
+
+3
+00:00:02,000 --> 00:00:03,000
+/“唱歌”]
+"""
+    )
+    analysis = SourceAudioAnalysis(
+        model_versions={},
+        turns=(SourceTurn("speaker_1", 0, 3_000),),
+    )
+
+    spoken, audit = reconcile_spoken_cues(
+        cues,
+        analysis,
+        video_duration_ms=3_000,
+        max_speaker_gap_ms=3_000,
+    )
+
+    assert [cue.text for cue in spoken] == ["正常台词。"]
+    assert [item.cue_id for item in audit] == [2, 3]
+    assert all(item.mode == "non_speech_event" for item in audit)
+
+
+def test_reconcile_spoken_cues_removes_display_only_speaker_label():
+    cues = parse_srt(
+        """\
+1
+00:00:00,000 --> 00:00:04,000
+平奇：“年轻的绝地武士们，今天你们要面对一场挑战。”
+"""
+    )
+    analysis = SourceAudioAnalysis(
+        model_versions={},
+        turns=(
+            SourceTurn("speaker_1", 0, 500),
+            SourceTurn("speaker_2", 500, 4_000),
+        ),
+    )
+
+    spoken, audit = reconcile_spoken_cues(
+        cues,
+        analysis,
+        video_duration_ms=4_000,
+        max_speaker_gap_ms=3_000,
+    )
+
+    assert [cue.text for cue in spoken] == [
+        "“年轻的绝地武士们，今天你们要面对一场挑战。”"
+    ]
+    assert spoken[0].start_ms == 500
+    assert [item.mode for item in audit] == [
+        "display_only_speaker_label"
+    ]
+    assert audit[0].ownership_start_ms == 500
