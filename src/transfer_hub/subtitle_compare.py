@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .adapters.audio_cpp import SubtitleCue
+from .dubbing.contracts import SubtitleCue
 
 
 def resegment_empty_translations(

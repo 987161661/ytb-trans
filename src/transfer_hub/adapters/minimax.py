@@ -115,6 +115,48 @@ class MiniMaxClient:
             raise RuntimeError("MiniMax probe returned content that did not satisfy the OK contract")
         return {**self.status(), "generation_verified": True}
 
+    def generate_json_candidate(
+        self,
+        *,
+        system: str,
+        prompt: str,
+        max_completion_tokens: int = 8192,
+        temperature: float = 0.3,
+        timeout_seconds: float | None = None,
+    ) -> tuple[dict[str, Any], str]:
+        """Return an untrusted JSON object plus raw content for domain validation."""
+        content = self._complete(
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+            max_completion_tokens=max_completion_tokens,
+            temperature=temperature,
+            timeout_seconds=timeout_seconds,
+            stream=self._uses_default_transport,
+            max_attempts=2,
+        )
+        cleaned = strip_thinking(content)
+        try:
+            parsed = json.loads(cleaned)
+        except json.JSONDecodeError as exc:
+            repaired = repair_unescaped_json_string_quotes(cleaned)
+            if repaired == cleaned:
+                raise RuntimeError(
+                    "MiniMax structured generation returned invalid JSON"
+                ) from exc
+            try:
+                parsed = json.loads(repaired)
+            except json.JSONDecodeError as repaired_exc:
+                raise RuntimeError(
+                    "MiniMax structured generation returned invalid JSON"
+                ) from repaired_exc
+        if not isinstance(parsed, dict):
+            raise RuntimeError(
+                "MiniMax structured generation must return a JSON object"
+            )
+        return parsed, content
+
     def analyze_candidate(
         self,
         candidate: dict[str, Any],
@@ -135,11 +177,17 @@ class MiniMaxClient:
             "source_transcript": source_transcript.strip(),
         }
         system = (
-            "你是知识科普视频的选题与中文编辑智能体。只能依据给定 facts，不能虚构视频内容、"
-            "作者立场或实验结论。输出严格 JSON，不要输出 Markdown。"
+            "你是熟悉 B 站知识区观众、内容生态与标题表达方式的资深视频策划和中文编辑。"
+            "本项目的核心目标观众是“关总”；你要像真正了解这位观众的内容主编一样，"
+            "判断他在 B 站信息流里是否会停下来并点进视频。"
+            "只能依据给定 facts，不能虚构视频内容、作者立场或实验结论。"
+            "输出严格 JSON，不要输出 Markdown。"
         )
         prompt = {
-            "task": "评估视频与主题的相关性，并生成忠实、克制的中文预加工文案",
+            "task": (
+                "评估视频与主题的相关性，并为本地化成片生成适合 B 站发布的中文标题主体、"
+                "简介和标签"
+            ),
             "facts": facts,
             "schema": {
                 "topic_fit": "integer 0..100",
@@ -150,7 +198,26 @@ class MiniMaxClient:
             },
             "rules": [
                 "简介只概括输入明确支持的信息",
-                "标题与封面不得使用无法证实的绝对化或结果性承诺",
+                (
+                    "完整字幕是标题创作的第一依据，必须先通读 source_transcript 的全部内容，"
+                    "再决定标题；source_title 只作为背景参考。"
+                ),
+                (
+                    "chinese_title 不是对 source_title 的简单翻译，也不是对视频内容的平铺概括。"
+                    "唯一首要目标是：让关总在 B 站信息流中看到后产生明确的点击理由并愿意点进去，"
+                    "同时符合 B 站调性，并准确兑现视频实际内容。"
+                ),
+                (
+                    "请根据完整字幕自行判断最值得传播的具体观点、反差、问题或观看收益；"
+                    "不要为了覆盖全部内容而牺牲标题的点击动机。"
+                ),
+                (
+                    "在内部构思至少 5 个方向明显不同的候选标题，比较它们对 B 站目标观众的点击吸引力、"
+                    "尤其是对关总的点击吸引力、内容兑现度和记忆点，只输出胜出的一个 chinese_title，"
+                    "不要输出候选列表或评选过程。"
+                ),
+                "标题不得虚构、夸张或使用输入无法证实的绝对化和结果性承诺",
+                "chinese_title 只输出标题主体，不要添加【中译】；该前缀由发布系统统一添加",
                 "不得省略来源作者；来源声明由系统另行拼接",
             ],
         }
@@ -233,84 +300,6 @@ class MiniMaxClient:
         )
         return self.parse_subtitle_translations(content, expected_ids)
 
-    def shorten_dubbing_text(
-        self, text: str, *, target_ratio: float
-    ) -> str:
-        """Regenerate one local rewrite only when its output violates the contract."""
-        last_error: RuntimeError | None = None
-        for _contract_attempt in range(2):
-            try:
-                return self._shorten_dubbing_text_once(
-                    text,
-                    target_ratio=target_ratio,
-                )
-            except MiniMaxTransientError:
-                raise
-            except RuntimeError as exc:
-                last_error = exc
-        raise last_error or RuntimeError(
-            "MiniMax dubbing rewrite failed structural validation"
-        )
-
-    def _shorten_dubbing_text_once(
-        self, text: str, *, target_ratio: float
-    ) -> str:
-        """Shorten one Chinese dubbing chunk without changing its claims."""
-        source = " ".join(text.split()).strip()
-        if not source:
-            raise ValueError("dubbing text is empty")
-        ratio = min(0.98, max(0.45, float(target_ratio)))
-        target_characters = max(1, round(len(source) * ratio))
-        payload = {
-            "task": "压缩中文配音文案，使其能在更短时间内自然说完。",
-            "source_text": source,
-            "target_characters": target_characters,
-            "rules": [
-                "忠实保留原意，不增加新事实",
-                "不得删除或改变数字、专有名词、否定关系和因果关系",
-                "优先删除重复修饰、口水词和可省略的句式",
-                "使用自然、可朗读的简体中文",
-                "只返回严格 JSON，不要 Markdown",
-            ],
-            "schema": {"text": "shortened Chinese dubbing text"},
-        }
-        content = self._complete(
-            [
-                {
-                    "role": "system",
-                    "content": (
-                        "你是知识科普视频的中文配音编辑。"
-                        "只做等义压缩，不能改变事实或论证方向。"
-                    ),
-                },
-                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-            ],
-            max_completion_tokens=8192,
-            temperature=0.05,
-            timeout_seconds=max(self.timeout_seconds, 300),
-            stream=True,
-            max_attempts=8,
-        )
-        try:
-            parsed = json.loads(strip_thinking(content))
-        except json.JSONDecodeError as exc:
-            raise RuntimeError("MiniMax dubbing rewrite returned invalid JSON") from exc
-        rewritten = (
-            str(parsed.get("text") or "").strip()
-            if isinstance(parsed, dict)
-            else ""
-        )
-        if not rewritten or len(rewritten) >= len(source):
-            raise RuntimeError("MiniMax dubbing rewrite did not shorten the text")
-        protected = re.findall(r"[A-Za-z][A-Za-z0-9._+-]*|\d+(?:\.\d+)?", source)
-        missing = [token for token in protected if token not in rewritten]
-        if missing:
-            raise RuntimeError(
-                "MiniMax dubbing rewrite removed protected terms: "
-                + ", ".join(missing[:8])
-            )
-        return rewritten
-
     @staticmethod
     def parse_subtitle_translations(
         content: str, expected_ids: list[int]
@@ -319,9 +308,17 @@ class MiniMaxClient:
         try:
             parsed = json.loads(cleaned)
         except json.JSONDecodeError as exc:
-            raise RuntimeError(
-                "MiniMax subtitle translation returned invalid JSON"
-            ) from exc
+            repaired = repair_unescaped_json_string_quotes(cleaned)
+            if repaired == cleaned:
+                raise RuntimeError(
+                    "MiniMax subtitle translation returned invalid JSON"
+                ) from exc
+            try:
+                parsed = json.loads(repaired)
+            except json.JSONDecodeError as repaired_exc:
+                raise RuntimeError(
+                    "MiniMax subtitle translation returned invalid JSON"
+                ) from repaired_exc
         if not isinstance(parsed, dict) or set(parsed) != {"translations"}:
             raise RuntimeError(
                 "MiniMax subtitle translation has an invalid root schema"
@@ -522,6 +519,49 @@ class MiniMaxClient:
             "choices": [{"message": {"content": content_text}}],
             "base_resp": base_resp,
         }
+
+
+def repair_unescaped_json_string_quotes(value: str) -> str:
+    """Repair only quote characters that cannot close the active JSON string."""
+    output: list[str] = []
+    in_string = False
+    escaped = False
+    inner_quote_open = True
+    replacements = 0
+    length = len(value)
+    for index, character in enumerate(value):
+        if not in_string:
+            output.append(character)
+            if character == '"':
+                in_string = True
+                escaped = False
+                inner_quote_open = True
+            continue
+        if escaped:
+            output.append(character)
+            escaped = False
+            continue
+        if character == "\\":
+            output.append(character)
+            escaped = True
+            continue
+        if character != '"':
+            output.append(character)
+            continue
+        next_index = index + 1
+        while next_index < length and value[next_index].isspace():
+            next_index += 1
+        next_character = value[next_index] if next_index < length else ""
+        if next_character in {",", "]", "}", ":"} or not next_character:
+            output.append(character)
+            in_string = False
+            continue
+        output.append("“" if inner_quote_open else "”")
+        inner_quote_open = not inner_quote_open
+        replacements += 1
+    if in_string or replacements == 0:
+        return value
+    return "".join(output)
 
 
 def validate_candidate_intelligence(value: Any) -> CandidateIntelligence:

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import Settings
+from .dubbing.contracts import PROTOCOL
 from .adapters.audio_separator import AudioSeparatorAdapter
 from .adapters.social_upload import SocialAutoUploadAdapter
 
@@ -54,10 +55,15 @@ class RuntimeReadiness:
             self._tool("yt-dlp", "YouTube fallback download/discovery"),
             self._tool("ffmpeg", "video rendering"),
         ]
-        if self._uses_minimax_tts:
-            checks.append(self._minimax_tts(audio_tts_status or {}))
-        elif self._uses_audio_cpp:
-            checks.append(self._audio_cpp(audio_tts_status or {}))
+        if self._uses_dubbing_v2:
+            status = audio_tts_status or {}
+            checks.extend(
+                (
+                    self._minimax_tts(status.get("primary") or status),
+                    self._audio_cpp(status.get("fallback") or {}),
+                    self._dubbing_analysis(status.get("analysis") or {}),
+                )
+            )
         else:
             checks.append(self._tool("edge-tts", "Chinese speech synthesis"))
         counts = {
@@ -167,6 +173,31 @@ class RuntimeReadiness:
                 "AI cover localization requires MiniMax visual understanding.",
                 "Configure the MiniMax Token Plan credential.",
                 ("agent_preprocess", "live_publish"),
+            )
+        if self.settings.cover_typography_enabled:
+            from .adapters.comfyui_cover import ComfyUICoverClient
+
+            local = ComfyUICoverClient(
+                base_url=self.settings.cover_comfyui_url,
+                timeout_seconds=self.settings.cover_comfyui_timeout_seconds,
+                unet=self.settings.cover_comfyui_unet,
+                clip=self.settings.cover_comfyui_clip,
+                vae=self.settings.cover_comfyui_vae,
+                steps=self.settings.cover_comfyui_steps,
+            ).status()
+            if not local["ready"]:
+                return ReadinessCheck(
+                    "cover_generation",
+                    "blocked",
+                    "Local typography cover mode is enabled but ComfyUI is unavailable.",
+                    f"Start the configured ComfyUI instance at {self.settings.cover_comfyui_url}.",
+                    ("agent_preprocess", "live_publish"),
+                )
+            return ReadinessCheck(
+                "cover_generation",
+                "ready",
+                "MiniMax typography design, local Flux clean plate, and deterministic Chinese rendering are ready.",
+                required_for=("agent_preprocess", "live_publish"),
             )
         if not self.settings.cover_seedream_api_key:
             return ReadinessCheck(
@@ -332,19 +363,28 @@ class RuntimeReadiness:
         )
 
     def _audio_cpp(self, status: dict[str, Any]) -> ReadinessCheck:
-        if not self.settings.audio_cpp_voice_ref.is_file():
+        missing_refs = [
+            value
+            for value in self.settings.dubbing_local_voice_refs
+            if not Path(value).is_file()
+        ]
+        if missing_refs:
             return ReadinessCheck(
-                "audio_cpp_index_tts2",
+                "indextts2_fallback",
                 "blocked",
-                f"IndexTTS2 reference voice is missing: {self.settings.audio_cpp_voice_ref}.",
-                "Set audio_cpp.voice_ref to a readable reference WAV.",
+                "Synthetic IndexTTS2 references are missing: "
+                + ", ".join(missing_refs)
+                + ".",
+                "Run D:/LocalToolset/audio/runtime/"
+                "provision-synthetic-voices.ps1.",
                 ("localize", "live_publish"),
             )
-        if status.get("available") and status.get("model_available"):
+        if status.get("available"):
             return ReadinessCheck(
-                "audio_cpp_index_tts2",
+                "indextts2_fallback",
                 "ready",
-                f"audio.cpp is serving model '{self.settings.audio_cpp_model}'.",
+                "IndexTTS2 fallback is serving model "
+                f"'{self.settings.audio_cpp_model}' with four synthetic voices.",
                 required_for=("localize", "live_publish"),
             )
         models = ", ".join(status.get("models") or [])
@@ -355,10 +395,11 @@ class RuntimeReadiness:
             else "audio.cpp IndexTTS2 service is not reachable."
         )
         return ReadinessCheck(
-            "audio_cpp_index_tts2",
+            "indextts2_fallback",
             "blocked",
             detail,
-            "Start D:/LocalToolset/audio with an IndexTTS2 model entry, then restart the worker.",
+            "Start D:/LocalToolset/audio/runtime/start-index-tts2.ps1, "
+            "then restart the worker.",
             ("localize", "live_publish"),
         )
 
@@ -386,22 +427,36 @@ class RuntimeReadiness:
             ("localize", "live_publish"),
         )
 
-    @property
-    def _uses_audio_cpp(self) -> bool:
-        return self.settings.tts_provider.casefold() in {
-            "index-tts2",
-            "indextts2",
-            "audio.cpp",
-            "audio-cpp",
-        }
+    def _dubbing_analysis(self, status: dict[str, Any]) -> ReadinessCheck:
+        if (
+            status.get("status") == "ok"
+            and status.get("protocol")
+            == self.settings.dubbing_protocol
+            and not status.get("missing")
+        ):
+            return ReadinessCheck(
+                "dubbing_analysis_v2",
+                "ready",
+                "Loopback diarization, prosody and speech validation are ready.",
+                required_for=("localize", "live_publish"),
+            )
+        detail = str(
+            status.get("error")
+            or ", ".join(str(value) for value in status.get("missing") or ())
+            or "analysis service is not reachable"
+        )
+        return ReadinessCheck(
+            "dubbing_analysis_v2",
+            "blocked",
+            f"Dubbing V2 local analysis is unavailable: {detail}.",
+            "Start D:/LocalToolset/audio/runtime/start-analysis.ps1 "
+            "after installing all analysis models.",
+            ("localize", "live_publish"),
+        )
 
     @property
-    def _uses_minimax_tts(self) -> bool:
-        return self.settings.tts_provider.casefold() in {
-            "minimax",
-            "minimax-tts",
-            "speech-2.8",
-        }
+    def _uses_dubbing_v2(self) -> bool:
+        return self.settings.dubbing_protocol == PROTOCOL
 
     def _tool(self, command: str, purpose: str) -> ReadinessCheck:
         path = shutil.which(command)

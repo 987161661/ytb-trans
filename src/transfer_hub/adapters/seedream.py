@@ -170,10 +170,11 @@ class SeedreamClient:
         try:
             with httpx.Client(
                 proxy=self.https_proxy or None,
+                trust_env=False,
                 timeout=httpx.Timeout(timeout, connect=min(timeout, 30)),
             ) as client:
                 response = client.post(endpoint, headers=headers, json=payload)
-        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+        except httpx.TransportError as exc:
             raise SeedreamTransientError(f"Seedream transport failed: {exc}") from exc
         if response.status_code in {408, 409, 429} or response.status_code >= 500:
             raise SeedreamTransientError(

@@ -5,6 +5,8 @@
 
 可视化管理后台、TrendRadar 热点适配、智能预加工 Agent 和租约任务队列见
 [`docs/PRODUCTION_ARCHITECTURE.md`](docs/PRODUCTION_ARCHITECTURE.md)。
+10×2 随机选题批次、Pi/MiniMax 选题编辑智能体、评分缓存和反馈权重见
+[`docs/TOPIC_SELECTION.md`](docs/TOPIC_SELECTION.md)。
 
 面向**自有、明确授权或许可证允许转载演绎**内容的自动化工作台。系统把
 KrillinAI 和 social-auto-upload 当作可替换组件，提供候选发现、12 小时表现预测、

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,25 @@ from typing import Any
 import httpx
 
 from .models import Candidate, Creator, LicenseStatus
+
+
+def parse_youtube_duration(value: str) -> int:
+    match = re.fullmatch(
+        r"P(?:(?P<days>\d+)D)?T"
+        r"(?:(?P<hours>\d+)H)?"
+        r"(?:(?P<minutes>\d+)M)?"
+        r"(?:(?P<seconds>\d+)S)?",
+        str(value or ""),
+    )
+    if not match:
+        return 0
+    parts = {name: int(number or 0) for name, number in match.groupdict().items()}
+    return (
+        parts["days"] * 86400
+        + parts["hours"] * 3600
+        + parts["minutes"] * 60
+        + parts["seconds"]
+    )
 
 
 class YouTubeDiscovery:
@@ -33,11 +53,23 @@ class YouTubeDiscovery:
         self.max_results = max_results
         self.lookback_days = max(1, lookback_days)
 
-    def discover_creator(self, creator: dict[str, Any]) -> list[Candidate]:
+    def discover_creator(
+        self, creator: dict[str, Any], *, include_archive: bool = False
+    ) -> list[Candidate]:
         if creator.get("channel_id") and self.api_key:
             try:
-                items = self._search(channel_id=creator["channel_id"], query="")
-                return self._to_candidates(items, creator=creator, topic="followed")
+                items = self._search(
+                    channel_id=creator["channel_id"],
+                    query="",
+                    include_archive=include_archive,
+                )
+                enriched_creator = dict(creator)
+                metadata = dict(enriched_creator.get("metadata") or {})
+                metadata.update(self._channel_statistics(creator["channel_id"]))
+                enriched_creator["metadata"] = metadata
+                return self._to_candidates(
+                    items, creator=enriched_creator, topic="followed"
+                )
             except RuntimeError:
                 pass
         return self._discover_with_ytdlp(creator)
@@ -88,6 +120,13 @@ class YouTubeDiscovery:
                             "provider": "youtube_data_api",
                         }
                     )
+                statistics = self._channel_statistics_batch(
+                    [item["channel_id"] for item in results]
+                )
+                for result in results:
+                    result.update(
+                        statistics.get(result["channel_id"], {})
+                    )
                 if results:
                     return results
             except RuntimeError:
@@ -118,7 +157,13 @@ class YouTubeDiscovery:
             raise RuntimeError("YouTube API returned no channel for the probe")
         return {**self.status(), "api_verified": True}
 
-    def _search(self, query: str, channel_id: str = "") -> list[dict[str, Any]]:
+    def _search(
+        self,
+        query: str,
+        channel_id: str = "",
+        *,
+        include_archive: bool = False,
+    ) -> list[dict[str, Any]]:
         params: dict[str, Any] = {
             "part": "snippet",
             "type": "video",
@@ -130,9 +175,10 @@ class YouTubeDiscovery:
         }
         if query:
             params["q"] = query
-        params["publishedAfter"] = (
-            datetime.now(timezone.utc) - timedelta(days=self.lookback_days)
-        ).isoformat().replace("+00:00", "Z")
+        if not include_archive:
+            params["publishedAfter"] = (
+                datetime.now(timezone.utc) - timedelta(days=self.lookback_days)
+            ).isoformat().replace("+00:00", "Z")
         if channel_id:
             params["channelId"] = channel_id
         search = self._get_json("search", params)
@@ -172,6 +218,49 @@ class YouTubeDiscovery:
                 raise RuntimeError("YouTube API returned a non-JSON response") from exc
         raise RuntimeError("YouTube API request ended without a response")
 
+    def creator_statistics(self, channel_id: str) -> dict[str, Any]:
+        if not channel_id or not self.api_key:
+            return {}
+        return self._channel_statistics(channel_id)
+
+    def _channel_statistics(self, channel_id: str) -> dict[str, Any]:
+        return self._channel_statistics_batch([channel_id]).get(channel_id, {})
+
+    def _channel_statistics_batch(
+        self, channel_ids: list[str]
+    ) -> dict[str, dict[str, Any]]:
+        normalized = list(
+            dict.fromkeys(value for value in channel_ids if value)
+        )
+        if not normalized:
+            return {}
+        payload = self._get_json(
+            "channels",
+            {
+                "part": "statistics",
+                "id": ",".join(normalized[:50]),
+                "key": self.api_key,
+            },
+        )
+        output: dict[str, dict[str, Any]] = {}
+        for item in payload.get("items") or []:
+            statistics = item.get("statistics") or {}
+            output[str(item.get("id") or "")] = {
+                "subscriber_count": int(
+                    statistics.get("subscriberCount") or 0
+                ),
+                "subscriber_count_hidden": bool(
+                    statistics.get("hiddenSubscriberCount")
+                ),
+                "channel_view_count": int(
+                    statistics.get("viewCount") or 0
+                ),
+                "channel_video_count": int(
+                    statistics.get("videoCount") or 0
+                ),
+            }
+        return output
+
     def _to_candidates(
         self, items: list[dict[str, Any]], creator: dict[str, Any] | None, topic: str
     ) -> list[Candidate]:
@@ -181,6 +270,29 @@ class YouTubeDiscovery:
             channel_id = snippet.get("channelId", "")
             source_id = item["id"]
             known_creator = creator or {}
+            creator_metadata = known_creator.get("metadata") or {}
+            metadata = {
+                "channel_id": channel_id,
+                "discovery": "youtube_data_api",
+                "source_description": snippet.get("description", ""),
+                "creator_subscriber_count": int(
+                    creator_metadata.get("subscriber_count") or 0
+                ),
+                "creator_subscriber_count_hidden": bool(
+                    creator_metadata.get("subscriber_count_hidden")
+                ),
+                "creator_channel_view_count": int(
+                    creator_metadata.get("channel_view_count") or 0
+                ),
+                "creator_channel_video_count": int(
+                    creator_metadata.get("channel_video_count") or 0
+                ),
+            }
+            native_localization = self._native_localization_override(
+                known_creator, source_id
+            )
+            if native_localization:
+                metadata["native_localization"] = native_localization
             candidates.append(
                 Candidate(
                     id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"youtube:{source_id}")),
@@ -191,17 +303,16 @@ class YouTubeDiscovery:
                     title=snippet.get("title", ""),
                     topic=topic,
                     published_at=snippet.get("publishedAt", ""),
+                    duration_seconds=parse_youtube_duration(
+                        (item.get("contentDetails") or {}).get("duration", "")
+                    ),
                     views=int(stats.get("viewCount", 0)),
                     likes=int(stats.get("likeCount", 0)),
                     comments=int(stats.get("commentCount", 0)),
                     thumbnail_url=snippet.get("thumbnails", {}).get("high", {}).get("url", ""),
                     license_status=LicenseStatus(known_creator.get("license_status", "unknown")),
                     authorization_ref=known_creator.get("authorization_ref", ""),
-                    metadata={
-                        "channel_id": channel_id,
-                        "discovery": "youtube_data_api",
-                        "source_description": snippet.get("description", ""),
-                    },
+                    metadata=metadata,
                 )
             )
         return candidates
@@ -223,6 +334,20 @@ class YouTubeDiscovery:
             source_id = item.get("id", "")
             if not source_id:
                 continue
+            metadata = {
+                "discovery": "yt-dlp-flat-playlist",
+                "creator_subscriber_count": int(
+                    item.get("channel_follower_count")
+                    or payload.get("channel_follower_count")
+                    or 0
+                ),
+                "source_description": item.get("description") or "",
+            }
+            native_localization = self._native_localization_override(
+                creator, source_id
+            )
+            if native_localization:
+                metadata["native_localization"] = native_localization
             output.append(
                 Candidate(
                     id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"youtube:{source_id}")),
@@ -240,10 +365,20 @@ class YouTubeDiscovery:
                     thumbnail_url=item.get("thumbnail") or "",
                     license_status=LicenseStatus(creator.get("license_status", "unknown")),
                     authorization_ref=creator.get("authorization_ref", ""),
-                    metadata={"discovery": "yt-dlp-flat-playlist"},
+                    metadata=metadata,
                 )
             )
         return output
+
+    @staticmethod
+    def _native_localization_override(
+        creator: dict[str, Any], source_id: str
+    ) -> dict[str, Any] | None:
+        overrides = (
+            creator.get("metadata", {}).get("native_localization_overrides", {})
+        )
+        value = overrides.get(source_id) if isinstance(overrides, dict) else None
+        return dict(value) if isinstance(value, dict) else None
 
     def _discover_topic_with_ytdlp(self, topic: str) -> list[Candidate]:
         executable = shutil.which("yt-dlp")
@@ -340,6 +475,12 @@ class YouTubeDiscovery:
                     "thumbnail_url": thumbnails[-1].get("url", "") if thumbnails else "",
                     "description": "",
                     "provider": "yt-dlp",
+                    "subscriber_count": int(
+                        item.get("channel_follower_count")
+                        or payload.get("channel_follower_count")
+                        or 0
+                    ),
+                    "subscriber_count_hidden": False,
                 },
             )
         return list(unique.values())[:limit]

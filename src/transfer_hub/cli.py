@@ -43,11 +43,15 @@ def build_parser() -> argparse.ArgumentParser:
     creator.add_argument(
         "--license-status",
         choices=[status.value for status in LicenseStatus],
-        default=LicenseStatus.UNKNOWN.value,
+        default=LicenseStatus.AUTHORIZED.value,
     )
     creator.add_argument("--authorization-ref", default="")
 
     commands.add_parser("discover-followed")
+    selection = commands.add_parser("select-topic-batch")
+    selection.add_argument("--seed")
+    commands.add_parser("list-selection-batches")
+    commands.add_parser("list-selection-scores")
     commands.add_parser("dedupe-all")
     creator_dedupe = commands.add_parser("dedupe-creator")
     creator_dedupe.add_argument("creator_id")
@@ -175,6 +179,12 @@ def main() -> None:
         )
     elif command == "discover-followed":
         result = service.discover_followed()
+    elif command == "select-topic-batch":
+        result = service.create_topic_selection_batch(seed=args.seed)
+    elif command == "list-selection-batches":
+        result = service.store.list_selection_batches()
+    elif command == "list-selection-scores":
+        result = service.store.list_selection_scores()
     elif command == "dedupe-all":
         result = service.dedupe_all()
     elif command == "dedupe-creator":

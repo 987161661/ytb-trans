@@ -60,6 +60,16 @@ class TaskHardeningTest(unittest.TestCase):
         store.initialize()
         return store
 
+    def test_store_waits_for_transient_database_writer_contention(self) -> None:
+        with TemporaryDirectory() as directory:
+            store = self.make_store(directory)
+            with store.connect() as connection:
+                busy_timeout = connection.execute(
+                    "PRAGMA busy_timeout"
+                ).fetchone()[0]
+
+            self.assertEqual(busy_timeout, 30_000)
+
     def test_concurrent_claim_is_atomic(self) -> None:
         with TemporaryDirectory() as directory:
             store = self.make_store(directory)
@@ -217,14 +227,13 @@ class TaskHardeningTest(unittest.TestCase):
                 "subtitle_full_context",
             )
 
-    def test_published_production_schedules_automatic_12h_feedback(self) -> None:
+    def test_published_production_skips_feedback_and_queues_next_discovery(self) -> None:
         with TemporaryDirectory() as directory:
             store = self.make_store(directory)
             job = TaskQueue(store).enqueue(
                 "candidate.production",
                 {"candidate_id": "candidate-1", "execute_publish": None},
             )
-            before = datetime.now(timezone.utc)
 
             TaskExecutor(
                 _ProductionService(store, published=True), _UnusedRadar()
@@ -235,11 +244,16 @@ class TaskHardeningTest(unittest.TestCase):
                 for item in store.list_jobs(limit=10)
                 if item["kind"] == "monitor.once"
             ]
-            self.assertEqual(len(feedback), 1)
-            available = datetime.fromisoformat(feedback[0]["available_at"])
-            self.assertGreaterEqual(
-                available,
-                before + timedelta(hours=11, minutes=59),
+            discovery = [
+                item
+                for item in store.list_jobs(limit=10)
+                if item["kind"] == "discovery.followed"
+            ]
+            self.assertEqual(feedback, [])
+            self.assertEqual(len(discovery), 1)
+            self.assertEqual(
+                discovery[0]["payload"]["after_candidate_id"],
+                "candidate-1",
             )
 
 

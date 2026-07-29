@@ -28,6 +28,10 @@ class _Executor:
         return self.result
 
 
+class _DeferredError(RuntimeError):
+    retry_after_seconds = 600
+
+
 class TaskQueueTest(unittest.TestCase):
     def test_jobs_are_idempotent_claimed_and_completed_with_events(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -80,6 +84,48 @@ class TaskQueueTest(unittest.TestCase):
 
             self.assertEqual(result["job"]["status"], "dead")
             self.assertIn("bad contract", store.get_job(job["id"])["last_error"])
+
+    def test_worker_honors_exception_retry_after(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp) / "db.sqlite")
+            store.initialize()
+            job = TaskQueue(store).enqueue("publish", {}, max_attempts=2)
+            before = datetime.now(timezone.utc)
+
+            result = Worker(
+                store, _Executor(error=_DeferredError("rate limited"))
+            ).run_once()
+
+            self.assertEqual(result["job"]["status"], "queued")
+            self.assertEqual(result["job"]["attempts"], 0)
+            available = datetime.fromisoformat(result["job"]["available_at"])
+            self.assertGreaterEqual(
+                (available - before).total_seconds(), 599
+            )
+            event = store.job_events(job["id"])[-1]
+            self.assertEqual(event["event"], "deferred")
+            self.assertEqual(event["payload"]["delay_seconds"], 600)
+
+    def test_manual_retry_can_be_scheduled_for_later(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            store = Store(Path(temp) / "db.sqlite")
+            store.initialize()
+            job = TaskQueue(store).enqueue("publish", {}, max_attempts=1)
+            Worker(
+                store, _Executor(error=RuntimeError("failed"))
+            ).run_once()
+            before = datetime.now(timezone.utc)
+
+            retried = store.retry_job(job["id"], delay_seconds=600)
+
+            self.assertEqual(retried["status"], "queued")
+            available = datetime.fromisoformat(retried["available_at"])
+            self.assertGreaterEqual(
+                (available - before).total_seconds(), 599
+            )
+            event = store.job_events(job["id"])[-1]
+            self.assertEqual(event["event"], "manually_retried")
+            self.assertEqual(event["payload"]["delay_seconds"], 600)
 
 
 class RadarTest(unittest.TestCase):

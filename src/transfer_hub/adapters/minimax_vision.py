@@ -42,16 +42,8 @@ class MiniMaxVisionClient:
         *,
         additional_instruction: str | None = None,
     ) -> dict[str, Any]:
-        if not self.api_key:
-            raise MiniMaxVisionError(
-                "MiniMax cover analysis requires MINIMAX_API_KEY"
-            )
-        if not reference.is_file():
-            raise FileNotFoundError(f"cover reference does not exist: {reference}")
-        if reference.stat().st_size > 20 * 1024 * 1024:
-            raise ValueError("MiniMax understand_image accepts images up to 20 MB")
         prompt = self._analysis_prompt(candidate, additional_instruction)
-        raw = self.transport(reference, prompt, self.timeout_seconds)
+        raw = self.understand_image(reference, prompt)
         try:
             parsed = self._parse_json(raw)
             response_format = "json"
@@ -93,6 +85,21 @@ class MiniMaxVisionClient:
             "response_format": response_format,
             "raw_response": raw,
         }
+
+    def understand_image(self, reference: Path, prompt: str) -> str:
+        """Run one validated official understand_image call for a domain prompt."""
+        if not self.api_key:
+            raise MiniMaxVisionError(
+                "MiniMax cover analysis requires MINIMAX_API_KEY"
+            )
+        if not reference.is_file():
+            raise FileNotFoundError(f"cover reference does not exist: {reference}")
+        if reference.stat().st_size > 20 * 1024 * 1024:
+            raise ValueError("MiniMax understand_image accepts images up to 20 MB")
+        prompt = prompt.strip()
+        if not prompt:
+            raise ValueError("MiniMax image prompt cannot be empty")
+        return self.transport(reference, prompt, self.timeout_seconds)
 
     def status(self) -> dict[str, Any]:
         return {
@@ -240,9 +247,17 @@ class MiniMaxVisionClient:
         creationflags = (
             subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         )
+        command = [self.command]
+        if Path(self.command).stem.casefold() == "uvx":
+            # minimax-coding-plan-mcp 0.0.4 imports FastMCP from the
+            # pre-2.0 Python SDK, but its published dependency has no upper
+            # bound. MCP 2.0 removed that module, so keep the official server
+            # on its compatible SDK line.
+            command.extend(["--with", "mcp>=1.6,<2"])
+        command.extend([self.package, "-y"])
         try:
             process = subprocess.Popen(
-                [self.command, self.package, "-y"],
+                command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import traceback
+import wave
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -17,6 +18,7 @@ from typing import Any
 
 PACKAGE_VERSION = "0.44.5"
 DEFAULT_PRESET = "instrumental_clean"
+MIN_SEPARATOR_INPUT_SECONDS = 60.0
 
 
 def utc_now() -> str:
@@ -108,6 +110,90 @@ def extract_clip(
     )
     if result.returncode:
         raise RuntimeError(f"FFmpeg extraction failed: {result.stderr[-2000:]}")
+
+
+def prepare_separator_input(
+    ffmpeg: str,
+    source: Path,
+    padded_output: Path,
+    *,
+    minimum_duration_seconds: float = MIN_SEPARATOR_INPUT_SECONDS,
+) -> tuple[Path, float, bool]:
+    with wave.open(str(source), "rb") as input_audio:
+        source_duration = (
+            input_audio.getnframes() / float(input_audio.getframerate())
+        )
+    if source_duration <= 0:
+        raise RuntimeError(f"Extracted audio is empty: {source}")
+    if source_duration >= minimum_duration_seconds:
+        return source, source_duration, False
+
+    padded_output.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(source),
+        "-af",
+        f"apad=whole_dur={minimum_duration_seconds:.3f}",
+        "-t",
+        f"{minimum_duration_seconds:.3f}",
+        "-ac",
+        "2",
+        "-ar",
+        "44100",
+        "-c:a",
+        "pcm_s16le",
+        str(padded_output),
+    ]
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if result.returncode:
+        raise RuntimeError(
+            f"FFmpeg short-input padding failed: {result.stderr[-2000:]}"
+        )
+    return padded_output, source_duration, True
+
+
+def trim_audio(ffmpeg: str, path: Path, duration_seconds: float) -> None:
+    temporary = path.with_name(f"{path.stem}.trimmed{path.suffix}")
+    command = [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(path),
+        "-t",
+        f"{duration_seconds:.9f}",
+        "-ac",
+        "2",
+        "-ar",
+        "44100",
+        "-c:a",
+        "pcm_s16le",
+        str(temporary),
+    ]
+    result = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if result.returncode:
+        temporary.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"FFmpeg separated-output trim failed: {result.stderr[-2000:]}"
+        )
+    temporary.replace(path)
 
 
 def gpu_snapshot() -> dict[str, Any]:
@@ -250,6 +336,30 @@ def run(args: argparse.Namespace) -> int:
             "ffmpeg": ffmpeg,
             "bytes": clip_path.stat().st_size,
         }
+        padded_input_path = output_dir / "separator_input_padded.wav"
+        separator_input, source_duration, short_input_padded = (
+            prepare_separator_input(
+                ffmpeg,
+                clip_path,
+                padded_input_path,
+            )
+        )
+        receipt["clip"].update(
+            {
+                "source_duration_seconds": round(source_duration, 3),
+                "separator_input": str(separator_input),
+                "short_input_padded": short_input_padded,
+            }
+        )
+        if short_input_padded:
+            receipt["stages"]["pad_short_input"] = {
+                "ok": True,
+                "minimum_duration_seconds": MIN_SEPARATOR_INPUT_SECONDS,
+                "source_duration_seconds": round(source_duration, 3),
+                "separator_duration_seconds": audio_metrics(separator_input)[
+                    "duration_seconds"
+                ],
+            }
         atomic_json(receipt_path, receipt)
 
         import onnxruntime as ort
@@ -302,7 +412,7 @@ def run(args: argparse.Namespace) -> int:
 
         separation_started = time.perf_counter()
         output_files = separator.separate(
-            str(clip_path),
+            str(separator_input),
             custom_output_names={
                 "Instrumental": "background_preserved",
                 "Vocals": "speech_removed",
@@ -329,6 +439,11 @@ def run(args: argparse.Namespace) -> int:
                         f"{[str(path) for path in resolved_outputs]}"
                     )
                 expected[name] = matches[0]
+
+        if short_input_padded:
+            for path in expected.values():
+                trim_audio(ffmpeg, path, source_duration)
+            padded_input_path.unlink(missing_ok=True)
 
         input_metrics = audio_metrics(clip_path)
         output_metrics = {

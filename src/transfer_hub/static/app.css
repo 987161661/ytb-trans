@@ -63,6 +63,8 @@ h2 { font-size: 27px; letter-spacing: -.02em; }
 .button:hover { border-color: var(--cyan); transform: translateY(-1px); }
 .button:focus-visible, input:focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
 .button.primary { background: var(--cyan); border-color: var(--cyan); color: #061113; font-weight: 700; }
+.button.warning { border-color: #76582d; color: var(--amber); background: #271f14; }
+.button.warning:hover { border-color: var(--amber); }
 .button.small { padding: 7px 10px; font-size: 12px; }
 .button:disabled { cursor: not-allowed; opacity: .45; transform: none; }
 .orbit-panel { margin-top: 42px; border: 1px solid var(--line); background: rgba(12, 24, 29, .78); border-radius: var(--radius); overflow: hidden; }
@@ -261,6 +263,11 @@ input { min-width: 300px; padding: 10px 12px; border-radius: 8px; border: 1px so
 .creator-row { display: grid; grid-template-columns: 48px minmax(180px, 1.2fr) minmax(170px, .8fr) 120px auto; gap: 14px; align-items: center; padding: 14px 16px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); }
 .creator-row.disabled { opacity: .55; }
 .creator-identity h3 { margin: 0; font-size: 14px; }
+.creator-title-line { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.subscriber-signal, .authorization-chip { display: inline-flex; align-items: center; min-height: 20px; padding: 3px 7px; border: 1px solid; border-radius: 999px; font: 700 9px Consolas, monospace; white-space: nowrap; }
+.subscriber-signal { border-color: #31515b; color: #9ecbd1; background: #0b2026; }
+.authorization-chip.authorized { border-color: #285e56; color: var(--cyan); background: #102b28; }
+.authorization-chip.unauthorized { border-color: #704146; color: #ffaaa5; background: #2b181b; }
 .creator-identity p { display: flex; flex-wrap: wrap; gap: 5px; margin: 7px 0 0; }
 .creator-identity p span { padding: 3px 6px; border-radius: 4px; background: #15262c; color: var(--muted); font-size: 9px; }
 .creator-channel small, .creator-channel code, .creator-dedupe small, .creator-dedupe strong { display: block; }
@@ -269,7 +276,7 @@ input { min-width: 300px; padding: 10px 12px; border-radius: 8px; border: 1px so
 .creator-dedupe strong { color: var(--muted); font: 10px Consolas, monospace; }
 .creator-dedupe .dedupe-clear { color: var(--cyan); }
 .creator-dedupe .dedupe-duplicate { color: var(--red); }
-.creator-actions { display: flex; justify-content: flex-end; gap: 7px; }
+.creator-actions { display: flex; justify-content: flex-end; gap: 7px; flex-wrap: wrap; }
 .creator-actions a { text-decoration: none; }
 .table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius); }
 table { width: 100%; border-collapse: collapse; background: var(--panel); min-width: 900px; }

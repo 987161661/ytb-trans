@@ -26,6 +26,18 @@ class Settings:
     youtube_max_results: int = 25
     youtube_radar_lookback_days: int = 30
     youtube_radar_per_source_limit: int = 5
+    selection_creator_sample_size: int = 10
+    selection_videos_per_creator: int = 2
+    selection_pi_enabled: bool = True
+    selection_pi_node_command: str = "node"
+    selection_pi_script: Path = Path(
+        "components/pi-selection-agent/index.mjs"
+    )
+    selection_pi_timeout_seconds: float = 600
+    selection_model_path: Path = Path(
+        "data/models/topic_selection_weights.json"
+    )
+    selection_feedback_min_samples: int = 20
     youtube_radar_categories: list[str] = field(
         default_factory=lambda: [
             "biology documentary",
@@ -59,14 +71,48 @@ class Settings:
     minimax_tts_timeout_seconds: float = 120
     minimax_tts_emotion: str = ""
     minimax_tts_pronunciations: list[str] = field(default_factory=list)
-    tts_chunk_min_seconds: float = 6.0
-    tts_chunk_target_seconds: float = 14.0
-    tts_chunk_max_seconds: float = 22.0
-    tts_chunk_gap_ms: int = 800
-    tts_chunk_max_chars: int = 120
-    tts_tempo_min: float = 0.92
-    tts_tempo_max: float = 1.08
-    tts_boundary_fade_ms: int = 40
+    dubbing_protocol: str = "speaker-aware-elastic-dubbing-v2"
+    dubbing_rollout_mode: str = "shadow"
+    dubbing_speaker_limit: int = 4
+    dubbing_max_drift_seconds: float = 3.0
+    dubbing_post_tempo_min: float = 0.97
+    dubbing_post_tempo_max: float = 1.2
+    dubbing_asr_max_cer: float = 0.02
+    dubbing_tail_margin_ms: int = 80
+    dubbing_tts_concurrency: int = 2
+    dubbing_tts_rpm: int = 8
+    dubbing_primary_provider: str = "minimax-speech-2.8"
+    dubbing_fallback_provider: str = "indextts2"
+    dubbing_analysis_url: str = "http://127.0.0.1:8081"
+    dubbing_analysis_timeout_seconds: float = 1800
+    dubbing_utterance_min_seconds: float = 4.0
+    dubbing_utterance_max_seconds: float = 12.0
+    dubbing_utterance_max_chars: int = 80
+    dubbing_join_gap_ms: int = 800
+    dubbing_quality_gate_version: str = "speech-integrity-gate-v2.3"
+    dubbing_cloud_voice_pool: tuple[str, ...] = (
+        "male-qn-qingse",
+        "female-shaonv",
+        "male-qn-jingying",
+        "female-yujie",
+    )
+    dubbing_local_voice_refs: tuple[str, ...] = (
+        "D:/LocalToolset/audio/runtime/synthetic_voices/host.wav",
+        "D:/LocalToolset/audio/runtime/synthetic_voices/guest_1.wav",
+        "D:/LocalToolset/audio/runtime/synthetic_voices/guest_2.wav",
+        "D:/LocalToolset/audio/runtime/synthetic_voices/guest_3.wav",
+    )
+    dubbing_analysis_models: dict[str, str] = field(
+        default_factory=lambda: {
+            "gateway": "local-audio-analysis-v2.1-long-window",
+            "diarization": "sortformer-4spk-v1",
+            "asr": "qwen3-asr-1.7b",
+            "forced_aligner": "qwen3-forced-aligner-0.6b",
+            "emotion_events": "sensevoice-small",
+        }
+    )
+    dubbing_sidechain_threshold: float = 0.08
+    dubbing_sidechain_ratio: float = 3.0
     audio_separator_enabled: bool = True
     audio_separator_python: Path = Path(
         ".venv-audio-separator/Scripts/python.exe"
@@ -85,10 +131,6 @@ class Settings:
     tts_voice: str = "zh-CN-YunxiNeural"
     audio_cpp_base_url: str = "http://127.0.0.1:8080"
     audio_cpp_model: str = "index-tts2"
-    audio_cpp_voice_ref: Path = Path(
-        "D:/tts/references/__hearme_8s.wav"
-    )
-    audio_cpp_reference_text: str = ""
     audio_cpp_language: str = "zh"
     audio_cpp_timeout_seconds: float = 300
     social_repo: Path = Path("components/social-auto-upload")
@@ -97,6 +139,9 @@ class Settings:
     bilibili_tid: int = 201
     bilibili_upload_line: str = "cnbd"
     bilibili_upload_limit: int = 1
+    bilibili_submit_mode: str = "web"
+    bilibili_min_submit_interval_seconds: int = 3600
+    bilibili_https_proxy: str = ""
     tags: list[str] = field(default_factory=lambda: ["知识", "科普", "翻译"])
     cover_width: int = 1920
     cover_height: int = 1080
@@ -109,6 +154,14 @@ class Settings:
     cover_seedream_size: str = ""
     cover_seedream_timeout_seconds: float = 180
     cover_seedream_watermark: bool = False
+    cover_seedream_https_proxy: str = ""
+    cover_typography_enabled: bool = False
+    cover_comfyui_url: str = "http://127.0.0.1:8188"
+    cover_comfyui_timeout_seconds: float = 1200
+    cover_comfyui_unet: str = "flux-2-klein-base-4b.safetensors"
+    cover_comfyui_clip: str = "qwen_3_4b.safetensors"
+    cover_comfyui_vae: str = "flux2-vae.safetensors"
+    cover_comfyui_steps: int = 20
 
 
 def load_settings(path: str | Path = "config.toml") -> Settings:
@@ -121,17 +174,32 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
     app = raw.get("app", {})
     youtube = raw.get("youtube", {})
     youtube_radar = raw.get("youtube_radar", {})
+    selection = raw.get("selection", {})
     minimax = raw.get("minimax", {})
     minimax_tts = raw.get("minimax_tts", {})
+    dubbing_v2 = raw.get("dubbing_v2", {})
     audio_separator = raw.get("audio_separator", {})
     krillin = raw.get("krillinai", {})
     social = raw.get("social_auto_upload", {})
     cover = raw.get("cover", {})
+    cover_typography = raw.get("cover_typography", {})
     dedupe = raw.get("dedupe", {})
     radar = raw.get("radar", {})
     tasks = raw.get("tasks", {})
     audio_cpp = raw.get("audio_cpp", {})
     network = raw.get("network", {})
+    dubbing_rollout_mode = str(
+        dubbing_v2.get("rollout_mode", "shadow")
+    ).strip().lower()
+    if dubbing_rollout_mode not in {"shadow", "production"}:
+        raise ValueError(
+            "dubbing_v2.rollout_mode must be 'shadow' or 'production'"
+        )
+    bilibili_submit_mode = str(social.get("submit", "web")).strip().lower()
+    if bilibili_submit_mode not in {"app", "web", "b-cut-android"}:
+        raise ValueError(
+            "social_auto_upload.submit must be 'app', 'web', or 'b-cut-android'"
+        )
 
     def resolved(value: str) -> Path:
         candidate = Path(value)
@@ -143,6 +211,11 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
     minimax_api_key = os.getenv(
         minimax.get("api_key_env", "MINIMAX_API_KEY"), ""
     ) or get_minimax_key(minimax_region, minimax_product)
+    network_https_proxy = (
+        os.getenv("TRANSFER_HUB_HTTPS_PROXY", "")
+        or str(network.get("https_proxy", "")).strip()
+    )
+    cover_https_proxy = cover.get("https_proxy")
     return Settings(
         root=root,
         database=resolved(app.get("database", "data/transfer_hub.db")),
@@ -153,10 +226,7 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
         embedded_worker=bool(app.get("embedded_worker", False)),
         prediction_min_samples=int(app.get("prediction_min_samples", 20)),
         prediction_success_smape=float(app.get("prediction_success_smape", 0.30)),
-        network_https_proxy=(
-            os.getenv("TRANSFER_HUB_HTTPS_PROXY", "")
-            or str(network.get("https_proxy", "")).strip()
-        ),
+        network_https_proxy=network_https_proxy,
         youtube_api_key=os.getenv(api_env, "") or get_youtube_key(),
         youtube_region=youtube.get("region_code", "US"),
         youtube_language=youtube.get("relevance_language", "zh-Hans"),
@@ -166,6 +236,35 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
         ),
         youtube_radar_per_source_limit=max(
             1, int(youtube_radar.get("per_source_limit", 5))
+        ),
+        selection_creator_sample_size=max(
+            1, int(selection.get("creator_sample_size", 10))
+        ),
+        selection_videos_per_creator=max(
+            1, int(selection.get("videos_per_creator", 2))
+        ),
+        selection_pi_enabled=bool(selection.get("pi_enabled", True)),
+        selection_pi_node_command=str(
+            selection.get("node_command", "node")
+        ).strip()
+        or "node",
+        selection_pi_script=resolved(
+            selection.get(
+                "pi_script",
+                "components/pi-selection-agent/index.mjs",
+            )
+        ),
+        selection_pi_timeout_seconds=max(
+            30.0, float(selection.get("pi_timeout_seconds", 600))
+        ),
+        selection_model_path=resolved(
+            selection.get(
+                "model_path",
+                "data/models/topic_selection_weights.json",
+            )
+        ),
+        selection_feedback_min_samples=max(
+            6, int(selection.get("feedback_min_samples", 20))
         ),
         youtube_radar_categories=list(
             youtube_radar.get(
@@ -215,29 +314,129 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
             for value in minimax_tts.get("pronunciations", [])
             if str(value).strip()
         ],
-        tts_chunk_min_seconds=max(
-            1.0, float(minimax_tts.get("chunk_min_seconds", 6.0))
+        dubbing_protocol=str(
+            dubbing_v2.get("protocol", "speaker-aware-elastic-dubbing-v2")
         ),
-        tts_chunk_target_seconds=max(
-            2.0, float(minimax_tts.get("chunk_target_seconds", 14.0))
+        dubbing_rollout_mode=dubbing_rollout_mode,
+        dubbing_speaker_limit=max(
+            1, min(4, int(dubbing_v2.get("speaker_limit", 4)))
         ),
-        tts_chunk_max_seconds=max(
-            3.0, float(minimax_tts.get("chunk_max_seconds", 22.0))
+        dubbing_max_drift_seconds=min(
+            3.0,
+            max(0.0, float(dubbing_v2.get("max_drift_seconds", 3.0))),
         ),
-        tts_chunk_gap_ms=max(
-            0, int(minimax_tts.get("chunk_gap_ms", 800))
+        dubbing_post_tempo_min=max(
+            0.97,
+            min(
+                1.0,
+                float(dubbing_v2.get("post_tempo_min", 0.97)),
+            ),
         ),
-        tts_chunk_max_chars=max(
-            20, int(minimax_tts.get("chunk_max_chars", 120))
+        dubbing_post_tempo_max=min(
+            1.25,
+            max(
+                1.0,
+                float(dubbing_v2.get("post_tempo_max", 1.2)),
+            ),
         ),
-        tts_tempo_min=min(
-            1.0, max(0.5, float(minimax_tts.get("tempo_min", 0.92)))
+        dubbing_asr_max_cer=min(
+            0.02,
+            max(0.0, float(dubbing_v2.get("asr_max_cer", 0.02))),
         ),
-        tts_tempo_max=max(
-            1.0, min(2.0, float(minimax_tts.get("tempo_max", 1.08)))
+        dubbing_tail_margin_ms=max(
+            80, int(dubbing_v2.get("tail_margin_ms", 80))
         ),
-        tts_boundary_fade_ms=max(
-            0, min(250, int(minimax_tts.get("boundary_fade_ms", 40)))
+        dubbing_tts_concurrency=max(
+            1, min(2, int(dubbing_v2.get("tts_concurrency", 2)))
+        ),
+        dubbing_tts_rpm=max(
+            1, min(8, int(dubbing_v2.get("tts_rpm", 8)))
+        ),
+        dubbing_primary_provider=str(
+            dubbing_v2.get("primary_provider", "minimax-speech-2.8")
+        ),
+        dubbing_fallback_provider=str(
+            dubbing_v2.get("fallback_provider", "indextts2")
+        ),
+        dubbing_analysis_url=str(
+            dubbing_v2.get("analysis_url", "http://127.0.0.1:8081")
+        ).rstrip("/"),
+        dubbing_analysis_timeout_seconds=max(
+            30.0,
+            float(dubbing_v2.get("analysis_timeout_seconds", 1800)),
+        ),
+        dubbing_utterance_min_seconds=max(
+            4.0,
+            min(
+                12.0,
+                float(dubbing_v2.get("utterance_min_seconds", 4.0)),
+            ),
+        ),
+        dubbing_utterance_max_seconds=min(
+            12.0,
+            max(
+                4.0,
+                float(dubbing_v2.get("utterance_max_seconds", 12.0)),
+            ),
+        ),
+        dubbing_utterance_max_chars=max(
+            10,
+            min(80, int(dubbing_v2.get("utterance_max_chars", 80))),
+        ),
+        dubbing_join_gap_ms=max(
+            0, int(dubbing_v2.get("join_gap_ms", 800))
+        ),
+        # The quality gate is a code-owned cache/schema boundary. Allowing a
+        # stale config value here could mix v2.1 scripts or audio into v2.2.
+        dubbing_quality_gate_version="speech-integrity-gate-v2.3",
+        dubbing_cloud_voice_pool=tuple(
+            str(value).strip()
+            for value in dubbing_v2.get(
+                "cloud_voice_pool",
+                [
+                    "male-qn-qingse",
+                    "female-shaonv",
+                    "male-qn-jingying",
+                    "female-yujie",
+                ],
+            )
+            if str(value).strip()
+        ),
+        dubbing_local_voice_refs=tuple(
+            str(resolved(str(value)))
+            for value in dubbing_v2.get(
+                "local_voice_refs",
+                [
+                    "D:/LocalToolset/audio/runtime/synthetic_voices/host.wav",
+                    "D:/LocalToolset/audio/runtime/synthetic_voices/guest_1.wav",
+                    "D:/LocalToolset/audio/runtime/synthetic_voices/guest_2.wav",
+                    "D:/LocalToolset/audio/runtime/synthetic_voices/guest_3.wav",
+                ],
+            )
+            if str(value).strip()
+        ),
+        dubbing_analysis_models={
+            str(key): str(value)
+            for key, value in dubbing_v2.get(
+                "analysis_models",
+                {
+                    "gateway": "local-audio-analysis-v2.1-long-window",
+                    "diarization": "sortformer-4spk-v1",
+                    "asr": "qwen3-asr-0.6b",
+                    "forced_aligner": "qwen3-forced-aligner-0.6b",
+                    "emotion_events": "sensevoice-small",
+                },
+            ).items()
+        },
+        dubbing_sidechain_threshold=min(
+            1.0,
+            max(
+                0.001,
+                float(dubbing_v2.get("sidechain_threshold", 0.08)),
+            ),
+        ),
+        dubbing_sidechain_ratio=max(
+            1.0, float(dubbing_v2.get("sidechain_ratio", 3.0))
         ),
         audio_separator_enabled=bool(audio_separator.get("enabled", True)),
         audio_separator_python=resolved(
@@ -274,13 +473,6 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
             "base_url", "http://127.0.0.1:8080"
         ).rstrip("/"),
         audio_cpp_model=audio_cpp.get("model", "index-tts2"),
-        audio_cpp_voice_ref=resolved(
-            audio_cpp.get(
-                "voice_ref",
-                "D:/tts/references/__hearme_8s.wav",
-            )
-        ),
-        audio_cpp_reference_text=audio_cpp.get("reference_text", ""),
         audio_cpp_language=audio_cpp.get("language", "zh"),
         audio_cpp_timeout_seconds=float(audio_cpp.get("timeout_seconds", 300)),
         social_repo=resolved(social.get("repo_dir", "components/social-auto-upload")),
@@ -289,6 +481,15 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
         bilibili_tid=int(social.get("bilibili_tid", 201)),
         bilibili_upload_line=str(social.get("upload_line", "cnbd")).strip(),
         bilibili_upload_limit=max(1, int(social.get("upload_limit", 1))),
+        bilibili_submit_mode=bilibili_submit_mode,
+        bilibili_min_submit_interval_seconds=max(
+            0,
+            min(
+                6 * 60 * 60,
+                int(social.get("min_submit_interval_seconds", 3600)),
+            ),
+        ),
+        bilibili_https_proxy=str(social.get("https_proxy", "")).strip(),
         tags=list(social.get("tags", ["知识", "科普", "翻译"])),
         cover_width=int(cover.get("width", 1920)),
         cover_height=int(cover.get("height", 1080)),
@@ -306,4 +507,32 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
         cover_seedream_size=str(cover.get("request_size", "")).strip(),
         cover_seedream_timeout_seconds=float(cover.get("timeout_seconds", 180)),
         cover_seedream_watermark=bool(cover.get("watermark", False)),
+        cover_seedream_https_proxy=(
+            network_https_proxy
+            if cover_https_proxy is None
+            else str(cover_https_proxy).strip()
+        ),
+        cover_typography_enabled=bool(
+            cover_typography.get("enabled", False)
+        ),
+        cover_comfyui_url=str(
+            cover_typography.get("comfyui_url", "http://127.0.0.1:8188")
+        ).rstrip("/"),
+        cover_comfyui_timeout_seconds=float(
+            cover_typography.get("timeout_seconds", 1200)
+        ),
+        cover_comfyui_unet=str(
+            cover_typography.get(
+                "unet", "flux-2-klein-base-4b.safetensors"
+            )
+        ).strip(),
+        cover_comfyui_clip=str(
+            cover_typography.get("clip", "qwen_3_4b.safetensors")
+        ).strip(),
+        cover_comfyui_vae=str(
+            cover_typography.get("vae", "flux2-vae.safetensors")
+        ).strip(),
+        cover_comfyui_steps=max(
+            1, int(cover_typography.get("steps", 20))
+        ),
     )

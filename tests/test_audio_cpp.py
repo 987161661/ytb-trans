@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import io
+import hashlib
+import json
 import wave
 from pathlib import Path
 
 import httpx
+import pytest
 
-from transfer_hub.adapters.audio_cpp import AudioCppTTSAdapter
 from transfer_hub.adapters.krillinai import KrillinAIAdapter
 from transfer_hub.config import Settings
+from transfer_hub.dubbing.contracts import SynthesisRequest
+from transfer_hub.dubbing.fallback.indextts2 import IndexTTS2Provider
+from transfer_hub.dubbing.subtitles import parse_srt
 
 
 def wav_bytes(seconds: float = 0.1, sample_rate: int = 24000) -> bytes:
@@ -22,57 +27,137 @@ def wav_bytes(seconds: float = 0.1, sample_rate: int = 24000) -> bytes:
 
 
 def audio_settings(root: Path) -> Settings:
-    voice = root / "voice.wav"
-    voice.write_bytes(wav_bytes())
+    references = root / "synthetic_voices"
+    references.mkdir()
+    voice_refs = tuple(
+        str(references / f"{role}.wav")
+        for role in ("host", "guest_1", "guest_2", "guest_3")
+    )
+    for value in voice_refs:
+        Path(value).write_bytes(wav_bytes())
+    (references / "manifest.json").write_text(
+        json.dumps(
+            {
+                "source_audio_used": False,
+                "contains_real_person_embedding": False,
+                "voices": {
+                    Path(value).stem: {
+                        "path": str(Path(value).resolve()),
+                        "sha256": hashlib.sha256(
+                            Path(value).read_bytes()
+                        ).hexdigest(),
+                    }
+                    for value in voice_refs
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
     return Settings(
         root=root,
         database=root / "data.db",
         work_dir=root / "work",
         model_path=root / "model.json",
         tts_provider="index-tts2",
+        minimax_api_key="cloud-key",
         audio_cpp_base_url="http://audio.test",
         audio_cpp_model="index-tts2",
-        audio_cpp_voice_ref=voice,
+        dubbing_local_voice_refs=voice_refs,
         krillin_repo=root / "KrillinAI",
         krillin_executable=root / "krillinai-cli.exe",
     )
 
 
-def test_index_tts2_openai_speech_contract(tmp_path: Path) -> None:
-    observed = {}
+def test_index_fallback_sends_only_synthetic_reference(
+    tmp_path: Path,
+) -> None:
+    observed: dict[str, object] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        observed.update(__import__("json").loads(request.content))
-        return httpx.Response(200, content=wav_bytes())
+        if request.url.path == "/v1/audio/speech":
+            observed.update(json.loads(request.content))
+            return httpx.Response(200, content=wav_bytes())
+        raise AssertionError(request.url)
 
     settings = audio_settings(tmp_path)
-    client = httpx.Client(
-        base_url=settings.audio_cpp_base_url,
-        transport=httpx.MockTransport(handler),
+    provider = IndexTTS2Provider(
+        settings,
+        client=httpx.Client(
+            base_url=settings.audio_cpp_base_url,
+            transport=httpx.MockTransport(handler),
+        ),
     )
-    adapter = AudioCppTTSAdapter(settings, client)
     output = tmp_path / "speech.wav"
+    provider.synthesize_request(
+        SynthesisRequest(
+            utterance_id="utt-1",
+            spoken_text="你好，欢迎回来。",
+            voice_id="unused-cloud-voice",
+            local_voice_ref=settings.dubbing_local_voice_refs[0],
+            speed=1.0,
+            pitch=0,
+            volume=1.0,
+            emotion="happy",
+        ),
+        output,
+    )
 
-    result = adapter.synthesize("你好，欢迎来到科学频道。", output)
-
-    assert result["ok"] is True
     assert output.read_bytes()[:4] == b"RIFF"
-    assert observed["model"] == "index-tts2"
-    assert observed["language"] == "zh"
-    assert observed["voice_ref"] == str(settings.audio_cpp_voice_ref)
+    assert observed["voice_ref"] == settings.dubbing_local_voice_refs[0]
+    assert observed["input"] == "你好，欢迎回来。"
+    assert "source_audio" not in observed
     assert "api_key" not in observed
 
 
-def test_srt_parser_keeps_timing_and_text() -> None:
-    cues = AudioCppTTSAdapter.parse_srt(
+@pytest.mark.parametrize(
+    ("manifest_change", "expected_error"),
+    [
+        ({"source_audio_used": True}, "synthetic non-biometric origin"),
+        ({"tamper_wav": True}, "SHA-256"),
+    ],
+)
+def test_index_fallback_rejects_unverified_or_source_derived_reference(
+    tmp_path: Path,
+    manifest_change: dict[str, bool],
+    expected_error: str,
+) -> None:
+    settings = audio_settings(tmp_path)
+    reference = Path(settings.dubbing_local_voice_refs[0])
+    manifest_path = reference.parent / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest_change.get("source_audio_used"):
+        manifest["source_audio_used"] = True
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    if manifest_change.get("tamper_wav"):
+        reference.write_bytes(reference.read_bytes() + b"tampered")
+
+    provider = IndexTTS2Provider(settings)
+
+    with pytest.raises(ValueError, match=expected_error):
+        provider.synthesize_request(
+            SynthesisRequest(
+                utterance_id="utt-untrusted",
+                spoken_text="这段文字不能使用未经验证的参考声音。",
+                voice_id="unused-cloud-voice",
+                local_voice_ref=str(reference),
+                speed=1.0,
+                pitch=0,
+                volume=1.0,
+                emotion="neutral",
+            ),
+            tmp_path / "must-not-exist.wav",
+        )
+
+
+def test_neutral_srt_parser_keeps_timing_and_text() -> None:
+    cues = parse_srt(
         """1
 00:00:01,250 --> 00:00:03,500
 <b>第一句话。</b>
 
 2
 00:00:04.000 --> 00:00:05.250
-第二句话。
-"""
+第二句话。"""
     )
 
     assert [(cue.start_ms, cue.end_ms, cue.text) for cue in cues] == [
@@ -81,25 +166,17 @@ def test_srt_parser_keeps_timing_and_text() -> None:
     ]
 
 
-def test_krillin_plan_routes_tts_to_audio_cpp(tmp_path: Path) -> None:
+def test_krillin_plan_routes_index_only_through_whole_video_fallback(
+    tmp_path: Path,
+) -> None:
     settings = audio_settings(tmp_path)
     plan = KrillinAIAdapter(settings).plan(
         "https://www.youtube.com/watch?v=authorized",
         tmp_path / "job",
     )
 
-    tts = next(command for command in plan if command[0] == "audio.cpp-http")
-    assert tts[0:2] == ["audio.cpp-http", "tts"]
-    assert "--model" in tts
-    assert "edge-tts" not in " ".join(tts)
-
-
-def test_valid_aligned_wav_is_reusable_after_retry(tmp_path: Path) -> None:
-    cached = tmp_path / "00001.wav"
-    cached.write_bytes(wav_bytes())
-
-    assert AudioCppTTSAdapter._usable_wav(cached) is True
-
-    cached.write_bytes(b"partial")
-
-    assert AudioCppTTSAdapter._usable_wav(cached) is False
+    tts = next(command for command in plan if command[0] == "dubbing-v2")
+    assert "--fallback-provider" in tts
+    assert "indextts2" in tts
+    assert "audio.cpp-http" not in " ".join(tts)
+    assert "target_language_srt.srt" in " ".join(tts)

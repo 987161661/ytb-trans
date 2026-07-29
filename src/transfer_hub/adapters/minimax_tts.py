@@ -1,24 +1,30 @@
 from __future__ import annotations
 
-from pathlib import Path
-import re
 import time
-from typing import Any
+import wave
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from typing import Any, Mapping
 
 import httpx
 
 from ..config import Settings
-from .audio_cpp import (
-    AudioCppTTSAdapter,
-    DubbingChunk,
-    SubtitleCue,
+from ..dubbing import (
+    PROTOCOL,
+    SynthesisRequest,
+    SynthesisResult,
 )
-from .minimax import MiniMaxClient
+from ..dubbing.wav import ensure_tail_margin
 
 
 TTS_ENDPOINTS = {
     "cn": "https://api.minimaxi.com/v1/t2a_v2",
     "global": "https://api.minimax.io/v1/t2a_v2",
+}
+VOICE_ENDPOINTS = {
+    "cn": "https://api.minimaxi.com/v1/get_voice",
+    "global": "https://api.minimax.io/v1/get_voice",
 }
 
 
@@ -29,22 +35,29 @@ def tts_endpoint_for(region: str) -> str:
         raise ValueError("MiniMax region must be 'cn' or 'global'") from exc
 
 
-class MiniMaxTTSAdapter(AudioCppTTSAdapter):
-    """MiniMax Speech 2.8 client reusing deterministic SRT timing/mux logic."""
+def voice_endpoint_for(region: str) -> str:
+    try:
+        return VOICE_ENDPOINTS[region.casefold()]
+    except KeyError as exc:
+        raise ValueError("MiniMax region must be 'cn' or 'global'") from exc
 
-    provider_name = "minimax-tts"
-    segment_directory = "minimax_tts_segments"
-    receipt_filename = "minimax_tts_receipt.json"
-    dubbing_protocol = "semantic-chunk-dubbing-v1"
+
+class MiniMaxTTSAdapter:
+    """MiniMax Speech 2.8 provider for the neutral dubbing V2 contract."""
+
+    SAMPLE_RATE = 24000
+    CHANNELS = 1
+    provider_name = "minimax-speech-2.8"
+    dubbing_protocol = PROTOCOL
 
     def __init__(
         self,
         settings: Settings,
         client: httpx.Client | None = None,
-        text_client: MiniMaxClient | None = None,
     ) -> None:
         self.settings = settings
-        endpoint = tts_endpoint_for(settings.minimax_region)
+        self.endpoint = tts_endpoint_for(settings.minimax_region)
+        self.voice_endpoint = voice_endpoint_for(settings.minimax_region)
         self.client = client or httpx.Client(
             headers={
                 "Authorization": f"Bearer {settings.minimax_api_key}",
@@ -53,151 +66,110 @@ class MiniMaxTTSAdapter(AudioCppTTSAdapter):
             timeout=settings.minimax_tts_timeout_seconds,
             proxy=settings.network_https_proxy or None,
         )
-        self.endpoint = endpoint
-        self.text_client = text_client or MiniMaxClient(
-            api_key=settings.minimax_api_key,
-            region=settings.minimax_region,
-            model=settings.minimax_model,
-            timeout_seconds=settings.minimax_timeout_seconds,
-            https_proxy=settings.network_https_proxy,
-        )
 
     @property
     def model_name(self) -> str:
         return self.settings.minimax_tts_model
 
-    @property
-    def timeout_seconds(self) -> float:
-        return self.settings.minimax_tts_timeout_seconds
-
     def status(self) -> dict[str, Any]:
+        configured = bool(self.settings.minimax_api_key)
         return {
             "provider": self.provider_name,
             "model": self.model_name,
             "region": self.settings.minimax_region,
             "endpoint_host": httpx.URL(self.endpoint).host,
-            "credential_configured": bool(self.settings.minimax_api_key),
-            "available": bool(self.settings.minimax_api_key),
-            "model_available": bool(self.settings.minimax_api_key),
+            "credential_configured": configured,
+            "available": configured,
+            "model_available": configured,
             "dubbing_protocol": self.dubbing_protocol,
+            "source_audio_upload": False,
         }
 
-    @property
-    def dubbing_tempo_min(self) -> float:
-        return self.settings.tts_tempo_min
+    def available_system_voices(self) -> tuple[str, ...]:
+        if not self.settings.minimax_api_key:
+            raise RuntimeError("MiniMax Token Plan credential is not configured")
+        body = self._post_json(
+            self.voice_endpoint,
+            {"voice_type": "system"},
+            attempts=2,
+        )
+        voices = tuple(
+            str(item.get("voice_id"))
+            for item in body.get("system_voice") or ()
+            if isinstance(item, Mapping) and item.get("voice_id")
+        )
+        if not voices:
+            raise RuntimeError("MiniMax returned no usable system voices")
+        return voices
 
-    @property
-    def dubbing_tempo_max(self) -> float:
-        return self.settings.tts_tempo_max
-
-    @property
-    def dubbing_boundary_fade_seconds(self) -> float:
-        return self.settings.tts_boundary_fade_ms / 1000
-
-    def _cache_identity(self) -> dict[str, Any]:
+    def preflight(self, voice_ids: tuple[str, ...]) -> Mapping[str, Any]:
+        if not self.settings.minimax_api_key:
+            return {
+                "available": False,
+                "provider": self.provider_name,
+                "model": self.model_name,
+                "error": "credential_not_configured",
+            }
+        try:
+            available = self.available_system_voices()
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+            return {
+                "available": False,
+                "provider": self.provider_name,
+                "model": self.model_name,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        missing = tuple(voice for voice in voice_ids if voice not in available)
         return {
-            **super()._cache_identity(),
-            "voice_id": self.settings.minimax_tts_voice_id,
-            "speed": self.settings.minimax_tts_speed,
-            "volume": self.settings.minimax_tts_volume,
-            "pitch": self.settings.minimax_tts_pitch,
-            "emotion": self.settings.minimax_tts_emotion,
-            "pronunciations": self.settings.minimax_tts_pronunciations,
-            "tempo_min": self.dubbing_tempo_min,
-            "tempo_max": self.dubbing_tempo_max,
-            "boundary_fade_ms": self.settings.tts_boundary_fade_ms,
+            "available": not missing,
+            "provider": self.provider_name,
+            "model": self.model_name,
+            "available_voice_ids": available,
+            "missing_voice_ids": missing,
+            "source_audio_upload": False,
         }
-
-    def plan_dubbing_chunks(
-        self, cues: list[SubtitleCue]
-    ) -> list[DubbingChunk]:
-        if not cues:
-            return []
-        minimum_ms = round(self.settings.tts_chunk_min_seconds * 1000)
-        target_ms = round(self.settings.tts_chunk_target_seconds * 1000)
-        maximum_ms = max(
-            target_ms, round(self.settings.tts_chunk_max_seconds * 1000)
-        )
-        maximum_chars = self.settings.tts_chunk_max_chars
-        gap_limit = self.settings.tts_chunk_gap_ms
-        pending: list[SubtitleCue] = []
-        chunks: list[DubbingChunk] = []
-
-        def duration(values: list[SubtitleCue]) -> int:
-            return values[-1].end_ms - values[0].start_ms
-
-        def emit() -> None:
-            if not pending:
-                return
-            chunks.append(
-                DubbingChunk(
-                    index=len(chunks) + 1,
-                    start_ms=pending[0].start_ms,
-                    end_ms=pending[-1].end_ms,
-                    text=" ".join(cue.text.strip() for cue in pending),
-                    cue_indices=tuple(cue.index for cue in pending),
-                )
-            )
-            pending.clear()
-
-        for cue in cues:
-            if pending:
-                gap_ms = max(cue.start_ms - pending[-1].end_ms, 0)
-                projected_duration = cue.end_ms - pending[0].start_ms
-                projected_chars = sum(len(item.text) for item in pending) + len(
-                    cue.text
-                )
-                if (
-                    gap_ms >= gap_limit
-                    or projected_duration > maximum_ms
-                    or projected_chars > maximum_chars
-                ):
-                    emit()
-            pending.append(cue)
-            current_duration = duration(pending)
-            if current_duration >= maximum_ms:
-                emit()
-            elif (
-                current_duration >= minimum_ms
-                and self._ends_sentence(cue.text)
-                and (current_duration >= target_ms or len(pending) >= 2)
-            ):
-                emit()
-        emit()
-        return chunks
-
-    @staticmethod
-    def _ends_sentence(text: str) -> bool:
-        return bool(re.search(r"[。！？!?；;…][”’」』）)]?\s*$", text.strip()))
-
-    def repair_overlong_chunk(
-        self,
-        text: str,
-        *,
-        required_tempo: float,
-        maximum_tempo: float,
-    ) -> str | None:
-        target_ratio = min(maximum_tempo / required_tempo, 0.98)
-        return self.text_client.shorten_dubbing_text(
-            text,
-            target_ratio=target_ratio,
-        )
 
     def synthesize(self, text: str, output: Path) -> dict[str, Any]:
-        cleaned = " ".join(text.split()).strip()
+        """Compatibility probe; production uses synthesize_request."""
+
+        result = self.synthesize_request(
+            SynthesisRequest(
+                utterance_id="probe",
+                spoken_text=text,
+                voice_id=self.settings.minimax_tts_voice_id,
+                speed=self.settings.minimax_tts_speed,
+                pitch=self.settings.minimax_tts_pitch,
+                volume=self.settings.minimax_tts_volume,
+                emotion=self.settings.minimax_tts_emotion or "neutral",
+            ),
+            output,
+        )
+        return dict(result.receipt)
+
+    def synthesize_request(
+        self,
+        request: SynthesisRequest,
+        output: Path,
+    ) -> SynthesisResult:
+        cleaned = request.spoken_text.strip()
         if not cleaned:
             raise ValueError("MiniMax TTS input text is empty")
         if not self.settings.minimax_api_key:
             raise RuntimeError("MiniMax Token Plan credential is not configured")
-        payload = {
+        provider_text = cleaned + "".join(
+            f"({self._sound_tag(tag)})"
+            for tag in request.sound_tags
+            if self._sound_tag(tag)
+        )
+        payload: dict[str, Any] = {
             "model": self.model_name,
-            "text": cleaned,
+            "text": provider_text,
             "stream": False,
             "voice_setting": {
-                "voice_id": self.settings.minimax_tts_voice_id,
-                "speed": self.settings.minimax_tts_speed,
-                "vol": self.settings.minimax_tts_volume,
-                "pitch": self.settings.minimax_tts_pitch,
+                "voice_id": request.voice_id,
+                "speed": min(max(float(request.speed), 0.5), 2.0),
+                "vol": min(max(float(request.volume), 0.1), 10.0),
+                "pitch": min(max(int(request.pitch), -12), 12),
             },
             "audio_setting": {
                 "sample_rate": self.SAMPLE_RATE,
@@ -210,21 +182,63 @@ class MiniMaxTTSAdapter(AudioCppTTSAdapter):
             "subtitle_type": "word",
             "output_format": "hex",
         }
-        if self.settings.minimax_tts_emotion:
-            payload["voice_setting"]["emotion"] = (
-                self.settings.minimax_tts_emotion
-            )
         if self.settings.minimax_tts_pronunciations:
             payload["pronunciation_dict"] = {
                 "tone": self.settings.minimax_tts_pronunciations
             }
-        body: dict[str, Any] | None = None
+        body = self._post_json(self.endpoint, payload, attempts=3)
+        encoded = (body.get("data") or {}).get("audio")
+        if not isinstance(encoded, str) or not encoded:
+            raise RuntimeError("MiniMax TTS response has no audio data")
+        try:
+            content = bytes.fromhex(encoded)
+        except ValueError as exc:
+            raise RuntimeError("MiniMax TTS returned invalid hex audio") from exc
+        self._validate_wav_bytes(content)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        temporary = output.with_suffix(output.suffix + ".part")
+        temporary.write_bytes(content)
+        temporary.replace(output)
+        tail_padding = ensure_tail_margin(output, margin_ms=120)
+        duration_ms = self._wav_duration_ms(output)
+        extra = body.get("extra_info") or {}
+        receipt = {
+            "ok": True,
+            "provider": self.provider_name,
+            "model": self.model_name,
+            "voice_id": request.voice_id,
+            "utterance_id": request.utterance_id,
+            "characters": int(extra.get("usage_characters") or len(cleaned)),
+            "duration_ms": duration_ms,
+            "bytes": len(content),
+            "trace_id": body.get("trace_id"),
+            "provider_subtitle": (body.get("data") or {}).get("subtitle_file"),
+            "source_audio_uploaded": False,
+            "emotion_transport": "prosody_controls_and_sound_tags",
+            "tail_padding": tail_padding,
+            "output": str(output),
+        }
+        return SynthesisResult(
+            output=output,
+            duration_ms=duration_ms,
+            provider=self.provider_name,
+            model=self.model_name,
+            receipt=receipt,
+        )
+
+    def _post_json(
+        self,
+        endpoint: str,
+        payload: Mapping[str, Any],
+        *,
+        attempts: int,
+    ) -> dict[str, Any]:
         last_error: Exception | None = None
-        for attempt in range(3):
+        for attempt in range(attempts):
             try:
                 response = self.client.post(
-                    self.endpoint,
-                    json=payload,
+                    endpoint,
+                    json=dict(payload),
                     headers={
                         "Authorization": f"Bearer {self.settings.minimax_api_key}",
                         "Content-Type": "application/json",
@@ -234,56 +248,133 @@ class MiniMaxTTSAdapter(AudioCppTTSAdapter):
                 body = response.json()
                 base_resp = body.get("base_resp") or {}
                 if int(base_resp.get("status_code") or 0) != 0:
-                    message = str(base_resp.get("status_msg") or "provider error")
-                    if "rate limit" in message.casefold() and attempt < 2:
+                    message = str(
+                        base_resp.get("status_msg") or "provider error"
+                    )
+                    if "rate limit" in message.casefold() and attempt + 1 < attempts:
                         time.sleep(5 * (attempt + 1))
                         continue
-                    raise RuntimeError(f"MiniMax TTS provider error: {message}")
-                break
+                    raise RuntimeError(
+                        f"MiniMax TTS provider error: {message}"
+                    )
+                return body
             except httpx.HTTPStatusError as exc:
                 last_error = RuntimeError(
                     f"MiniMax TTS HTTP {exc.response.status_code}: request rejected"
                 )
-                if exc.response.status_code == 429 and attempt < 2:
-                    time.sleep(5 * (attempt + 1))
+                if exc.response.status_code == 429 and attempt + 1 < attempts:
+                    retry_after = exc.response.headers.get("Retry-After")
+                    delay = self._retry_after_seconds(
+                        retry_after,
+                        fallback=5.0 * (attempt + 1),
+                    )
+                    time.sleep(delay)
                     continue
                 raise last_error from exc
             except httpx.HTTPError as exc:
                 last_error = RuntimeError(
                     f"MiniMax TTS network error: {type(exc).__name__}"
                 )
-                if attempt < 2:
+                if attempt + 1 < attempts:
                     time.sleep(2 * (attempt + 1))
                     continue
                 raise last_error from exc
             except ValueError as exc:
-                raise RuntimeError("MiniMax TTS returned non-JSON content") from exc
-        if body is None:
-            raise last_error or RuntimeError("MiniMax TTS request ended without a response")
-        encoded = (body.get("data") or {}).get("audio")
-        if not isinstance(encoded, str) or not encoded:
-            raise RuntimeError("MiniMax TTS response has no audio data")
-        try:
-            content = bytes.fromhex(encoded)
-        except ValueError as exc:
-            raise RuntimeError("MiniMax TTS returned invalid hex audio") from exc
-        if len(content) < 44 or content[:4] != b"RIFF" or content[8:12] != b"WAVE":
+                raise RuntimeError(
+                    "MiniMax TTS returned non-JSON content"
+                ) from exc
+        raise last_error or RuntimeError(
+            "MiniMax TTS request ended without a response"
+        )
+
+    @staticmethod
+    def _retry_after_seconds(
+        value: str | None,
+        *,
+        fallback: float,
+    ) -> float:
+        if value:
+            try:
+                return min(max(float(value), 0.0), 120.0)
+            except ValueError:
+                try:
+                    target = parsedate_to_datetime(value)
+                    if target.tzinfo is None:
+                        target = target.replace(tzinfo=timezone.utc)
+                    return min(
+                        max(
+                            (
+                                target
+                                - datetime.now(timezone.utc)
+                            ).total_seconds(),
+                            0.0,
+                        ),
+                        120.0,
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    pass
+        return fallback
+
+    @staticmethod
+    def _sound_tag(value: str) -> str:
+        aliases = {
+            "laugh": "laughs",
+            "laughter": "laughs",
+            "laughs": "laughs",
+            "cry": "crying",
+            "cough": "coughs",
+            "sneeze": "sneezes",
+            "breathing": "breath",
+            "inhale": "inhale",
+            "sigh": "sighs",
+            "sighing": "sighs",
+            "gasp": "gasps",
+            "sniff": "sniffs",
+            "groan": "groans",
+            "whistle": "whistles",
+            "clear_throat": "clear-throat",
+            "lip_smacking": "lip-smacking",
+        }
+        normalized = value.strip().casefold().replace(" ", "_")
+        supported = {
+            "laughs",
+            "chuckle",
+            "coughs",
+            "clear-throat",
+            "groans",
+            "breath",
+            "pant",
+            "inhale",
+            "exhale",
+            "gasps",
+            "sniffs",
+            "sighs",
+            "snorts",
+            "burps",
+            "lip-smacking",
+            "humming",
+            "hissing",
+            "emm",
+            "whistles",
+            "sneezes",
+            "crying",
+            "applause",
+        }
+        tag = aliases.get(normalized, normalized)
+        return tag if tag in supported else ""
+
+    @staticmethod
+    def _validate_wav_bytes(content: bytes) -> None:
+        if (
+            len(content) < 44
+            or content[:4] != b"RIFF"
+            or content[8:12] != b"WAVE"
+        ):
             raise RuntimeError("MiniMax TTS returned an invalid WAV response")
 
-        output.parent.mkdir(parents=True, exist_ok=True)
-        temporary = output.with_suffix(output.suffix + ".part")
-        temporary.write_bytes(content)
-        temporary.replace(output)
-        extra = body.get("extra_info") or {}
-        return {
-            "ok": True,
-            "provider": self.provider_name,
-            "model": self.model_name,
-            "voice_id": self.settings.minimax_tts_voice_id,
-            "characters": int(extra.get("usage_characters") or len(cleaned)),
-            "duration_ms": int(extra.get("audio_length") or 0),
-            "bytes": len(content),
-            "trace_id": body.get("trace_id"),
-            "provider_subtitle": (body.get("data") or {}).get("subtitle_file"),
-            "output": str(output),
-        }
+    @staticmethod
+    def _wav_duration_ms(path: Path) -> int:
+        with wave.open(str(path), "rb") as handle:
+            return round(
+                handle.getnframes() * 1000 / max(handle.getframerate(), 1)
+            )

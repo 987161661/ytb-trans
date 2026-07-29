@@ -2,21 +2,35 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import re
+import shutil
+import subprocess
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .adapters.audio_cpp import AudioCppTTSAdapter
 from .adapters.audio_separator import AudioSeparationError, STAGE_VERSION
+from .adapters.comfyui_cover import ComfyUICoverClient
 from .adapters.krillinai import KrillinAIAdapter
 from .adapters.minimax import MiniMaxClient
+from .adapters.pi_topic_editor import PiTopicEditorClient
 from .adapters.minimax_vision import MiniMaxVisionClient
 from .adapters.seedream import SeedreamClient
-from .adapters.social_upload import SocialAutoUploadAdapter
+from .adapters.social_upload import (
+    SocialAutoUploadAdapter,
+    format_bilibili_title,
+)
 from .config import Settings
+from .cover_typography import (
+    LocalTypographyRenderer,
+    primary_title_replacement,
+    request_typography_plan,
+)
+from .dubbing.contracts import PROTOCOL
 from .dedupe import (
     BilibiliSearch,
     candidate_queries,
@@ -28,9 +42,24 @@ from .discovery import YouTubeDiscovery
 from .models import Candidate, CandidateState, Creator, LicenseStatus, utc_now
 from .monitor import BilibiliMetrics
 from .predictor import EngagementPredictor
+from .selection import SCORING_VERSION, combine_score, objective_score
+from .selection_feedback import SelectionWeightCalibrator
 from .preprocess import CoverRenderer, build_description
 from .presets import bilibili_identity_hint, creator_presets
 from .storage import Store
+from .dubbing.contracts import normalize_spoken_text
+from .dubbing.spoken_text import (
+    MiniMaxSpeechEquivalenceReviewer,
+    MiniMaxSpokenTextPlanner,
+    SPOKEN_TEXT_PROTOCOL,
+)
+from .dubbing.analysis import LocalAudioAnalysisClient
+from .dubbing.subtitles import (
+    normalize_srt_layout,
+    parse_srt,
+    srt_from_transcription,
+    subtitle_overlap_count,
+)
 from .subtitle_compare import (
     resegment_empty_translations,
     write_comparison_markdown,
@@ -44,6 +73,9 @@ AUTHORIZED = {
     LicenseStatus.CC_ALLOWED.value,
 }
 FULL_CONTEXT_SUBTITLE_PROTOCOL = "full-context-m3-stream-text-array-v4"
+CANDIDATE_INTELLIGENCE_PROTOCOL = (
+    "full-source-subtitle-intelligence-v4-guan-click-title-tournament"
+)
 StageCallback = Callable[[str, str, dict[str, Any]], None]
 
 
@@ -55,6 +87,10 @@ class TransferService:
         self.store = Store(settings.database)
         self.predictor = EngagementPredictor(
             settings.model_path, settings.prediction_min_samples
+        )
+        self.selection_calibrator = SelectionWeightCalibrator(
+            settings.selection_model_path,
+            settings.selection_feedback_min_samples,
         )
         self.discovery = YouTubeDiscovery(
             settings.youtube_api_key,
@@ -76,8 +112,17 @@ class TransferService:
             model=settings.cover_seedream_model,
             timeout_seconds=settings.cover_seedream_timeout_seconds,
             watermark=settings.cover_seedream_watermark,
-            https_proxy=settings.network_https_proxy,
+            https_proxy=settings.cover_seedream_https_proxy,
         )
+        self.comfyui_cover = ComfyUICoverClient(
+            base_url=settings.cover_comfyui_url,
+            timeout_seconds=settings.cover_comfyui_timeout_seconds,
+            unet=settings.cover_comfyui_unet,
+            clip=settings.cover_comfyui_clip,
+            vae=settings.cover_comfyui_vae,
+            steps=settings.cover_comfyui_steps,
+        )
+        self.typography_renderer = LocalTypographyRenderer()
         self.krillin = KrillinAIAdapter(settings)
         self.publisher = SocialAutoUploadAdapter(settings)
         self.metrics = BilibiliMetrics()
@@ -87,6 +132,20 @@ class TransferService:
             model=settings.minimax_model,
             timeout_seconds=settings.minimax_timeout_seconds,
             https_proxy=settings.network_https_proxy,
+        )
+        self.topic_editor = PiTopicEditorClient(
+            api_key=settings.minimax_api_key,
+            region=settings.minimax_region,
+            model=settings.minimax_model,
+            node_command=settings.selection_pi_node_command,
+            script=settings.selection_pi_script,
+            timeout_seconds=settings.selection_pi_timeout_seconds,
+        )
+        self.krillin.dubbing_v2.spoken_text_planner = (
+            MiniMaxSpokenTextPlanner(self.minimax)
+        )
+        self.krillin.dubbing_v2.speech_equivalence_reviewer = (
+            MiniMaxSpeechEquivalenceReviewer(self.minimax)
         )
         self.minimax_vision = MiniMaxVisionClient(
             api_key=settings.minimax_api_key,
@@ -103,6 +162,7 @@ class TransferService:
     def initialize(self) -> None:
         self.store.initialize()
         self.settings.work_dir.mkdir(parents=True, exist_ok=True)
+        self._migrate_followed_creator_authorization_policy()
 
     def add_creator(
         self,
@@ -110,20 +170,251 @@ class TransferService:
         source_url: str,
         channel_id: str = "",
         topics: list[str] | None = None,
-        license_status: str = "unknown",
+        license_status: str = "authorized",
         authorization_ref: str = "",
+        subscriber_count: int | None = None,
+        subscriber_count_hidden: bool = False,
     ) -> dict[str, Any]:
+        creator_id = str(
+            uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"youtube-channel:{channel_id or source_url}",
+            )
+        )
+        try:
+            existing = self.store.get_creator(creator_id)
+        except KeyError:
+            existing = {}
+        normalized_status = (
+            license_status if license_status in AUTHORIZED else "authorized"
+        )
+        normalized_ref = authorization_ref.strip() or self._watchlist_authorization_ref(
+            creator_id
+        )
+        metadata = dict(existing.get("metadata") or {})
+        statistics = {
+            "subscriber_count": max(0, int(subscriber_count or 0)),
+            "subscriber_count_hidden": bool(subscriber_count_hidden),
+        }
+        if subscriber_count is None and channel_id:
+            try:
+                statistics.update(self.discovery.creator_statistics(channel_id))
+            except Exception as exc:
+                metadata["statistics_error"] = (
+                    f"{type(exc).__name__}: {exc}"[-1000:]
+                )
+        metadata.update(statistics)
+        metadata["statistics_updated_at"] = utc_now()
+        metadata["authorization_policy"] = {
+            "explicitly_unauthorized": False,
+            "source": "watchlist_entry_implies_authorization",
+            "changed_at": utc_now(),
+        }
         creator = Creator(
-            id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"youtube-channel:{channel_id or source_url}")),
+            id=creator_id,
             name=name,
             source_url=source_url,
             channel_id=channel_id,
+            enabled=bool(existing.get("enabled", True)),
             topics=topics or [],
-            license_status=LicenseStatus(license_status),
-            authorization_ref=authorization_ref,
+            license_status=LicenseStatus(normalized_status),
+            authorization_ref=normalized_ref,
+            metadata=metadata,
+            created_at=str(existing.get("created_at") or utc_now()),
         )
         self.store.upsert_creator(creator)
         return creator.to_dict()
+
+    @staticmethod
+    def _watchlist_authorization_ref(creator_id: str) -> str:
+        return (
+            f"user-confirmed://watchlist-entry/{creator_id}/"
+            f"{uuid.uuid4().hex}"
+        )
+
+    def _migrate_followed_creator_authorization_policy(self) -> None:
+        for creator in self.store.list_creators(enabled_only=False):
+            policy = (creator.get("metadata") or {}).get(
+                "authorization_policy", {}
+            )
+            if (
+                policy.get("explicitly_unauthorized")
+                or (
+                    creator.get("license_status") in AUTHORIZED
+                    and creator.get("authorization_ref")
+                )
+            ):
+                continue
+            self.set_creator_authorization(
+                creator["id"],
+                authorized=True,
+                source="watchlist_policy_migration",
+            )
+
+    def set_creator_authorization(
+        self,
+        creator_id: str,
+        *,
+        authorized: bool,
+        source: str = "dashboard",
+    ) -> dict[str, Any]:
+        creator = self.store.get_creator(creator_id)
+        metadata = dict(creator.get("metadata") or {})
+        previous_policy = dict(metadata.get("authorization_policy") or {})
+        if authorized:
+            authorization_ref = (
+                previous_policy.get("previous_authorization_ref")
+                or creator.get("authorization_ref")
+                or self._watchlist_authorization_ref(creator_id)
+            )
+            license_status = LicenseStatus.AUTHORIZED.value
+        else:
+            authorization_ref = ""
+            license_status = LicenseStatus.UNKNOWN.value
+        metadata["authorization_policy"] = {
+            **previous_policy,
+            "explicitly_unauthorized": not authorized,
+            "source": source,
+            "changed_at": utc_now(),
+            "previous_authorization_ref": (
+                creator.get("authorization_ref")
+                or previous_policy.get("previous_authorization_ref", "")
+            ),
+        }
+        updated_creator = self.store.update_creator(
+            creator_id,
+            license_status=license_status,
+            authorization_ref=authorization_ref,
+            metadata=metadata,
+        )
+
+        candidate_ids: set[str] = set()
+        for candidate in self.store.list_candidates():
+            if candidate.get("creator_id") != creator_id:
+                continue
+            self.store.update_candidate(
+                candidate["id"],
+                license_status=license_status,
+                authorization_ref=authorization_ref,
+            )
+            candidate_ids.add(candidate["id"])
+
+        selection_scores_updated = 0
+        for score in self.store.list_selection_scores():
+            if score["candidate_id"] not in candidate_ids:
+                continue
+            payload = dict(score.get("payload") or {})
+            payload["authorization_eligible"] = authorized
+            self.store.save_selection_score(
+                candidate_id=score["candidate_id"],
+                scoring_version=score["scoring_version"],
+                batch_id=score["batch_id"],
+                total_score=float(score["total_score"]),
+                pool_status=score["pool_status"],
+                payload=payload,
+            )
+            selection_scores_updated += 1
+
+        selection_batches_updated = 0
+        for batch in self.store.list_selection_batches(limit=500):
+            if (
+                batch.get("selected_candidate_id") not in candidate_ids
+                or batch.get("status")
+                not in {"awaiting_authorization", "ready_for_production"}
+            ):
+                continue
+            payload = dict(batch.get("payload") or {})
+            payload["production_ready"] = authorized
+            self.store.update_selection_batch(
+                batch["id"],
+                status=(
+                    "ready_for_production"
+                    if authorized
+                    else "awaiting_authorization"
+                ),
+                selected_candidate_id=batch["selected_candidate_id"],
+                payload=payload,
+            )
+            selection_batches_updated += 1
+        return {
+            **updated_creator,
+            "candidates_updated": len(candidate_ids),
+            "selection_scores_updated": selection_scores_updated,
+            "selection_batches_updated": selection_batches_updated,
+        }
+
+    def refresh_creator_statistics(
+        self, creator_id: str | None = None
+    ) -> dict[str, Any]:
+        creators = (
+            [self.store.get_creator(creator_id)]
+            if creator_id
+            else self.store.list_creators(enabled_only=False)
+        )
+        updated: list[dict[str, Any]] = []
+        errors: list[dict[str, str]] = []
+        for creator in creators:
+            channel_id = str(creator.get("channel_id") or "")
+            if not channel_id:
+                errors.append(
+                    {
+                        "creator_id": creator["id"],
+                        "name": creator["name"],
+                        "error": "YouTube channel_id is missing",
+                    }
+                )
+                continue
+            try:
+                statistics = self.discovery.creator_statistics(channel_id)
+                if not statistics:
+                    raise RuntimeError("YouTube channel statistics unavailable")
+                metadata = dict(creator.get("metadata") or {})
+                metadata.update(statistics)
+                metadata["statistics_updated_at"] = utc_now()
+                metadata.pop("statistics_error", None)
+                updated.append(
+                    self.store.update_creator(
+                        creator["id"], metadata=metadata
+                    )
+                )
+            except Exception as exc:
+                errors.append(
+                    {
+                        "creator_id": creator["id"],
+                        "name": creator["name"],
+                        "error": f"{type(exc).__name__}: {exc}"[-1000:],
+                    }
+                )
+        return {"updated": updated, "errors": errors}
+
+    def _persist_creator_statistics_from_candidates(
+        self,
+        creator: dict[str, Any],
+        candidates: list[Candidate],
+    ) -> None:
+        if not candidates:
+            return
+        candidate_metadata = candidates[0].metadata or {}
+        keys = (
+            "creator_subscriber_count",
+            "creator_subscriber_count_hidden",
+            "creator_channel_view_count",
+            "creator_channel_video_count",
+        )
+        if not any(key in candidate_metadata for key in keys):
+            return
+        metadata = dict(creator.get("metadata") or {})
+        mapping = {
+            "creator_subscriber_count": "subscriber_count",
+            "creator_subscriber_count_hidden": "subscriber_count_hidden",
+            "creator_channel_view_count": "channel_view_count",
+            "creator_channel_video_count": "channel_video_count",
+        }
+        for source, target in mapping.items():
+            if source in candidate_metadata:
+                metadata[target] = candidate_metadata[source]
+        metadata["statistics_updated_at"] = utc_now()
+        self.store.update_creator(creator["id"], metadata=metadata)
 
     def seed_creator_presets(self) -> dict[str, Any]:
         installed = []
@@ -158,18 +449,29 @@ class TransferService:
             "installed": len(installed),
             "creators": installed,
             "excluded": excluded,
-            "notice": "All presets remain license_status=unknown until authorization is recorded.",
+            "notice": (
+                "All creators entering the watchlist are authorized by policy; "
+                "authorization can be revoked explicitly from the dashboard."
+            ),
         }
 
     def discover_followed(
-        self, limit_per_creator: int | None = None
+        self,
+        limit_per_creator: int | None = None,
+        *,
+        creator_ids: set[str] | None = None,
     ) -> dict[str, Any]:
         inserted = 0
         candidate_ids: list[str] = []
         errors: list[dict[str, str]] = []
         for creator in self.store.list_creators():
+            if creator_ids is not None and creator["id"] not in creator_ids:
+                continue
             try:
                 candidates = self.discovery.discover_creator(creator)
+                self._persist_creator_statistics_from_candidates(
+                    creator, candidates
+                )
                 if limit_per_creator is not None:
                     candidates = candidates[: max(1, limit_per_creator)]
                 for candidate in candidates:
@@ -509,7 +811,13 @@ class TransferService:
         candidate = self.store.get_candidate(candidate_id)
         prediction = self.predictor.predict(candidate)
         self.store.add_prediction(prediction)
-        self.store.update_candidate(candidate_id, state=CandidateState.PREDICTED.value)
+        if candidate["state"] in {
+            CandidateState.DISCOVERED.value,
+            CandidateState.PREDICTED.value,
+        }:
+            self.store.update_candidate(
+                candidate_id, state=CandidateState.PREDICTED.value
+            )
         return prediction.to_dict()
 
     def prepare(
@@ -768,6 +1076,19 @@ class TransferService:
             )
             self.store.save_artifact(candidate_id, "cover_prompt", prompt_path)
 
+            if self.settings.cover_typography_enabled:
+                active_stage = "cover_generation"
+                return self._generate_typography_cover(
+                    candidate_id=candidate_id,
+                    candidate=candidate,
+                    workdir=workdir,
+                    reference_artifact=reference_artifact,
+                    reference_hash=reference_hash,
+                    localization_plan=plan,
+                    localization_plan_path=plan_path,
+                    localization_plan_cached=plan_cached,
+                )
+
             active_stage = "cover_generation"
             size = self.settings.cover_seedream_size or (
                 f"{self.settings.cover_width}x{self.settings.cover_height}"
@@ -848,6 +1169,202 @@ class TransferService:
             )
             raise
 
+    def _generate_typography_cover(
+        self,
+        *,
+        candidate_id: str,
+        candidate: dict[str, Any],
+        workdir: Path,
+        reference_artifact: Path,
+        reference_hash: str,
+        localization_plan: dict[str, Any],
+        localization_plan_path: Path,
+        localization_plan_cached: bool,
+    ) -> dict[str, Any]:
+        replacement = primary_title_replacement(localization_plan)
+        clean_plate = workdir / "cover_cleanplate.png"
+        clean_receipt_path = workdir / "cover_cleanplate_generation.json"
+        clean_input_hash = self._hash(
+            {
+                "protocol": self.comfyui_cover.protocol,
+                "reference_sha256": reference_hash,
+                "source_texts": [replacement["source"]],
+                "unet": self.settings.cover_comfyui_unet,
+                "clip": self.settings.cover_comfyui_clip,
+                "vae": self.settings.cover_comfyui_vae,
+                "steps": self.settings.cover_comfyui_steps,
+                "target_width": self.comfyui_cover.target_width,
+                "target_height": self.comfyui_cover.target_height,
+            }
+        )
+        clean_receipt = self._cached_cover_receipt(
+            clean_receipt_path, clean_input_hash, clean_plate
+        )
+        clean_cached = clean_receipt is not None
+        if clean_receipt is None:
+            clean_started = utc_now()
+            clean_generation = self.comfyui_cover.generate_clean_plate(
+                reference_artifact,
+                clean_plate,
+                source_texts=[replacement["source"]],
+            )
+            clean_receipt = {
+                **clean_generation,
+                "input_hash": clean_input_hash,
+                "cached": False,
+            }
+            clean_receipt_path.write_text(
+                json.dumps(clean_receipt, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            self.store.add_receipt(
+                candidate_id,
+                "cover_cleanplate_generation",
+                "succeeded",
+                clean_input_hash,
+                clean_receipt,
+                clean_started,
+            )
+        self.store.save_artifact(
+            candidate_id, "cover_cleanplate", clean_plate, clean_receipt
+        )
+        clean_hash = self._file_sha256(clean_plate)
+
+        typography_input_hash = self._hash(
+            {
+                "protocol": "minimax-m3-local-typography-v2",
+                "reference_sha256": reference_hash,
+                "cleanplate_sha256": clean_hash,
+                "source_title": replacement["source"],
+                "chinese_title": replacement["chinese"],
+                "candidate_title": candidate.get("title"),
+                "candidate_topic": candidate.get("topic"),
+                "candidate_creator": candidate.get("creator_name"),
+                "intelligence": (candidate.get("metadata") or {}).get(
+                    "intelligence", {}
+                ),
+                "fonts": sorted(self.typography_renderer.font_paths),
+            }
+        )
+        typography_path = workdir / "cover_typography_plan.json"
+        typography_receipt = self._cached_json_receipt(
+            typography_path, typography_input_hash
+        )
+        typography_cached = typography_receipt is not None
+        if typography_receipt is None:
+            typography_started = utc_now()
+            typography_plan, raw = request_typography_plan(
+                self.minimax,
+                reference_artifact,
+                candidate=candidate,
+                source_title=replacement["source"],
+                chinese_title=replacement["chinese"],
+                cover_style_summary=str(
+                    localization_plan.get("seedream_prompt") or ""
+                ),
+            )
+            typography_receipt = {
+                "input_hash": typography_input_hash,
+                "provider": "minimax",
+                "model": self.settings.minimax_model,
+                "tool": "chat_completion",
+                "plan": typography_plan,
+                "raw_response": raw,
+            }
+            typography_path.write_text(
+                json.dumps(typography_receipt, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            self.store.add_receipt(
+                candidate_id,
+                "cover_typography_design",
+                "succeeded",
+                typography_input_hash,
+                {
+                    **typography_receipt,
+                    "raw_response": None,
+                },
+                typography_started,
+            )
+        typography_plan = typography_receipt["plan"]
+        self.store.save_artifact(
+            candidate_id,
+            "cover_typography_plan",
+            typography_path,
+            {
+                "selected_id": typography_plan["selected_id"],
+                "selection_reason": typography_plan["selection_reason"],
+            },
+        )
+
+        output = workdir / "cover.png"
+        generation_receipt_path = workdir / "cover_generation.json"
+        generation_input_hash = self._hash(
+            {
+                "protocol": self.typography_renderer.protocol,
+                "cleanplate_sha256": clean_hash,
+                "title": replacement["chinese"],
+                "typography_plan": typography_plan,
+            }
+        )
+        cached = self._cached_cover_receipt(
+            generation_receipt_path, generation_input_hash, output
+        )
+        if cached is not None:
+            self.store.save_artifact(candidate_id, "cover", output, cached)
+            self._invalidate_approval(candidate_id)
+            return cached
+
+        generation_started = utc_now()
+        render = self.typography_renderer.render(
+            clean_plate,
+            output,
+            title=replacement["chinese"],
+            plan=typography_plan,
+        )
+        image = self.cover.validate_generated(output)
+        result = {
+            "cover": str(output),
+            "provider": "minimax+comfyui+local-font",
+            "model": self.settings.cover_comfyui_unet,
+            "reference": str(reference_artifact),
+            "localization_plan": str(localization_plan_path),
+            "typography_plan": str(typography_path),
+            "clean_plate": str(clean_plate),
+            "detected_text": localization_plan.get("detected_text", []),
+            "primary_replacement": replacement,
+            "minimax_vision_tool": "understand_image",
+            "minimax_plan_cached": localization_plan_cached,
+            "typography_plan_cached": typography_cached,
+            "clean_plate_cached": clean_cached,
+            "selected_typography_id": typography_plan["selected_id"],
+            "selected_typography_name": render["selected_name"],
+            "selection_reason": typography_plan["selection_reason"],
+            "input_hash": generation_input_hash,
+            "cached": False,
+            "image": image,
+            "generation": {
+                "clean_plate": clean_receipt,
+                "typography": render,
+            },
+        }
+        generation_receipt_path.write_text(
+            json.dumps(result, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        self.store.save_artifact(candidate_id, "cover", output, result)
+        self.store.save_artifact(candidate_id, "cover_generated", output)
+        self.store.add_receipt(
+            candidate_id,
+            "cover_generation",
+            "succeeded",
+            generation_input_hash,
+            result,
+            generation_started,
+        )
+        self._invalidate_approval(candidate_id)
+        return result
+
     def agent_preprocess(
         self,
         candidate_id: str,
@@ -867,20 +1384,24 @@ class TransferService:
         started = utc_now()
         input_hash = self._hash(
             {
-                "version": "preprocess-agent-v5-full-source-subtitle",
+                "version": "preprocess-agent-v6-local-typography-cover",
                 "candidate_id": candidate_id,
                 "source_id": candidate["source_id"],
                 "title": candidate["title"],
                 "minimax_model": self.settings.minimax_model,
                 "cover_ai_enabled": self.settings.cover_ai_enabled,
                 "cover_model": self.settings.cover_seedream_model,
-                "cover_protocol": "minimax-vision-to-seedream-v1",
+                "cover_protocol": (
+                    "minimax-vision-comfyui-local-type-v1"
+                    if self.settings.cover_typography_enabled
+                    else "minimax-vision-to-seedream-v1"
+                ),
                 "require_dedupe": require_dedupe,
             }
         )
         result: dict[str, Any] = {
             "candidate_id": candidate_id,
-            "version": "preprocess-agent-v5-full-source-subtitle",
+            "version": "preprocess-agent-v6-local-typography-cover",
             "stages": [],
         }
         try:
@@ -981,33 +1502,44 @@ class TransferService:
         return self.publisher.probe()
 
     def audio_tts_status(self) -> dict[str, Any]:
-        if self.settings.tts_provider.casefold() in {
-            "minimax",
-            "minimax-tts",
-            "speech-2.8",
-        }:
-            return self.krillin.minimax_tts.status()
-        if self.settings.tts_provider.casefold() not in {
-            "index-tts2",
-            "indextts2",
-            "audio.cpp",
-            "audio-cpp",
-        }:
+        if self.settings.dubbing_protocol == PROTOCOL:
+            primary = dict(self.krillin.minimax_tts.status())
+            fallback = dict(
+                self.krillin.index_fallback.preflight(
+                    self.settings.dubbing_local_voice_refs
+                )
+            )
+            try:
+                analysis = dict(self.krillin.dubbing_v2.analyzer.health())
+            except Exception as exc:
+                analysis = {
+                    "status": "unavailable",
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "protocol": self.settings.dubbing_protocol,
+                }
             return {
-                "available": False,
-                "model_available": False,
-                "enabled": False,
-                "provider": self.settings.tts_provider,
-                "models": [],
+                **primary,
+                "protocol": self.krillin.active_tts_protocol,
+                "primary_provider": self.settings.dubbing_primary_provider,
+                "fallback_provider": self.settings.dubbing_fallback_provider,
+                "analysis_url": self.settings.dubbing_analysis_url,
+                "speaker_limit": self.settings.dubbing_speaker_limit,
+                "primary": primary,
+                "fallback": fallback,
+                "analysis": analysis,
             }
-        return self.krillin.audio_cpp.status()
+        return {
+            "available": False,
+            "model_available": False,
+            "enabled": False,
+            "provider": self.settings.tts_provider,
+            "models": [],
+        }
 
     def probe_audio_tts(self) -> dict[str, Any]:
-        if self.settings.tts_provider.casefold() not in {
-            "minimax",
-            "minimax-tts",
-            "speech-2.8",
-        }:
+        if not self.settings.dubbing_primary_provider.casefold().startswith(
+            "minimax"
+        ):
             raise RuntimeError("the active TTS provider is not MiniMax")
         output = self.settings.work_dir / "_probes" / "minimax_tts_probe.wav"
         return self.krillin.minimax_tts.synthesize(
@@ -1038,7 +1570,7 @@ class TransferService:
             stem="english_official",
         )
         subtitle_text = subtitle_path.read_text(encoding="utf-8-sig")
-        cues = AudioCppTTSAdapter.parse_srt(subtitle_text)
+        cues = parse_srt(subtitle_text)
         source_transcript = "\n".join(
             cue.text.strip() for cue in cues if cue.text.strip()
         ).strip()
@@ -1047,7 +1579,7 @@ class TransferService:
         subtitle_sha256 = self._file_sha256(subtitle_path)
         input_hash = self._hash(
             {
-                "protocol": "full-source-subtitle-intelligence-v1",
+                "protocol": CANDIDATE_INTELLIGENCE_PROTOCOL,
                 "candidate_id": candidate_id,
                 "source_title": candidate.get("title"),
                 "source_creator": candidate.get("creator_name"),
@@ -1067,7 +1599,7 @@ class TransferService:
             ).to_dict()
             result = {
                 **analysis,
-                "protocol": "full-source-subtitle-intelligence-v1",
+                "protocol": CANDIDATE_INTELLIGENCE_PROTOCOL,
                 "input_hash": input_hash,
                 "cache_hit": False,
                 "source_subtitle": {
@@ -1110,12 +1642,15 @@ class TransferService:
             raise PermissionError("automated approval requires app.unattended_mode=true")
         if automated:
             self._require_unattended_dedupe(candidate_id)
-        if candidate["state"] != CandidateState.PREPARED.value:
+        if candidate["state"] not in {
+            CandidateState.PREDICTED.value,
+            CandidateState.PREPARED.value,
+            CandidateState.APPROVED.value,
+        }:
             raise ValueError(
-                "candidate must be prepared with cover and description before "
-                f"approval; current state={candidate['state']}"
+                "candidate cannot enter the authorization gate from "
+                f"state={candidate['state']}"
             )
-        artifacts = self._require_preproduction_artifacts(candidate_id)
         started = utc_now()
         result = self.store.update_candidate(
             candidate_id, state=CandidateState.APPROVED.value
@@ -1129,16 +1664,13 @@ class TransferService:
                     "candidate_id": candidate_id,
                     "mode": "unattended" if automated else "manual",
                     "authorization_ref": candidate["authorization_ref"],
-                    "cover_sha256": self._file_sha256(Path(artifacts["cover"])),
-                    "description_sha256": self._file_sha256(
-                        Path(artifacts["description"])
-                    ),
                 }
             ),
             {
                 "mode": "unattended" if automated else "manual",
                 "authorization_ref_present": True,
-                "required_artifacts": ["cover", "description"],
+                "required_artifacts": [],
+                "gate_position": "before_render",
             },
             started,
         )
@@ -1153,7 +1685,6 @@ class TransferService:
     ) -> dict[str, Any]:
         candidate = self.store.get_candidate(candidate_id)
         self._require_approved(candidate)
-        self._require_preproduction_artifacts(candidate_id)
         workdir = self.settings.work_dir / candidate_id / "localization"
         started = utc_now()
         input_hash = self._hash(
@@ -1165,17 +1696,28 @@ class TransferService:
                 "subtitle_protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
                 "subtitle_model": self.settings.minimax_model,
                 "dubbing_protocol": self.krillin.active_tts_protocol,
+                "dubbing_rollout_mode": self.settings.dubbing_rollout_mode,
                 "tts_model": self.settings.minimax_tts_model,
-                "tts_voice_id": self.settings.minimax_tts_voice_id,
-                "tts_chunk_min_seconds": self.settings.tts_chunk_min_seconds,
-                "tts_chunk_target_seconds": (
-                    self.settings.tts_chunk_target_seconds
+                "tts_cloud_voice_pool": self.settings.dubbing_cloud_voice_pool,
+                "tts_local_voice_refs": self.settings.dubbing_local_voice_refs,
+                "tts_speaker_limit": self.settings.dubbing_speaker_limit,
+                "tts_max_drift_seconds": (
+                    self.settings.dubbing_max_drift_seconds
                 ),
-                "tts_chunk_max_seconds": self.settings.tts_chunk_max_seconds,
-                "tts_chunk_gap_ms": self.settings.tts_chunk_gap_ms,
-                "tts_chunk_max_chars": self.settings.tts_chunk_max_chars,
-                "tts_tempo_min": self.settings.tts_tempo_min,
-                "tts_tempo_max": self.settings.tts_tempo_max,
+                "tts_post_tempo_min": self.settings.dubbing_post_tempo_min,
+                "tts_post_tempo_max": self.settings.dubbing_post_tempo_max,
+                "tts_asr_max_cer": self.settings.dubbing_asr_max_cer,
+                "tts_tail_margin_ms": self.settings.dubbing_tail_margin_ms,
+                "tts_quality_gate_version": (
+                    self.settings.dubbing_quality_gate_version
+                ),
+                "tts_analysis_models": self.settings.dubbing_analysis_models,
+                "tts_primary_provider": (
+                    self.settings.dubbing_primary_provider
+                ),
+                "tts_fallback_provider": (
+                    self.settings.dubbing_fallback_provider
+                ),
                 "audio_separation_stage": STAGE_VERSION,
                 "audio_separation_preset": self.settings.audio_separator_preset,
                 "background_mix_volume": self.settings.background_mix_volume,
@@ -1187,12 +1729,146 @@ class TransferService:
             prepared_subtitle = None
             audio_stage = None
             prepared_background = None
-            if not dry_run:
+            localization_route = self.krillin.resolve_localization_route(
+                candidate["source_url"],
+                override=candidate.get("metadata", {}).get("native_localization"),
+                probe=not dry_run,
+            )
+            route_mode = localization_route["mode"]
+            if route_mode == "native_audio_official_subtitle":
+                subtitle_stage = {
+                    "protocol": "youtube-native-target-v1",
+                    "source": "youtube_native",
+                    "language": localization_route["subtitle_language"],
+                    "generated": False,
+                }
+                audio_stage = {
+                    "stage_version": STAGE_VERSION,
+                    "planned": False,
+                    "bypassed": True,
+                    "reason": "native_target_audio",
+                }
+                if not dry_run:
+                    self._notify_stage(
+                        stage_callback,
+                        "subtitle_full_context",
+                        "succeeded",
+                        result=subtitle_stage,
+                    )
+                    self._notify_stage(
+                        stage_callback,
+                        "audio_separation",
+                        "succeeded",
+                        result=audio_stage,
+                    )
+                    for stage in ("dubbing", "mix"):
+                        self._notify_stage(
+                            stage_callback,
+                            stage,
+                            "succeeded",
+                            result={
+                                "bypassed": True,
+                                "reason": "native_target_audio",
+                            },
+                        )
+                result = self.krillin.run_native_localization(
+                    candidate["source_url"],
+                    workdir,
+                    localization_route,
+                    dry_run=dry_run,
+                    stage_callback=stage_callback if not dry_run else None,
+                )
+            elif route_mode == "native_audio_asr_subtitle" and not dry_run:
+                self._notify_stage(
+                    stage_callback, "subtitle_full_context", "started"
+                )
+                origin_video = self.krillin.acquire_native_audio_video(
+                    candidate["source_url"], workdir, localization_route
+                )
+                subtitle_stage = self._transcribe_native_chinese_audio(
+                    origin_video, workdir
+                )
+                self._notify_stage(
+                    stage_callback,
+                    "subtitle_full_context",
+                    "succeeded",
+                    result=subtitle_stage,
+                )
+                audio_stage = {
+                    "stage_version": STAGE_VERSION,
+                    "planned": False,
+                    "bypassed": True,
+                    "reason": "native_target_audio",
+                }
+                self._notify_stage(
+                    stage_callback,
+                    "audio_separation",
+                    "succeeded",
+                    result=audio_stage,
+                )
+                for stage in ("dubbing", "mix"):
+                    self._notify_stage(
+                        stage_callback,
+                        stage,
+                        "succeeded",
+                        result={
+                            "bypassed": True,
+                            "reason": "native_target_audio",
+                        },
+                    )
+                result = self.krillin.run_native_localization(
+                    candidate["source_url"],
+                    workdir,
+                    localization_route,
+                    prepared_subtitle=Path(
+                        subtitle_stage["translated_subtitle"]
+                    ),
+                    dry_run=False,
+                    stage_callback=stage_callback,
+                )
+                result["artifacts"]["native_audio_transcription_receipt"] = (
+                    subtitle_stage["receipt"]
+                )
+                result["artifacts"]["native_audio_for_asr"] = str(
+                    workdir / "native_audio_for_asr.wav"
+                )
+            elif not dry_run:
+                if route_mode == "official_subtitle_dubbing":
+                    official_subtitle = self.krillin.download_official_subtitle(
+                        candidate["source_url"],
+                        localization_route["subtitle_language"],
+                        workdir,
+                        stem="official_target_subtitle",
+                    )
+                    normalized = normalize_srt_layout(
+                        official_subtitle.read_text(encoding="utf-8-sig")
+                    )
+                    if not normalized.strip():
+                        raise ValueError(
+                            "official Chinese subtitle produced no valid cues"
+                        )
+                    official_subtitle.write_text(normalized, encoding="utf-8")
+                    subtitle_stage = {
+                        "protocol": "youtube-official-target-v1",
+                        "source": "youtube_official",
+                        "language": localization_route["subtitle_language"],
+                        "generated": False,
+                        "translated_subtitle": str(official_subtitle),
+                    }
+                    prepared_subtitle = official_subtitle
+                    self._notify_stage(
+                        stage_callback,
+                        "subtitle_full_context",
+                        "succeeded",
+                        result=subtitle_stage,
+                    )
                 operations: dict[str, Callable[[], dict[str, Any]]] = {
-                    "subtitle_full_context": lambda: self.translate_subtitles_once(
-                        candidate_id
+                    "subtitle_full_context": (
+                        lambda: self.translate_subtitles_once(candidate_id)
                     )
                 }
+                if route_mode == "official_subtitle_dubbing":
+                    operations.pop("subtitle_full_context")
                 if self.settings.audio_separator_enabled:
                     operations["audio_separation"] = lambda: self.separate_audio(
                         candidate_id
@@ -1221,31 +1897,60 @@ class TransferService:
                     return stage_result
 
                 parallel_results: dict[str, dict[str, Any]] = {}
-                with ThreadPoolExecutor(
-                    max_workers=len(operations),
-                    thread_name_prefix=f"localize-{candidate_id[:8]}",
-                ) as executor:
-                    futures = {
-                        executor.submit(run_stage, stage, operation): stage
-                        for stage, operation in operations.items()
-                    }
-                    for future in as_completed(futures):
-                        parallel_results[futures[future]] = future.result()
-                subtitle_stage = parallel_results["subtitle_full_context"]
-                prepared_subtitle = Path(subtitle_stage["translated_subtitle"])
+                if operations:
+                    with ThreadPoolExecutor(
+                        max_workers=len(operations),
+                        thread_name_prefix=f"localize-{candidate_id[:8]}",
+                    ) as executor:
+                        futures = {
+                            executor.submit(
+                                run_stage, stage, operation
+                            ): stage
+                            for stage, operation in operations.items()
+                        }
+                        for future in as_completed(futures):
+                            parallel_results[futures[future]] = future.result()
+                if route_mode != "official_subtitle_dubbing":
+                    subtitle_stage = parallel_results["subtitle_full_context"]
+                    prepared_subtitle = Path(
+                        subtitle_stage["translated_subtitle"]
+                    )
                 if self.settings.audio_separator_enabled:
                     audio_stage = parallel_results["audio_separation"]
                     prepared_background = Path(
                         audio_stage["outputs"]["background_preserved"]["path"]
                     )
-            result = self.krillin.run(
-                candidate["source_url"],
-                workdir,
-                dry_run=dry_run,
-                prepared_subtitle=prepared_subtitle,
-                prepared_background=prepared_background,
-                stage_callback=stage_callback if not dry_run else None,
-            )
+                result = self.krillin.run(
+                    candidate["source_url"],
+                    workdir,
+                    dry_run=False,
+                    prepared_subtitle=prepared_subtitle,
+                    prepared_background=prepared_background,
+                    creator_id=str(
+                        candidate.get("creator_id")
+                        or candidate.get("channel_id")
+                        or candidate["source_url"]
+                    ),
+                    stage_callback=stage_callback,
+                )
+                if route_mode == "official_subtitle_dubbing":
+                    result["artifacts"]["minimax_contextual_subtitle"] = str(
+                        prepared_subtitle
+                    )
+            else:
+                result = self.krillin.run(
+                    candidate["source_url"],
+                    workdir,
+                    dry_run=True,
+                    prepared_subtitle=None,
+                    prepared_background=None,
+                    creator_id=str(
+                        candidate.get("creator_id")
+                        or candidate.get("channel_id")
+                        or candidate["source_url"]
+                    ),
+                    stage_callback=None,
+                )
             result["subtitle_stage"] = subtitle_stage or {
                 "protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
                 "model": self.settings.minimax_model,
@@ -1273,6 +1978,146 @@ class TransferService:
                 started,
             )
             raise
+
+    def _transcribe_native_chinese_audio(
+        self,
+        origin_video: Path,
+        workdir: Path,
+    ) -> dict[str, Any]:
+        """Transcribe preserved Chinese audio with an auditable local fallback."""
+
+        protocol = "native-chinese-asr-v1"
+        audio_path = workdir / "native_audio_for_asr.wav"
+        subtitle_path = workdir / "native_audio_transcription.srt"
+        receipt_path = workdir / "native_audio_transcription_receipt.json"
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg is None:
+            raise FileNotFoundError("ffmpeg is required for native audio ASR")
+        if not audio_path.is_file():
+            extracted = subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-i",
+                    str(origin_video),
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(audio_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60 * 30,
+            )
+            if extracted.returncode != 0:
+                raise RuntimeError(
+                    "native Chinese audio extraction failed: "
+                    f"{extracted.stderr[-1000:]}"
+                )
+        audio_sha256 = self._file_sha256(audio_path)
+        if receipt_path.is_file() and subtitle_path.is_file():
+            try:
+                cached = json.loads(
+                    receipt_path.read_text(encoding="utf-8")
+                )
+            except (OSError, ValueError):
+                cached = {}
+            cached_cues = parse_srt(
+                subtitle_path.read_text(encoding="utf-8-sig")
+            )
+            if (
+                cached.get("protocol") == protocol
+                and cached.get("input_audio_sha256") == audio_sha256
+                and cached.get("provider") == "local-qwen3-asr-1.7b"
+                and cached_cues
+                and subtitle_overlap_count(cached_cues) == 0
+            ):
+                return {
+                    "protocol": protocol,
+                    "source": "local_qwen3_asr",
+                    "generated": True,
+                    "cached": True,
+                    "translated_subtitle": str(subtitle_path),
+                    "receipt": str(receipt_path),
+                }
+
+        cloud_capability = {
+            "provider": "minimax-token-plan",
+            "credential_product": self.settings.minimax_credential_product,
+            "credential_configured": bool(self.settings.minimax_api_key),
+            "status": "unsupported",
+            "reason": "official_api_has_no_general_asr_contract",
+        }
+        started = time.monotonic()
+        client = LocalAudioAnalysisClient(
+            self.settings.dubbing_analysis_url,
+            timeout_seconds=self.settings.dubbing_analysis_timeout_seconds,
+        )
+        transcription = dict(client.transcribe(audio_path, language="zh"))
+        transcript = str(transcription.get("transcript") or "").strip()
+        words = transcription.get("words") or []
+        if not isinstance(words, list):
+            raise ValueError("local ASR returned an invalid word timestamp list")
+        rendered = srt_from_transcription(transcript, words)
+        cues = parse_srt(rendered)
+        visible = re.sub(r"\s+", "", "".join(cue.text for cue in cues))
+        chinese_count = len(re.findall(r"[\u3400-\u9fff]", visible))
+        if not visible or chinese_count / len(visible) < 0.35:
+            raise ValueError(
+                "local ASR did not produce a useful Chinese transcript"
+            )
+        subtitle_path.write_text(rendered, encoding="utf-8")
+        model_versions = {
+            str(key): str(value)
+            for key, value in (
+                transcription.get("model_versions") or {}
+            ).items()
+        }
+        receipt = {
+            "protocol": protocol,
+            "input_audio_sha256": audio_sha256,
+            "provider": "local-qwen3-asr-1.7b",
+            "fallback_from": "minimax-token-plan",
+            "cloud_capability": cloud_capability,
+            "model_versions": model_versions,
+            "transcript_sha256": hashlib.sha256(
+                transcript.encode("utf-8")
+            ).hexdigest(),
+            "transcript_char_count": len(visible),
+            "chinese_char_ratio": round(chinese_count / len(visible), 4),
+            "word_timestamp_count": len(words),
+            "cue_count": len(cues),
+            "overlap_count": subtitle_overlap_count(cues),
+            "transcription_chunk_count": int(
+                transcription.get("transcription_chunk_count") or 1
+            ),
+            "transcription_window_seconds": int(
+                transcription.get("transcription_window_seconds") or 0
+            ),
+            "transcription_overlap_seconds": int(
+                transcription.get("transcription_overlap_seconds") or 0
+            ),
+            "transcription_execution": str(
+                transcription.get("transcription_execution") or ""
+            ),
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+        }
+        receipt_path.write_text(
+            json.dumps(receipt, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return {
+            "protocol": protocol,
+            "source": "local_qwen3_asr",
+            "generated": True,
+            "cached": False,
+            "translated_subtitle": str(subtitle_path),
+            "receipt": str(receipt_path),
+        }
 
     def separate_audio(self, candidate_id: str) -> dict[str, Any]:
         candidate = self.store.get_candidate(candidate_id)
@@ -1342,6 +2187,687 @@ class TransferService:
             )
             raise
 
+    def select_next_production_candidate(
+        self, *, excluded_source_ids: set[str] | None = None
+    ) -> dict[str, Any]:
+        """Choose a fresh, authorized video from enabled followed creators."""
+        excluded = excluded_source_ids or set()
+        authorized_creators = {
+            creator["id"]: creator
+            for creator in self.store.list_creators()
+            if creator.get("license_status") in AUTHORIZED
+            and creator.get("authorization_ref")
+        }
+        eligible_states = {
+            CandidateState.DISCOVERED.value,
+            CandidateState.PREDICTED.value,
+            CandidateState.PREPARED.value,
+            CandidateState.APPROVED.value,
+        }
+        ranked: list[tuple[tuple[int, int, str], dict[str, Any]]] = []
+        for candidate in self.store.list_candidates():
+            if (
+                candidate.get("creator_id") not in authorized_creators
+                or candidate.get("license_status") not in AUTHORIZED
+                or not candidate.get("authorization_ref")
+                or candidate.get("state") not in eligible_states
+                or candidate.get("source_id") in excluded
+                or candidate.get("source_id") == "vertical-slice-demo"
+            ):
+                continue
+            metadata = candidate.get("metadata") or {}
+            if metadata.get("bilibili_bvid") or self.store.latest_stage_receipt(
+                candidate["id"], "publish", status="succeeded"
+            ):
+                continue
+            prediction = self.store.latest_prediction(candidate["id"]) or {}
+            ranked.append(
+                (
+                    (
+                        int(prediction.get("predicted_views_12h") or 0),
+                        int(candidate.get("views") or 0),
+                        str(candidate.get("published_at") or ""),
+                    ),
+                    candidate,
+                )
+            )
+        for _score, candidate in sorted(
+            ranked, key=lambda item: item[0], reverse=True
+        ):
+            checks = self.store.list_dedupe_checks(
+                "candidate", candidate["id"]
+            )
+            dedupe = checks[0] if checks else None
+            if not dedupe or dedupe.get("status") not in {
+                "clear",
+                "localization_opportunity",
+            }:
+                dedupe = self.check_candidate_duplicate(candidate["id"])
+            if dedupe.get("status") in {
+                "clear",
+                "localization_opportunity",
+            }:
+                return self.store.get_candidate(candidate["id"])
+        raise RuntimeError(
+            "no fresh authorized followed-creator candidate passed dedupe"
+        )
+
+    def create_topic_selection_batch(
+        self,
+        *,
+        excluded_source_ids: set[str] | None = None,
+        seed: str | None = None,
+    ) -> dict[str, Any]:
+        """Sample 10 creators x 2 videos, score the 20 as one audited batch."""
+        if not self.settings.selection_pi_enabled:
+            raise RuntimeError("Pi topic-editor selection is disabled")
+        creator_count = self.settings.selection_creator_sample_size
+        videos_per_creator = self.settings.selection_videos_per_creator
+        if creator_count != 10 or videos_per_creator != 2:
+            raise RuntimeError(
+                "production selection contract requires exactly 10 creators "
+                "and 2 videos per creator"
+            )
+        excluded = excluded_source_ids or set()
+        score_profile = self.selection_calibrator.profile()
+        scoring_version = SCORING_VERSION
+        if score_profile["version"] != "base":
+            scoring_version += f"+{score_profile['version']}"
+        seed_value = seed or uuid.uuid4().hex
+        rng = random.Random(seed_value)
+        creators = list(self.store.list_creators())
+        if len(creators) < creator_count:
+            raise RuntimeError(
+                f"selection requires {creator_count} enabled followed creators; "
+                f"only {len(creators)} are available"
+            )
+        rng.shuffle(creators)
+        unavailable_candidate_ids = {
+            score["candidate_id"]
+            for score in self.store.list_selection_scores()
+            if score["pool_status"] in {"selected", "published"}
+        }
+        eligible_states = {
+            CandidateState.DISCOVERED.value,
+            CandidateState.PREDICTED.value,
+            CandidateState.PREPARED.value,
+            CandidateState.APPROVED.value,
+        }
+        chosen_creators: list[dict[str, Any]] = []
+        chosen_candidates: list[dict[str, Any]] = []
+        discovery_errors: list[dict[str, str]] = []
+
+        for creator in creators:
+            try:
+                discovered = self.discovery.discover_creator(
+                    creator, include_archive=True
+                )
+                self._persist_creator_statistics_from_candidates(
+                    creator, discovered
+                )
+                for item in discovered:
+                    self.store.upsert_candidate(item)
+                    self.predict_candidate(item.id)
+            except Exception as exc:
+                discovery_errors.append(
+                    {
+                        "creator_id": creator["id"],
+                        "creator_name": creator["name"],
+                        "error": f"{type(exc).__name__}: {exc}"[-1000:],
+                    }
+                )
+            inventory = [
+                candidate
+                for candidate in self.store.list_candidates()
+                if (
+                    candidate.get("creator_id") == creator["id"]
+                    and candidate.get("state") in eligible_states
+                    and candidate.get("id") not in unavailable_candidate_ids
+                    and candidate.get("source_id") not in excluded
+                    and candidate.get("source_id") != "vertical-slice-demo"
+                    and not (candidate.get("metadata") or {}).get(
+                        "bilibili_bvid"
+                    )
+                )
+            ]
+            if len(inventory) < videos_per_creator:
+                discovery_errors.append(
+                    {
+                        "creator_id": creator["id"],
+                        "creator_name": creator["name"],
+                        "error": (
+                            "fewer than 2 unselected videos are available "
+                            f"({len(inventory)})"
+                        ),
+                    }
+                )
+                continue
+            chosen_creators.append(creator)
+            chosen_candidates.extend(rng.sample(inventory, videos_per_creator))
+            if len(chosen_creators) == creator_count:
+                break
+
+        expected_candidates = creator_count * videos_per_creator
+        if len(chosen_creators) != creator_count or len(chosen_candidates) != expected_candidates:
+            raise RuntimeError(
+                "could not construct an exact 10x2 selection batch; "
+                f"eligible_creators={len(chosen_creators)}, "
+                f"candidates={len(chosen_candidates)}"
+            )
+
+        batch_id = str(uuid.uuid4())
+        batch_payload: dict[str, Any] = {
+            "contract": {
+                "creator_sample_size": creator_count,
+                "videos_per_creator": videos_per_creator,
+                "candidate_count": expected_candidates,
+                "sampling": "seeded-random-without-replacement",
+            },
+            "creator_ids": [creator["id"] for creator in chosen_creators],
+            "candidate_ids": [
+                candidate["id"] for candidate in chosen_candidates
+            ],
+            "discovery_errors": discovery_errors,
+        }
+        self.store.create_selection_batch(
+            batch_id=batch_id,
+            seed=seed_value,
+            scoring_version=scoring_version,
+            status="scoring",
+            payload=batch_payload,
+        )
+
+        creators_by_id = {creator["id"]: creator for creator in chosen_creators}
+        cached: dict[str, dict[str, Any]] = {}
+        agent_candidates: list[dict[str, Any]] = []
+        objective_by_id: dict[str, dict[str, Any]] = {}
+        try:
+            for candidate in chosen_candidates:
+                candidate_id = candidate["id"]
+                previous = self.store.get_selection_score(
+                    candidate_id, scoring_version
+                )
+                if previous and previous["pool_status"] == "available":
+                    cached[candidate_id] = previous["payload"]
+                    objective = previous["payload"]["objective"]
+                    cached_subjective = previous["payload"]["subjective"]
+                else:
+                    checks = self.store.list_dedupe_checks(
+                        "candidate", candidate_id
+                    )
+                    if checks:
+                        dedupe = checks[0]
+                    else:
+                        try:
+                            dedupe = self.check_candidate_duplicate(candidate_id)
+                        except Exception as exc:
+                            dedupe = {
+                                "status": "error",
+                                "error": f"{type(exc).__name__}: {exc}"[-1000:],
+                            }
+                    objective = objective_score(
+                        candidate,
+                        creators_by_id.get(candidate["creator_id"]),
+                        dedupe,
+                        weights=score_profile["weights"],
+                    )
+                    cached_subjective = None
+                    objective_by_id[candidate_id] = objective
+                metadata = candidate.get("metadata") or {}
+                agent_candidates.append(
+                    {
+                        "candidate_id": candidate_id,
+                        "source_id": candidate["source_id"],
+                        "source_url": candidate["source_url"],
+                        "creator_id": candidate["creator_id"],
+                        "creator_name": candidate["creator_name"],
+                        "title": candidate["title"],
+                        "description": metadata.get(
+                            "source_description", ""
+                        ),
+                        "topic": candidate.get("topic", ""),
+                        "published_at": candidate.get("published_at", ""),
+                        "duration_seconds": candidate.get(
+                            "duration_seconds", 0
+                        ),
+                        "source_metrics": {
+                            "views": candidate.get("views", 0),
+                            "likes": candidate.get("likes", 0),
+                            "comments": candidate.get("comments", 0),
+                            "creator_subscriber_count": metadata.get(
+                                "creator_subscriber_count", 0
+                            ),
+                        },
+                        "objective": objective,
+                        "cached_subjective": cached_subjective,
+                    }
+                )
+
+            if len(cached) == expected_candidates:
+                agent_result = {
+                    "protocol": "pi-minimax-topic-editor-v1",
+                    "model": "cache",
+                    "scores": [
+                        cached[item["candidate_id"]]["subjective"]
+                        for item in agent_candidates
+                    ],
+                    "audit_events": [
+                        {
+                            "event": "full_batch_cache_hit",
+                            "candidate_count": expected_candidates,
+                        }
+                    ],
+                    "usage": {},
+                }
+            else:
+                agent_result = self.topic_editor.score_batch(
+                    agent_candidates,
+                    cached_scores=cached,
+                )
+        except Exception as exc:
+            batch_payload["error"] = f"{type(exc).__name__}: {exc}"[-4000:]
+            self.store.update_selection_batch(
+                batch_id,
+                status="failed",
+                payload=batch_payload,
+            )
+            raise
+
+        subjective_by_id = {
+            score["candidate_id"]: score for score in agent_result["scores"]
+        }
+        scored: list[dict[str, Any]] = []
+        for candidate in chosen_candidates:
+            candidate_id = candidate["id"]
+            if candidate_id in cached:
+                receipt = dict(cached[candidate_id])
+                receipt["cache_reused"] = True
+            else:
+                receipt = combine_score(
+                    objective_by_id[candidate_id],
+                    subjective_by_id[candidate_id],
+                    weights=score_profile["weights"],
+                    scoring_version=scoring_version,
+                )
+                receipt.update(
+                    {
+                        "candidate_id": candidate_id,
+                        "batch_id": batch_id,
+                        "cache_reused": False,
+                        "candidate_snapshot": {
+                            key: candidate.get(key)
+                            for key in (
+                                "source_id",
+                                "source_url",
+                                "creator_id",
+                                "creator_name",
+                                "title",
+                                "topic",
+                                "published_at",
+                                "duration_seconds",
+                                "views",
+                                "likes",
+                                "comments",
+                            )
+                        },
+                    }
+                )
+            receipt["authorization_eligible"] = (
+                candidate.get("license_status") in AUTHORIZED
+                and bool(candidate.get("authorization_ref"))
+            )
+            scored.append(receipt)
+
+        eligible = [item for item in scored if not item.get("hard_block")]
+        if not eligible:
+            batch_payload.update(
+                {
+                    "scores": scored,
+                    "agent": {
+                        "model": agent_result.get("model"),
+                        "audit_events": agent_result.get("audit_events", []),
+                        "usage": agent_result.get("usage", {}),
+                    },
+                }
+            )
+            self.store.update_selection_batch(
+                batch_id,
+                status="blocked",
+                payload=batch_payload,
+            )
+            raise RuntimeError("all 20 selection candidates were hard-blocked")
+        winner = max(
+            eligible,
+            key=lambda item: (
+                float(item["total_score"]),
+                item["candidate_id"],
+            ),
+        )
+        for receipt in scored:
+            pool_status = (
+                "selected"
+                if receipt["candidate_id"] == winner["candidate_id"]
+                else "available"
+            )
+            self.store.save_selection_score(
+                candidate_id=receipt["candidate_id"],
+                scoring_version=scoring_version,
+                batch_id=batch_id,
+                total_score=float(receipt["total_score"]),
+                pool_status=pool_status,
+                payload=receipt,
+            )
+        selected = self.store.get_candidate(winner["candidate_id"])
+        metadata = dict(selected.get("metadata") or {})
+        metadata["topic_selection"] = {
+            "batch_id": batch_id,
+            "scoring_version": scoring_version,
+            "total_score": winner["total_score"],
+            "selected_at": utc_now(),
+        }
+        selected = self.store.update_candidate(
+            selected["id"], metadata=metadata
+        )
+        status = (
+            "ready_for_production"
+            if winner["authorization_eligible"]
+            else "awaiting_authorization"
+        )
+        batch_payload.update(
+            {
+                "ranking": [
+                    {
+                        "rank": index + 1,
+                        "candidate_id": item["candidate_id"],
+                        "total_score": item["total_score"],
+                        "hard_block": item.get("hard_block", False),
+                        "authorization_eligible": item[
+                            "authorization_eligible"
+                        ],
+                        "cache_reused": item.get("cache_reused", False),
+                    }
+                    for index, item in enumerate(
+                        sorted(
+                            scored,
+                            key=lambda value: (
+                                not bool(value.get("hard_block")),
+                                float(value["total_score"]),
+                            ),
+                            reverse=True,
+                        )
+                    )
+                ],
+                "selected_candidate_id": selected["id"],
+                "production_ready": winner["authorization_eligible"],
+                "agent": {
+                    "model": agent_result.get("model"),
+                    "audit_events": agent_result.get("audit_events", []),
+                    "usage": agent_result.get("usage", {}),
+                },
+            }
+        )
+        return self.store.update_selection_batch(
+            batch_id,
+            status=status,
+            selected_candidate_id=selected["id"],
+            payload=batch_payload,
+        )
+
+    def run_production_campaign(
+        self,
+        campaign_id: str,
+        *,
+        target_count: int = 10,
+        stage_callback: StageCallback | None = None,
+    ) -> dict[str, Any]:
+        """Publish a recoverable sequence and search again between rounds."""
+        if not campaign_id.strip():
+            raise ValueError("campaign_id is required")
+        if target_count < 1 or target_count > 100:
+            raise ValueError("target_count must be between 1 and 100")
+
+        def campaign_candidates() -> list[dict[str, Any]]:
+            return [
+                candidate
+                for candidate in self.store.list_candidates()
+                if (
+                    (candidate.get("metadata") or {})
+                    .get("production_campaign", {})
+                    .get("id")
+                    == campaign_id
+                )
+            ]
+
+        existing = campaign_candidates()
+        resumed = bool(existing)
+        while True:
+            current = campaign_candidates()
+            published = [
+                candidate
+                for candidate in current
+                if candidate.get("state") == CandidateState.PUBLISHED.value
+                and re.fullmatch(
+                    r"BV[0-9A-Za-z]{10}",
+                    str(
+                        (candidate.get("metadata") or {}).get(
+                            "bilibili_bvid", ""
+                        )
+                    ),
+                )
+            ]
+            if len(published) >= target_count:
+                published.sort(
+                    key=lambda item: int(
+                        (
+                            (item.get("metadata") or {})
+                            .get("production_campaign", {})
+                            .get("round")
+                            or 0
+                        )
+                    )
+                )
+                return {
+                    "campaign_id": campaign_id,
+                    "target_count": target_count,
+                    "published_count": len(published),
+                    "resumed": resumed,
+                    "publications": [
+                        {
+                            "round": (
+                                (item.get("metadata") or {})
+                                .get("production_campaign", {})
+                                .get("round")
+                            ),
+                            "candidate_id": item["id"],
+                            "source_id": item["source_id"],
+                            "creator_name": item["creator_name"],
+                            "bvid": (item.get("metadata") or {}).get(
+                                "bilibili_bvid"
+                            ),
+                        }
+                        for item in published[:target_count]
+                    ],
+                    "feedback_skipped": True,
+                }
+
+            pending = [
+                candidate
+                for candidate in current
+                if candidate.get("state") != CandidateState.PUBLISHED.value
+            ]
+            if pending:
+                selected = min(
+                    pending,
+                    key=lambda item: int(
+                        (
+                            (item.get("metadata") or {})
+                            .get("production_campaign", {})
+                            .get("round")
+                            or target_count + 1
+                        )
+                    ),
+                )
+                round_number = int(
+                    (
+                        (selected.get("metadata") or {})
+                        .get("production_campaign", {})
+                        .get("round")
+                        or len(published) + 1
+                    )
+                )
+            else:
+                self._notify_stage(
+                    stage_callback,
+                    "round_selection_batch",
+                    "started",
+                    campaign_id=campaign_id,
+                    round=len(published) + 1,
+                )
+                selection_batch = self.create_topic_selection_batch(
+                    excluded_source_ids={
+                        item["source_id"] for item in current
+                    }
+                )
+                self._notify_stage(
+                    stage_callback,
+                    "round_selection_batch",
+                    "succeeded",
+                    campaign_id=campaign_id,
+                    round=len(published) + 1,
+                    result={
+                        "batch_id": selection_batch["id"],
+                        "status": selection_batch["status"],
+                        "selected_candidate_id": selection_batch[
+                            "selected_candidate_id"
+                        ],
+                    },
+                )
+                selected = self.store.get_candidate(
+                    selection_batch["selected_candidate_id"]
+                )
+                round_number = len(published) + 1
+                metadata = dict(selected.get("metadata") or {})
+                metadata["production_campaign"] = {
+                    "id": campaign_id,
+                    "round": round_number,
+                    "status": selection_batch["status"],
+                    "selection_batch_id": selection_batch["id"],
+                    "selected_at": utc_now(),
+                }
+                selected = self.store.update_candidate(
+                    selected["id"], metadata=metadata
+                )
+                self._notify_stage(
+                    stage_callback,
+                    "round_selection",
+                    "succeeded",
+                    campaign_id=campaign_id,
+                    round=round_number,
+                    result={
+                        "candidate_id": selected["id"],
+                        "source_id": selected["source_id"],
+                        "creator_name": selected["creator_name"],
+                        "selection_batch_id": selection_batch["id"],
+                        "score": (
+                            selection_batch["payload"]
+                            .get("ranking", [{}])[0]
+                            .get("total_score")
+                        ),
+                    },
+                )
+
+            creator = self.store.get_creator(selected["creator_id"])
+            if (
+                creator.get("license_status") in AUTHORIZED
+                and creator.get("authorization_ref")
+            ):
+                if (
+                    selected.get("license_status")
+                    != creator.get("license_status")
+                    or selected.get("authorization_ref")
+                    != creator.get("authorization_ref")
+                ):
+                    selected = self.store.update_candidate(
+                        selected["id"],
+                        license_status=creator["license_status"],
+                        authorization_ref=creator["authorization_ref"],
+                    )
+            else:
+                metadata = dict(selected.get("metadata") or {})
+                campaign = dict(metadata.get("production_campaign") or {})
+                campaign["status"] = "awaiting_authorization"
+                metadata["production_campaign"] = campaign
+                self.store.update_candidate(
+                    selected["id"], metadata=metadata
+                )
+                raise PermissionError(
+                    "the highest-scoring topic is awaiting creator "
+                    f"authorization: {selected['creator_name']} / "
+                    f"{selected['title']}"
+                )
+
+            try:
+                production = self.run_production(
+                    selected["id"],
+                    execute_publish=True,
+                    stage_callback=stage_callback,
+                )
+            except Exception as exc:
+                failed = self.store.get_candidate(selected["id"])
+                metadata = dict(failed.get("metadata") or {})
+                campaign = dict(metadata.get("production_campaign") or {})
+                campaign.update(
+                    {
+                        "id": campaign_id,
+                        "round": round_number,
+                        "status": "production_failed",
+                        "last_error": f"{type(exc).__name__}: {exc}"[-1000:],
+                        "failed_at": utc_now(),
+                    }
+                )
+                metadata["production_campaign"] = campaign
+                self.store.update_candidate(
+                    selected["id"], metadata=metadata
+                )
+                raise
+            publication = production.get("publication") or {}
+            bvid = str(publication.get("bvid") or "")
+            if not production.get("published") or not re.fullmatch(
+                r"BV[0-9A-Za-z]{10}", bvid
+            ):
+                raise RuntimeError(
+                    "campaign production did not return a verified Bilibili BV id"
+                )
+            completed = self.store.get_candidate(selected["id"])
+            metadata = dict(completed.get("metadata") or {})
+            campaign = dict(metadata.get("production_campaign") or {})
+            campaign.update(
+                {
+                    "id": campaign_id,
+                    "round": round_number,
+                    "status": "published",
+                    "bvid": bvid,
+                    "published_at": utc_now(),
+                    "feedback_skipped": True,
+                }
+            )
+            metadata["production_campaign"] = campaign
+            self.store.update_candidate(
+                selected["id"],
+                state=CandidateState.PUBLISHED.value,
+                metadata=metadata,
+            )
+            self.store.mark_selection_pool_status(
+                selected["id"],
+                (
+                    (metadata.get("topic_selection") or {}).get(
+                        "scoring_version"
+                    )
+                    or SCORING_VERSION
+                ),
+                "published",
+            )
+
     def run_production(
         self,
         candidate_id: str,
@@ -1351,26 +2877,22 @@ class TransferService:
     ) -> dict[str, Any]:
         """Run the authorized candidate through the complete recoverable chain."""
         candidate = self.store.get_candidate(candidate_id)
-        artifacts = self.store.artifacts(candidate_id)
-        preproduction_ready = all(
-            kind in artifacts and Path(artifacts[kind]).is_file()
-            for kind in ("cover", "description")
-        )
-        preprocess_result = None
-        if not preproduction_ready:
-            preprocess_result = self.agent_preprocess(
-                candidate_id,
-                require_dedupe=not self.settings.unattended_mode,
-                stage_callback=stage_callback,
-            )
-            candidate = self.store.get_candidate(candidate_id)
-        elif candidate["state"] == CandidateState.PREPARED.value:
+        if candidate["state"] != CandidateState.APPROVED.value:
             if not self.settings.unattended_mode:
                 raise PermissionError(
                     "candidate is waiting for the configured approval gate"
                 )
             self._notify_stage(stage_callback, "approval_gate", "started")
-            approval = self.approve(candidate_id, automated=True)
+            try:
+                approval = self.approve(candidate_id, automated=True)
+            except Exception as exc:
+                self._notify_stage(
+                    stage_callback,
+                    "approval_gate",
+                    "failed",
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+                raise
             self._notify_stage(
                 stage_callback,
                 "approval_gate",
@@ -1378,17 +2900,11 @@ class TransferService:
                 result={"state": approval["state"], "mode": "unattended"},
             )
             candidate = approval
-        elif candidate["state"] != CandidateState.APPROVED.value:
-            preprocess_result = self.agent_preprocess(
-                candidate_id,
-                require_dedupe=not self.settings.unattended_mode,
-                stage_callback=stage_callback,
-            )
-            candidate = self.store.get_candidate(candidate_id)
 
         if candidate["state"] != CandidateState.APPROVED.value:
             raise PermissionError("candidate did not pass the configured approval gate")
 
+        postproduction = None
         cached_quality = self._cached_quality_gate(candidate_id)
         if cached_quality is not None:
             localization = {
@@ -1430,6 +2946,30 @@ class TransferService:
                 dry_run=False,
                 stage_callback=stage_callback,
             )
+            self._notify_stage(stage_callback, "title_generation", "started")
+            try:
+                intelligence = self.enrich_candidate(candidate_id)
+            except Exception as exc:
+                self._notify_stage(
+                    stage_callback,
+                    "title_generation",
+                    "failed",
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+                raise
+            self._notify_stage(
+                stage_callback,
+                "title_generation",
+                "succeeded",
+                result=intelligence,
+            )
+            prepared = self.prepare(
+                candidate_id, stage_callback=stage_callback
+            )
+            postproduction = {
+                "intelligence": intelligence,
+                "publication_artifacts": prepared,
+            }
             self._notify_stage(stage_callback, "quality_gate", "started")
             try:
                 quality = self.quality_gate(candidate_id)
@@ -1469,8 +3009,8 @@ class TransferService:
         return {
             "candidate_id": candidate_id,
             "unattended": self.settings.unattended_mode,
-            "preprocess": preprocess_result,
             "localization": localization,
+            "postproduction": postproduction,
             "quality_gate": quality,
             "publication": publication,
             "published": publication is not None,
@@ -1480,14 +3020,7 @@ class TransferService:
         candidate = self.store.get_candidate(candidate_id)
         self._require_approved(candidate)
         artifacts = self.store.artifacts(candidate_id)
-        required = (
-            "cover",
-            "description",
-            "minimax_contextual_subtitle",
-            "background_audio",
-            "tts_audio",
-            "final_video",
-        )
+        required = self._quality_gate_required_artifacts(artifacts)
         missing = [
             kind
             for kind in required
@@ -1506,14 +3039,78 @@ class TransferService:
             raise ValueError(
                 "quality gate found empty artifacts: " + ", ".join(empty)
             )
+        dubbing_evidence = (
+            self._validate_dubbing_artifacts(artifacts)
+            if "dubbing_run_receipt" in required
+            else {"mode": "native_target", "dubbing_bypassed": True}
+        )
+        subtitle_layout = None
+        if "native_target_subtitle" in required:
+            subtitle_cues = parse_srt(
+                Path(artifacts["native_target_subtitle"]).read_text(
+                    encoding="utf-8-sig"
+                )
+            )
+            if not subtitle_cues:
+                raise ValueError("quality gate found no native subtitle cues")
+            overlaps = subtitle_overlap_count(subtitle_cues)
+            if overlaps:
+                raise ValueError(
+                    "quality gate found overlapping native subtitle cues: "
+                    f"{overlaps}"
+                )
+            subtitle_layout = {
+                "cue_count": len(subtitle_cues),
+                "overlap_count": overlaps,
+                "single_track_safe": True,
+            }
+            if "native_audio_transcription_receipt" in required:
+                asr_receipt = json.loads(
+                    Path(
+                        artifacts["native_audio_transcription_receipt"]
+                    ).read_text(encoding="utf-8")
+                )
+                if (
+                    asr_receipt.get("protocol") != "native-chinese-asr-v1"
+                    or asr_receipt.get("provider")
+                    != "local-qwen3-asr-1.7b"
+                    or int(asr_receipt.get("word_timestamp_count") or 0) <= 0
+                    or int(asr_receipt.get("overlap_count") or 0) != 0
+                ):
+                    raise ValueError(
+                        "quality gate found invalid native Chinese ASR evidence"
+                    )
+                if asr_receipt.get(
+                    "input_audio_sha256"
+                ) != self._file_sha256(
+                    Path(artifacts["native_audio_for_asr"])
+                ):
+                    raise ValueError(
+                        "native Chinese ASR receipt does not match its audio"
+                    )
+                subtitle_layout["asr_evidence"] = {
+                    "provider": asr_receipt["provider"],
+                    "word_timestamp_count": asr_receipt[
+                        "word_timestamp_count"
+                    ],
+                    "fallback_from": asr_receipt.get("fallback_from"),
+                }
         started = utc_now()
         result = {
             "ok": True,
+            "dubbing_rollout_mode": (
+                self.settings.dubbing_rollout_mode
+                if "dubbing_run_receipt" in required
+                else "not_applicable"
+            ),
             "required_artifacts": list(required),
             "sizes": {
                 kind: Path(artifacts[kind]).stat().st_size for kind in required
             },
+            "dubbing_evidence": dubbing_evidence,
         }
+        if subtitle_layout is not None:
+            result["subtitle_layout"] = subtitle_layout
         input_hash = self._quality_gate_input_hash(artifacts, required)
         self.store.add_receipt(
             candidate_id,
@@ -1541,14 +3138,7 @@ class TransferService:
         self, candidate_id: str
     ) -> dict[str, Any] | None:
         artifacts = self.store.artifacts(candidate_id)
-        required = (
-            "cover",
-            "description",
-            "minimax_contextual_subtitle",
-            "background_audio",
-            "tts_audio",
-            "final_video",
-        )
+        required = self._quality_gate_required_artifacts(artifacts)
         if any(
             kind not in artifacts
             or not Path(artifacts[kind]).is_file()
@@ -1575,6 +3165,367 @@ class TransferService:
             "finished_at": receipt["finished_at"],
         }
 
+    @staticmethod
+    def _quality_gate_required_artifacts(
+        artifacts: dict[str, str],
+    ) -> tuple[str, ...]:
+        if {
+            "native_audio_video",
+            "native_target_subtitle",
+        } <= artifacts.keys():
+            required = [
+                "cover",
+                "description",
+                "native_audio_video",
+                "native_target_subtitle",
+                "final_video",
+            ]
+            if "native_audio_transcription_receipt" in artifacts:
+                required[4:4] = [
+                    "native_audio_for_asr",
+                    "native_audio_transcription_receipt",
+                ]
+            return tuple(required)
+        return (
+            "cover",
+            "description",
+            "minimax_contextual_subtitle",
+            "background_audio",
+            "source_audio_analysis",
+            "speaker_cast",
+            "dubbing_script",
+            "spoken_text_plan",
+            "dubbing_validation",
+            "dubbing_subtitle",
+            "dubbing_run_receipt",
+            "tts_audio",
+            "final_video",
+        )
+
+    def _validate_dubbing_artifacts(
+        self,
+        artifacts: dict[str, str],
+    ) -> dict[str, Any]:
+        try:
+            analysis = json.loads(
+                Path(artifacts["source_audio_analysis"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            speaker_cast = json.loads(
+                Path(artifacts["speaker_cast"]).read_text(encoding="utf-8")
+            )
+            script = json.loads(
+                Path(artifacts["dubbing_script"]).read_text(encoding="utf-8")
+            )
+            spoken_text_plan = json.loads(
+                Path(artifacts["spoken_text_plan"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            validation = json.loads(
+                Path(artifacts["dubbing_validation"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            receipt = json.loads(
+                Path(artifacts["dubbing_run_receipt"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+        except (OSError, ValueError, KeyError) as exc:
+            raise ValueError(
+                f"quality gate cannot read dubbing V2 evidence: {exc}"
+            ) from exc
+        protocol = "speaker-aware-elastic-dubbing-v2"
+        if any(
+            payload.get("protocol") != protocol
+            for payload in (
+                analysis,
+                speaker_cast,
+                script,
+                validation,
+                receipt,
+            )
+        ):
+            raise ValueError("quality gate found a non-V2 dubbing protocol")
+        quality_gate_version = self.settings.dubbing_quality_gate_version
+        if any(
+            payload.get("quality_gate_version") != quality_gate_version
+            for payload in (script, validation, receipt)
+        ):
+            raise ValueError("quality gate version does not match V2 settings")
+        if analysis.get("speaker_limit_saturated"):
+            raise ValueError("quality gate found saturated speaker analysis")
+        turns = analysis.get("turns") or []
+        speaker_ids = {
+            str(turn.get("speaker_id") or "")
+            for turn in turns
+            if isinstance(turn, dict) and turn.get("speaker_id")
+        }
+        if (
+            int(analysis.get("speaker_limit") or 0)
+            != self.settings.dubbing_speaker_limit
+            or len(speaker_ids) > self.settings.dubbing_speaker_limit
+        ):
+            raise ValueError("quality gate found invalid speaker analysis")
+        if speaker_cast.get("biometric_data_persisted") is not False:
+            raise ValueError("quality gate found persisted biometric data")
+        if not receipt.get("ok") or not receipt.get("text_conserved"):
+            raise ValueError("quality gate found non-conserved dubbing text")
+        if (
+            receipt.get("spoken_text_plan_applied") is not True
+            or spoken_text_plan.get("ok") is not True
+            or spoken_text_plan.get("protocol")
+            != SPOKEN_TEXT_PROTOCOL
+            or spoken_text_plan.get("model_decision") is not True
+            or spoken_text_plan.get("reviewed_by_model") is not True
+        ):
+            raise ValueError("quality gate found no valid MiniMax spoken-text plan")
+        if receipt.get("speech_cropped") is not False:
+            raise ValueError("quality gate found cropped speech")
+        if receipt.get("source_audio_uploaded") is not False:
+            raise ValueError("quality gate found source-audio upload")
+        if (
+            receipt.get("performance_gate_passed") is not True
+            or float(receipt.get("elapsed_seconds") or 0) <= 0
+            or float(receipt.get("elapsed_seconds") or 0)
+            > float(receipt.get("performance_budget_seconds") or 0)
+            or float(receipt.get("performance_budget_seconds") or 0) > 1800
+        ):
+            raise ValueError(
+                "quality gate found dubbing runtime over the 30-minute budget"
+            )
+        if not validation.get("all_passed"):
+            raise ValueError("quality gate found failed speech validation")
+        segments = validation.get("segments") or []
+        if not segments or any(not item.get("passed") for item in segments):
+            raise ValueError("quality gate requires every speech segment to pass")
+        def invalid_segment(item: dict[str, Any]) -> bool:
+            adjudication = item.get("model_adjudication") or {}
+            semantic_approved = (
+                adjudication.get("equivalent") is True
+                and adjudication.get("model_decision") is True
+            )
+            return (
+                (
+                    float(item.get("cer") or 0)
+                    > self.settings.dubbing_asr_max_cer
+                    and not semantic_approved
+                )
+                or not item.get("last_character_aligned")
+                or int(item.get("tail_margin_ms") or 0)
+                < self.settings.dubbing_tail_margin_ms
+                or (
+                    bool(item.get("missing_protected_terms"))
+                    and not semantic_approved
+                )
+                or bool(item.get("failures"))
+            )
+
+        if any(invalid_segment(item) for item in segments):
+            raise ValueError("quality gate found invalid per-segment speech evidence")
+        assembly = receipt.get("assembly") or {}
+        if assembly.get("speech_crop") is not False:
+            raise ValueError("quality gate found cropped speech assembly")
+        source_events = [
+            item
+            for item in analysis.get("events") or []
+            if isinstance(item, dict)
+        ]
+        english_events = sum(
+            bool(item.get("contains_english")) for item in source_events
+        )
+        safe_events = len(source_events) - english_events
+        if (
+            int(assembly.get("source_events_skipped_english") or 0)
+            != english_events
+            or int(assembly.get("source_events_reinserted") or 0)
+            > safe_events
+        ):
+            raise ValueError("quality gate found unsafe source-event mixing")
+        if abs(
+            int(assembly.get("duration_ms") or 0)
+            - int(receipt.get("video_duration_ms") or 0)
+        ) > 100:
+            raise ValueError(
+                "quality gate found audio/video duration error over 100ms"
+            )
+        mix = receipt.get("mix") or {}
+        if (
+            not mix.get("ok")
+            or abs(
+                int(mix.get("duration_ms") or 0)
+                - int(receipt.get("video_duration_ms") or 0)
+            )
+            > 100
+        ):
+            raise ValueError(
+                "quality gate found final mux duration error over 100ms"
+            )
+        source_cues = parse_srt(
+            Path(artifacts["minimax_contextual_subtitle"]).read_text(
+                encoding="utf-8-sig"
+            )
+        )
+        dubbed_cues = parse_srt(
+            Path(artifacts["dubbing_subtitle"]).read_text(
+                encoding="utf-8-sig"
+            )
+        )
+        source_text = normalize_spoken_text(
+            "".join(cue.text for cue in source_cues)
+        )
+        script_items = script.get("utterances") or []
+        if not script_items:
+            raise ValueError("quality gate found an empty dubbing script")
+        planned_items = spoken_text_plan.get("utterances") or []
+        grouped_script: dict[str, str] = {}
+        for item in script_items:
+            item_id = str(item.get("utterance_id") or "")
+            parent_id = item_id.rsplit("-r1-", 1)[0]
+            grouped_script[parent_id] = (
+                grouped_script.get(parent_id, "")
+                + str(item.get("spoken_text") or "")
+            )
+        if (
+            len(planned_items) != len(grouped_script)
+            or [
+                (
+                    str(item.get("id") or ""),
+                    str(item.get("spoken_text") or ""),
+                )
+                for item in planned_items
+            ]
+            != list(grouped_script.items())
+        ):
+            raise ValueError(
+                "quality gate found script divergence from MiniMax spoken-text plan"
+            )
+        validation_by_id = {
+            str(item.get("utterance_id") or ""): item
+            for item in segments
+            if isinstance(item, dict)
+        }
+        if any(
+            item.get("status") != "validated"
+            or not (item.get("validation") or {}).get("passed")
+            or str(item.get("utterance_id") or "") not in validation_by_id
+            or int(item.get("retry_count") or 0)
+            != int(
+                validation_by_id[str(item.get("utterance_id") or "")].get(
+                    "retry_count"
+                )
+                or 0
+            )
+            for item in script_items
+        ):
+            raise ValueError(
+                "quality gate found incomplete script validation state"
+            )
+        scripted_spoken_text = normalize_spoken_text(
+            "".join(
+                str(item.get("spoken_text") or "")
+                for item in script_items
+            )
+        )
+        scripted_subtitle_text = normalize_spoken_text(
+            "".join(
+                str(item.get("subtitle_text") or "")
+                for item in script_items
+            )
+        )
+        validated_text = normalize_spoken_text(
+            "".join(str(item.get("expected_text") or "") for item in segments)
+        )
+        dubbed_text = normalize_spoken_text(
+            "".join(cue.text for cue in dubbed_cues)
+        )
+        if (
+            not source_text
+            or source_text != scripted_subtitle_text
+            or scripted_spoken_text != validated_text
+            or source_text != dubbed_text
+        ):
+            raise ValueError(
+                "quality gate found subtitle/script/audio text divergence"
+            )
+        runs = receipt.get("runs") or []
+        run_items = [item for item in runs if isinstance(item, dict)]
+        run_ids = [
+            str(item.get("provider_run_id") or "")
+            for item in run_items
+        ]
+        successful_runs = [
+            item
+            for item in run_items
+            if item.get("status") == "succeeded"
+        ]
+        resumed_from_run_id = str(
+            receipt.get("resumed_from_provider_run_id") or ""
+        )
+        final_provider = str(receipt.get("provider") or "")
+        final_model = str(receipt.get("model") or "")
+        successful_provider_models = {
+            (
+                str(item.get("provider") or ""),
+                str(item.get("model") or final_model),
+            )
+            for item in successful_runs
+        }
+        unavailable_runs = [
+            item for item in run_items if item.get("status") == "unavailable"
+        ]
+        recalibration_runs = successful_runs[1:]
+        valid_recalibration_sequence = all(
+            item.get("reason") == "measured_timeline_recalibration"
+            and int(item.get("recalibration_pass") or 0) == index
+            for index, item in enumerate(recalibration_runs, start=1)
+        )
+        if (
+            not run_ids
+            or len(run_items) != len(runs)
+            or any(not value for value in run_ids)
+            or len(run_ids) != len(set(run_ids))
+            or not successful_runs
+            or run_items[-1].get("status") != "succeeded"
+            or successful_provider_models
+            != {(final_provider, final_model)}
+            or any(
+                item.get("status") not in {"succeeded", "unavailable"}
+                for item in run_items
+            )
+            or any(
+                str(item.get("provider") or "")
+                != str(receipt.get("fallback_from") or "")
+                for item in unavailable_runs
+            )
+            or not valid_recalibration_sequence
+            or (
+                resumed_from_run_id
+                and resumed_from_run_id in run_ids
+            )
+        ):
+            raise ValueError("quality gate found mixed or invalid provider runs")
+        return {
+            "protocol": protocol,
+            "quality_gate_version": quality_gate_version,
+            "provider": receipt.get("provider"),
+            "segment_count": len(segments),
+            "retry_count": receipt.get("retry_count", 0),
+            "text_conserved": True,
+            "speech_cropped": False,
+            "source_audio_uploaded": False,
+            "duration_error_ms": abs(
+                int(mix.get("duration_ms") or 0)
+                - int(receipt.get("video_duration_ms") or 0)
+            ),
+            "elapsed_seconds": float(receipt["elapsed_seconds"]),
+            "performance_budget_seconds": float(
+                receipt["performance_budget_seconds"]
+            ),
+        }
+
     def translate_subtitles_once(self, candidate_id: str) -> dict[str, Any]:
         candidate = self.store.get_candidate(candidate_id)
         self._require_approved(candidate)
@@ -1599,11 +3550,11 @@ class TransferService:
                 )
             except (FileNotFoundError, RuntimeError):
                 official_zh_path = None
-        english_cues = AudioCppTTSAdapter.parse_srt(
+        english_cues = parse_srt(
             english_path.read_text(encoding="utf-8-sig")
         )
         official_cues = (
-            AudioCppTTSAdapter.parse_srt(
+            parse_srt(
                 official_zh_path.read_text(encoding="utf-8-sig")
             )
             if official_zh_path is not None
@@ -1671,14 +3622,29 @@ class TransferService:
                 started,
             )
             return cached
+        raw_path = workdir / "minimax_raw_completion.txt"
+        previous_failure = self.store.latest_stage_receipt(
+            candidate_id, "subtitle_compare", status="failed"
+        )
+        recovered_raw_completion = False
         try:
-            self.minimax.last_completion_content = ""
-            translations = self.minimax.translate_subtitles_once(prompt_cues)
-            raw_path = workdir / "minimax_raw_completion.txt"
-            raw_path.write_text(
-                self.minimax.last_completion_content,
-                encoding="utf-8",
-            )
+            if (
+                previous_failure is not None
+                and previous_failure.get("input_hash") == input_hash
+                and raw_path.is_file()
+            ):
+                translations = self.minimax.parse_subtitle_translations(
+                    raw_path.read_text(encoding="utf-8"),
+                    [cue["id"] for cue in prompt_cues],
+                )
+                recovered_raw_completion = True
+            else:
+                self.minimax.last_completion_content = ""
+                translations = self.minimax.translate_subtitles_once(prompt_cues)
+                raw_path.write_text(
+                    self.minimax.last_completion_content,
+                    encoding="utf-8",
+                )
             translations, resegmented_ids = resegment_empty_translations(
                 english_cues, translations
             )
@@ -1701,8 +3667,11 @@ class TransferService:
                 "model": self.settings.minimax_model,
                 "region": self.settings.minimax_region,
                 "protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
-                "generation_calls": 1,
-                "generation_calls_this_run": 1,
+                "generation_calls": 0 if recovered_raw_completion else 1,
+                "generation_calls_this_run": (
+                    0 if recovered_raw_completion else 1
+                ),
+                "recovered_raw_completion": recovered_raw_completion,
                 "cache_hit": False,
                 "cue_count": len(english_cues),
                 "english_sha256": english_sha256,
@@ -1771,7 +3740,7 @@ class TransferService:
             return None
         try:
             receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-            translated_cues = AudioCppTTSAdapter.parse_srt(
+            translated_cues = parse_srt(
                 translated_srt.read_text(encoding="utf-8-sig")
             )
         except (json.JSONDecodeError, OSError, ValueError):
@@ -1810,11 +3779,36 @@ class TransferService:
             raise FileNotFoundError(f"missing publish artifacts: {', '.join(missing)}")
         if execute and not self.settings.publish_enabled:
             raise PermissionError("set app.publish_enabled=true before external publishing")
+        if execute:
+            dubbing_receipt_path = artifacts.get("dubbing_run_receipt")
+            if dubbing_receipt_path and Path(dubbing_receipt_path).is_file():
+                try:
+                    dubbing_receipt = json.loads(
+                        Path(dubbing_receipt_path).read_text(encoding="utf-8")
+                    )
+                except (OSError, ValueError) as exc:
+                    raise PermissionError(
+                        "cannot verify the dubbing V2 rollout gate"
+                    ) from exc
+                if (
+                    dubbing_receipt.get("protocol")
+                    == "speaker-aware-elastic-dubbing-v2"
+                ):
+                    if self.settings.dubbing_rollout_mode != "production":
+                        raise PermissionError(
+                            "dubbing V2 is shadow-only until the shadow comparison "
+                            "and authorized blind-listening acceptance pass"
+                        )
+                    if self._cached_quality_gate(candidate_id) is None:
+                        raise PermissionError(
+                            "dubbing V2 cannot be published without a current "
+                            "successful quality-gate receipt"
+                        )
         description = Path(artifacts["description"]).read_text(encoding="utf-8")
         intelligence = candidate.get("metadata", {}).get("intelligence", {})
-        publish_title = str(
-            intelligence.get("chinese_title") or candidate["title"]
-        ).strip()
+        publish_title = format_bilibili_title(
+            str(intelligence.get("chinese_title") or candidate["title"])
+        )
         started = utc_now()
         bvid = ""
         try:
@@ -1933,10 +3927,23 @@ class TransferService:
         self, candidate_id: str, views: int, likes: int, comments: int
     ) -> dict[str, Any]:
         self.store.record_outcome(candidate_id, views, likes, comments)
-        return self.store.prediction_accuracy(self.settings.prediction_success_smape)
+        return {
+            **self.store.prediction_accuracy(
+                self.settings.prediction_success_smape
+            ),
+            "selection_feedback": self.selection_calibrator.train(
+                self.store.selection_feedback_rows()
+            ),
+        }
 
     def train(self) -> dict[str, Any]:
-        return self.predictor.train(self.store.training_rows())
+        prediction = self.predictor.train(self.store.training_rows())
+        return {
+            **prediction,
+            "selection_feedback": self.selection_calibrator.train(
+                self.store.selection_feedback_rows()
+            ),
+        }
 
     def status(self) -> dict[str, Any]:
         candidates = self.store.list_candidates()
@@ -1953,6 +3960,17 @@ class TransferService:
             "publishing_enabled": self.settings.publish_enabled,
             "unattended_mode": self.settings.unattended_mode,
             "embedded_worker": self.settings.embedded_worker,
+            "topic_selection": {
+                "contract": "10-followed-creators-x-2-videos",
+                "base_scoring_version": SCORING_VERSION,
+                "active_weight_profile": self.selection_calibrator.profile(),
+                "recent_batches": self.store.list_selection_batches(limit=5),
+                "available_scored_candidates": len(
+                    self.store.list_selection_scores(
+                        pool_status="available"
+                    )
+                ),
+            },
             "minimax": {
                 **self.minimax_status(),
                 "subtitle_protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
@@ -1961,6 +3979,11 @@ class TransferService:
                 **self.seedream.status(),
                 "enabled": self.settings.cover_ai_enabled,
                 "prompt_localization": self.minimax_vision.status(),
+                "typography_mode": {
+                    "enabled": self.settings.cover_typography_enabled,
+                    **self.comfyui_cover.status(),
+                    "renderer": self.typography_renderer.protocol,
+                },
             },
             "youtube": self.youtube_status(),
             "audio_tts": self.audio_tts_status(),

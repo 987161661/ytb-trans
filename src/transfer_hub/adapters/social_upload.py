@@ -1,17 +1,53 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import site
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 
 from ..config import Settings
+
+
+BILIBILI_TITLE_PREFIX = "【中译】"
+BILIBILI_TITLE_MAX_CHARS = 80
+
+
+def format_bilibili_title(title: str) -> str:
+    body = str(title).strip()
+    while body.startswith(BILIBILI_TITLE_PREFIX):
+        body = body[len(BILIBILI_TITLE_PREFIX) :].lstrip()
+    if not body:
+        raise ValueError("Bilibili title body is required")
+    available = BILIBILI_TITLE_MAX_CHARS - len(BILIBILI_TITLE_PREFIX)
+    return f"{BILIBILI_TITLE_PREFIX}{body[:available]}"
+
+
+class _RemotePublicationFound(Exception):
+    def __init__(
+        self,
+        archive: dict[str, Any],
+        *,
+        output: str,
+        attempts: int,
+    ):
+        super().__init__("remote publication found before local retry")
+        self.archive = archive
+        self.output = output
+        self.attempts = attempts
+
+
+class BilibiliRateLimitError(RuntimeError):
+    def __init__(self, message: str, *, retry_after_seconds: int = 10 * 60):
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
 
 
 class SocialAutoUploadAdapter:
@@ -19,6 +55,7 @@ class SocialAutoUploadAdapter:
 
     def __init__(self, settings: Settings):
         self.settings = settings
+        self._active_bilibili_proxy = ""
 
     @property
     def account_file(self) -> Path:
@@ -116,6 +153,12 @@ class SocialAutoUploadAdapter:
             "copyright": 2,
             "upload_line": self.settings.bilibili_upload_line,
             "upload_limit": self.settings.bilibili_upload_limit,
+            "submit_mode": self.settings.bilibili_submit_mode,
+            "transport": (
+                "configured_proxy"
+                if self.settings.bilibili_https_proxy
+                else "direct"
+            ),
         }
 
     def probe(self) -> dict[str, Any]:
@@ -143,6 +186,7 @@ class SocialAutoUploadAdapter:
         schedule: str | None = None,
         require_runtime: bool = True,
     ) -> list[str]:
+        title = format_bilibili_title(title)
         self._validate(
             video,
             title,
@@ -176,6 +220,8 @@ class SocialAutoUploadAdapter:
             self.settings.bilibili_upload_line,
             "--limit",
             str(self.settings.bilibili_upload_limit),
+            "--submit",
+            self.settings.bilibili_submit_mode,
         ]
         if schedule:
             command.extend(["--dtime", str(self._schedule_timestamp(schedule))])
@@ -192,6 +238,7 @@ class SocialAutoUploadAdapter:
         schedule: str | None = None,
         dry_run: bool = True,
     ) -> dict[str, Any]:
+        title = format_bilibili_title(title)
         command = self.command(
             video=video,
             title=title,
@@ -215,97 +262,114 @@ class SocialAutoUploadAdapter:
                 "copyright": "repost",
                 "source": source_url,
             }
-        self._ensure_cli_credentials()
-        if not self.status()["session_ready"]:
-            raise PermissionError("Bilibili login session is missing or invalid")
-        reconciled = self._reconcile_publication(title, source_url)
-        if reconciled:
-            return self._reconciled_result(
-                safe_command,
-                source_url,
-                reconciled,
-                upload_skipped=True,
-            )
+        with self._publication_transport() as transport_proxy:
+            command = self._with_transport_proxy(command, transport_proxy)
+            self._ensure_cli_credentials()
+            if not self.status()["session_ready"]:
+                raise PermissionError("Bilibili login session is missing or invalid")
+            reconciled = self._reconcile_publication(title, source_url)
+            if reconciled:
+                return self._reconciled_result(
+                    safe_command,
+                    source_url,
+                    reconciled,
+                    upload_skipped=True,
+                )
+            cooldown = self._submission_cooldown_remaining()
+            if cooldown > 0:
+                raise BilibiliRateLimitError(
+                    "Bilibili submission pacing window is still active; "
+                    "defer the existing artifact before upload",
+                    retry_after_seconds=cooldown,
+                )
+            try:
+                result, output, attempts = self._run_upload(
+                    command,
+                    reconcile_before_retry=lambda: self._reconcile_after_attempt(
+                        title, source_url
+                    ),
+                )
+            except _RemotePublicationFound as found:
+                return self._reconciled_result(
+                    safe_command,
+                    source_url,
+                    found.archive,
+                    upload_skipped=False,
+                    output=found.output,
+                    attempts=found.attempts,
+                )
+            except RuntimeError:
+                reconciled = self._reconcile_after_attempt(title, source_url)
+                if reconciled:
+                    return self._reconciled_result(
+                        safe_command,
+                        source_url,
+                        reconciled,
+                        upload_skipped=False,
+                    )
+                raise
+            bvid_match = re.search(r"\b(BV[0-9A-Za-z]{10})\b", output)
+            bvid = bvid_match.group(1) if bvid_match else ""
+            if not bvid:
+                reconciled = self._reconcile_after_attempt(title, source_url)
+                if reconciled:
+                    return self._reconciled_result(
+                        safe_command,
+                        source_url,
+                        reconciled,
+                        upload_skipped=False,
+                        output=output,
+                        attempts=attempts,
+                    )
+            return {
+                "ok": True,
+                "dry_run": False,
+                "publisher": "biliup",
+                "bvid": bvid,
+                "stdout": output[-4000:],
+                "command": safe_command,
+                "transport_attempts": attempts,
+                "reconciled": False,
+            }
+
+    @contextmanager
+    def _publication_transport(self) -> Iterator[str]:
+        # Bilibili's domestic upload endpoints should not inherit the global
+        # proxy used by YouTube and overseas model APIs. If publishing has a
+        # dedicated proxy, pass it straight to biliup; wrapping it in another
+        # local CONNECT relay makes large UPOS transfers unnecessarily fragile.
+        proxy = self.settings.bilibili_https_proxy
+        previous = self._active_bilibili_proxy
+        self._active_bilibili_proxy = proxy
         try:
-            result, output, attempts = self._run_upload(command)
-        except RuntimeError:
-            reconciled = self._reconcile_publication(title, source_url)
-            if reconciled:
-                return self._reconciled_result(
-                    safe_command,
-                    source_url,
-                    reconciled,
-                    upload_skipped=False,
-                )
-            raise
-        bvid_match = re.search(r"\b(BV[0-9A-Za-z]{10})\b", output)
-        bvid = bvid_match.group(1) if bvid_match else ""
-        if not bvid:
-            reconciled = self._reconcile_publication(title, source_url)
-            if reconciled:
-                return self._reconciled_result(
-                    safe_command,
-                    source_url,
-                    reconciled,
-                    upload_skipped=False,
-                    output=output,
-                    attempts=attempts,
-                )
-        return {
-            "ok": True,
-            "dry_run": False,
-            "publisher": "biliup",
-            "bvid": bvid,
-            "stdout": output[-4000:],
-            "command": safe_command,
-            "transport_attempts": attempts,
-            "reconciled": False,
-        }
+            yield proxy
+        finally:
+            self._active_bilibili_proxy = previous
+
+    @staticmethod
+    def _with_transport_proxy(command: list[str], proxy: str) -> list[str]:
+        if not proxy:
+            return command
+        try:
+            account_index = command.index("-u")
+        except ValueError:
+            return command
+        return [
+            *command[:account_index],
+            "-p",
+            proxy,
+            *command[account_index:],
+        ]
 
     def _reconcile_publication(
         self, title: str, source_url: str
     ) -> dict[str, Any] | None:
-        helper = self.settings.root / "scripts" / "list_bilibili_archives.py"
-        if not helper.is_file():
-            return None
-        command = [
-            sys.executable,
-            str(helper),
-            "--account-file",
-            str(self.account_file),
-            "--title",
-            title[:80],
-            "--source-url",
-            source_url,
-        ]
-        if self.settings.network_https_proxy:
-            command.extend(["--proxy", self.settings.network_https_proxy])
-        if sys.platform == "win32" and shutil.which("wsl.exe"):
-            command.append("--wsl")
-        try:
-            result = subprocess.run(
-                command,
-                cwd=self.settings.root,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=75,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if result.returncode:
-            return None
-        try:
-            rows = json.loads(result.stdout)
-        except (TypeError, ValueError):
-            return None
+        rows = self._list_remote_archives(title=title, source_url=source_url)
         expected_title = title[:80].strip().casefold()
         matches = [
             row
             for row in rows
-            if isinstance(row, dict)
-            and str(row.get("title", "")).strip().casefold() == expected_title
+            if str(row.get("title", "")).strip().casefold() == expected_title
             and source_url in str(row.get("desc", ""))
             and re.fullmatch(r"BV[0-9A-Za-z]{10}", str(row.get("bvid", "")))
             and row.get("state") != -2
@@ -316,6 +380,84 @@ class SocialAutoUploadAdapter:
             matches,
             key=lambda row: int(row.get("ptime") or row.get("ctime") or 0),
         )
+
+    def _list_remote_archives(
+        self, *, title: str = "", source_url: str = ""
+    ) -> list[dict[str, Any]]:
+        helper = self.settings.root / "scripts" / "list_bilibili_archives.py"
+        if not helper.is_file():
+            return []
+        command = [
+            sys.executable,
+            str(helper),
+            "--account-file",
+            str(self.account_file),
+        ]
+        if title:
+            command.extend(["--title", title[:80]])
+        if source_url:
+            command.extend(["--source-url", source_url])
+        proxy = (
+            self._active_bilibili_proxy
+            or self.settings.bilibili_https_proxy
+        )
+        if proxy:
+            command.extend(["--proxy", proxy])
+        commands = [command]
+        if sys.platform == "win32" and shutil.which("wsl.exe"):
+            commands.append([*command, "--wsl"])
+        result: subprocess.CompletedProcess[str] | None = None
+        for archive_command in commands:
+            try:
+                candidate_result = subprocess.run(
+                    archive_command,
+                    cwd=self.settings.root,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=75,
+                    env=self._publication_environment(),
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if candidate_result.returncode == 0:
+                result = candidate_result
+                break
+        if result is None:
+            return []
+        try:
+            rows = json.loads(result.stdout)
+        except (TypeError, ValueError):
+            return []
+        return [row for row in rows if isinstance(row, dict)]
+
+    def _submission_cooldown_remaining(self) -> int:
+        interval = self.settings.bilibili_min_submit_interval_seconds
+        if interval <= 0:
+            return 0
+        archives = self._list_remote_archives()
+        timestamps = [
+            int(row.get("ptime") or row.get("ctime") or 0)
+            for row in archives
+            if row.get("state") != -2
+            and re.fullmatch(r"BV[0-9A-Za-z]{10}", str(row.get("bvid", "")))
+        ]
+        if not timestamps:
+            return 0
+        elapsed = max(0, int(time.time()) - max(timestamps))
+        return max(0, interval - elapsed + 60)
+
+    def _reconcile_after_attempt(
+        self, title: str, source_url: str
+    ) -> dict[str, Any] | None:
+        for delay in (0, 5, 15):
+            if delay:
+                time.sleep(delay)
+            reconciled = self._reconcile_publication(title, source_url)
+            if reconciled:
+                return reconciled
+        return None
 
     @staticmethod
     def _reconciled_result(
@@ -343,7 +485,10 @@ class SocialAutoUploadAdapter:
         }
 
     def _run_upload(
-        self, command: list[str]
+        self,
+        command: list[str],
+        *,
+        reconcile_before_retry: Callable[[], dict[str, Any] | None] | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], str, int]:
         delays = (2, 5, 10)
         for attempt in range(1, len(delays) + 2):
@@ -355,6 +500,7 @@ class SocialAutoUploadAdapter:
                 encoding="utf-8",
                 errors="replace",
                 timeout=60 * 60,
+                env=self._publication_environment(),
             )
             output = self._redact_output(
                 "\n".join(
@@ -363,13 +509,39 @@ class SocialAutoUploadAdapter:
             )
             if result.returncode == 0:
                 return result, output, attempt
+            if self._is_submission_rate_limited(output):
+                if reconcile_before_retry is not None:
+                    reconciled = reconcile_before_retry()
+                    if reconciled:
+                        raise _RemotePublicationFound(
+                            reconciled,
+                            output=output,
+                            attempts=attempt,
+                        )
+                raise BilibiliRateLimitError(
+                    "Bilibili rejected the submission as too frequent "
+                    "(code 21566); defer the existing artifact before retrying"
+                )
             if attempt <= len(delays) and self._is_transient_transport_error(
                 output
             ):
+                if reconcile_before_retry is not None:
+                    reconciled = reconcile_before_retry()
+                    if reconciled:
+                        raise _RemotePublicationFound(
+                            reconciled,
+                            output=output,
+                            attempts=attempt,
+                        )
                 time.sleep(delays[attempt - 1])
                 continue
             raise RuntimeError(f"Bilibili upload failed: {output[-2000:]}")
         raise AssertionError("unreachable")
+
+    @staticmethod
+    def _is_submission_rate_limited(output: str) -> bool:
+        lowered = output.casefold()
+        return "code: 21566" in lowered or "投稿过于频繁" in output
 
     @staticmethod
     def _is_transient_transport_error(output: str) -> bool:
@@ -383,6 +555,12 @@ class SocialAutoUploadAdapter:
                 "client error (connect)",
                 "connection reset",
                 "connection aborted",
+                "os error 10054",
+                "远程主机强迫关闭",
+                "500 internal server error",
+                "502 bad gateway",
+                "503 service unavailable",
+                "504 gateway timeout",
                 "timed out",
             )
         )
@@ -400,6 +578,22 @@ class SocialAutoUploadAdapter:
             "Bearer <redacted>",
             safe,
         )
+
+    def _publication_environment(self) -> dict[str, str]:
+        environment = dict(os.environ)
+        proxy_names = {
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+            "no_proxy",
+        }
+        for name in tuple(environment):
+            if name.casefold() in proxy_names:
+                environment.pop(name, None)
+        if not self.settings.bilibili_https_proxy:
+            environment["NO_PROXY"] = "*"
+            environment["no_proxy"] = "*"
+        return environment
 
     def _ensure_cli_credentials(self) -> None:
         try:
@@ -428,8 +622,12 @@ class SocialAutoUploadAdapter:
             "--account-file",
             str(self.account_file),
         ]
-        if self.settings.network_https_proxy:
-            command.extend(["--proxy", self.settings.network_https_proxy])
+        proxy = (
+            self._active_bilibili_proxy
+            or self.settings.bilibili_https_proxy
+        )
+        if proxy:
+            command.extend(["--proxy", proxy])
         result = subprocess.run(
             command,
             cwd=self.settings.root,
@@ -438,6 +636,7 @@ class SocialAutoUploadAdapter:
             encoding="utf-8",
             errors="replace",
             timeout=120,
+            env=self._publication_environment(),
         )
         if result.returncode:
             raise RuntimeError(

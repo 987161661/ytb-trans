@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 import threading
+import uuid
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException
 from fastapi.responses import FileResponse
@@ -99,12 +100,18 @@ class CreatorInput(BaseModel):
     source_url: str
     channel_id: str = ""
     topics: list[str] = Field(default_factory=list)
-    license_status: str = "unknown"
+    license_status: str = "authorized"
     authorization_ref: str = ""
+    subscriber_count: int | None = Field(default=None, ge=0)
+    subscriber_count_hidden: bool = False
 
 
 class CreatorEnabledInput(BaseModel):
     enabled: bool
+
+
+class CreatorAuthorizationInput(BaseModel):
+    authorized: bool
 
 
 class PrepareInput(BaseModel):
@@ -155,6 +162,11 @@ class PreprocessJobInput(BaseModel):
 
 class LocalizationJobInput(BaseModel):
     execute: bool = True
+
+
+class ProductionCampaignInput(BaseModel):
+    campaign_id: str | None = Field(default=None, max_length=120)
+    target_count: int = Field(default=10, ge=1, le=100)
 
 
 @app.get("/", include_in_schema=False)
@@ -240,8 +252,8 @@ def job(job_id: str) -> dict:
 
 
 @app.post("/jobs/{job_id}/retry")
-def retry_job(job_id: str) -> dict:
-    return _call(service().store.retry_job, job_id)
+def retry_job(job_id: str, delay_seconds: int = 0) -> dict:
+    return _call(service().store.retry_job, job_id, delay_seconds)
 
 
 @app.post("/jobs/{job_id}/cancel")
@@ -421,6 +433,32 @@ def enqueue_production(
     return job
 
 
+@app.post("/jobs/production-campaigns")
+def enqueue_production_campaign(
+    body: ProductionCampaignInput,
+    background_tasks: BackgroundTasks,
+) -> dict:
+    campaign_id = (body.campaign_id or "").strip() or (
+        f"bilibili-{uuid.uuid4().hex[:12]}"
+    )
+    job = task_queue().enqueue(
+        "production.campaign",
+        {
+            "campaign_id": campaign_id,
+            "target_count": body.target_count,
+            "feedback_skipped": True,
+        },
+        idempotency_key=(
+            f"production-campaign:v1:{campaign_id}:{body.target_count}"
+        ),
+        priority=20,
+        max_attempts=2,
+    )
+    if job["status"] == "queued":
+        background_tasks.add_task(worker().run_once)
+    return job
+
+
 @app.post("/jobs/candidates/{candidate_id}/audio-separation")
 def enqueue_audio_separation(
     candidate_id: str,
@@ -483,6 +521,8 @@ def add_creator(body: CreatorInput) -> dict:
         body.topics,
         body.license_status,
         body.authorization_ref,
+        body.subscriber_count,
+        body.subscriber_count_hidden,
     )
 
 
@@ -491,6 +531,23 @@ def set_creator_enabled(creator_id: str, body: CreatorEnabledInput) -> dict:
     return _call(
         service().store.update_creator, creator_id, enabled=body.enabled
     )
+
+
+@app.post("/creators/{creator_id}/authorization")
+def set_creator_authorization(
+    creator_id: str, body: CreatorAuthorizationInput
+) -> dict:
+    return _call(
+        service().set_creator_authorization,
+        creator_id,
+        authorized=body.authorized,
+    )
+
+
+@app.post("/creators/{creator_id}/statistics/refresh")
+def refresh_creator_statistics(creator_id: str) -> dict:
+    return _call(service().refresh_creator_statistics, creator_id)
+
 
 @app.get("/presets/creators")
 def presets() -> list[dict]:
@@ -510,6 +567,27 @@ def candidates(state: str | None = None) -> list[dict]:
 @app.post("/discovery/followed")
 def discover_followed() -> dict:
     return service().discover_followed()
+
+
+@app.post("/selection/batches")
+def create_selection_batch() -> dict:
+    return _call(service().create_topic_selection_batch)
+
+
+@app.get("/selection/batches")
+def selection_batches(limit: int = 50) -> list[dict]:
+    return service().store.list_selection_batches(limit)
+
+
+@app.get("/selection/scores")
+def selection_scores(
+    scoring_version: str | None = None,
+    pool_status: str | None = None,
+) -> list[dict]:
+    return service().store.list_selection_scores(
+        scoring_version=scoring_version,
+        pool_status=pool_status,
+    )
 
 
 @app.post("/discovery/topics/{topic}")

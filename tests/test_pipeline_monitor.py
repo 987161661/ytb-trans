@@ -57,7 +57,7 @@ def test_pipeline_snapshot_exposes_first_failed_stage_without_job_payload(
     assert "must-not-leak" not in str(result)
 
 
-def test_pipeline_snapshot_models_feedback_as_retraining_not_fake_next_acquisition(
+def test_pipeline_snapshot_models_post_publish_as_next_round_without_feedback(
     tmp_path: Path,
 ) -> None:
     settings = _settings(tmp_path)
@@ -68,7 +68,7 @@ def test_pipeline_snapshot_models_feedback_as_retraining_not_fake_next_acquisiti
 
     stages = {stage["key"]: stage for stage in result["stages"]}
     assert "loop" not in stages
-    assert stages["feedback"]["label"] == "数据反馈与模型回训"
+    assert stages["feedback"]["label"] == "下一轮搜索选题"
 
 
 def test_newer_subtitle_success_supersedes_historical_failure(

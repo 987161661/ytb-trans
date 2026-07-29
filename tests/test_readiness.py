@@ -100,3 +100,39 @@ def test_minimax_tts_readiness_reuses_configured_token_plan_key(
     checks = {check["name"]: check for check in result["checks"]}
     assert checks["minimax_tts"]["status"] == "ready"
     assert "configured-secret" not in str(result)
+
+
+def test_dubbing_v2_readiness_requires_primary_fallback_and_analysis(
+    tmp_path: Path,
+) -> None:
+    references = []
+    for role in ("host", "guest_1", "guest_2", "guest_3"):
+        path = tmp_path / f"{role}.wav"
+        path.write_bytes(b"synthetic")
+        references.append(str(path))
+    settings = Settings(
+        root=tmp_path,
+        database=tmp_path / "data" / "transfer.db",
+        work_dir=tmp_path / "work",
+        model_path=tmp_path / "model.json",
+        minimax_api_key="configured",
+        tts_provider="minimax-tts",
+        dubbing_local_voice_refs=tuple(references),
+    )
+
+    result = RuntimeReadiness(settings).inspect(
+        audio_tts_status={
+            "primary": {"available": True, "model_available": True},
+            "fallback": {"available": True, "models": ["index-tts2"]},
+            "analysis": {
+                "status": "ok",
+                "protocol": "speaker-aware-elastic-dubbing-v2",
+                "missing": [],
+            },
+        }
+    )
+
+    checks = {check["name"]: check for check in result["checks"]}
+    assert checks["minimax_tts"]["status"] == "ready"
+    assert checks["indextts2_fallback"]["status"] == "ready"
+    assert checks["dubbing_analysis_v2"]["status"] == "ready"
