@@ -12,6 +12,17 @@ prediction_success_smape = 0.30
 # Optional local HTTPS proxy used by thumbnail download and Seedream generation.
 https_proxy = ""
 
+[cover_typography]
+# 可选的混合封面链路：MiniMax 负责视觉分析、三案设计和自主选案；
+# 本机 ComfyUI/Flux 只清除原文；Pillow 使用系统中文字体精确渲染所选方案。
+enabled = false
+comfyui_url = "http://127.0.0.1:8188"
+timeout_seconds = 1200
+unet = "flux-2-klein-base-4b.safetensors"
+clip = "qwen_3_4b.safetensors"
+vae = "flux2-vae.safetensors"
+steps = 20
+
 [youtube]
 # 使用 YouTube Data API 做主题热门雷达；不要提交真实密钥。
 api_key_env = "YOUTUBE_DATA_API_KEY"
@@ -24,6 +35,18 @@ max_results = 25
 categories = ["biology documentary", "physics explainer", "mathematics visualization", "artificial intelligence"]
 lookback_days = 30
 per_source_limit = 5
+
+[selection]
+# 每轮固定随机抽取 10 个关注 UP，每个 UP 随机 2 条，组成 20 条选题批次。
+creator_sample_size = 10
+videos_per_creator = 2
+# 使用独立的 Pi Agent + MiniMax Token Plan 选题编辑智能体。
+pi_enabled = true
+node_command = "node"
+pi_script = "components/pi-selection-agent/index.mjs"
+pi_timeout_seconds = 600
+model_path = "data/models/topic_selection_weights.json"
+feedback_min_samples = 20
 
 [dedupe]
 timeout_seconds = 20
@@ -67,18 +90,47 @@ speed = 1.0
 volume = 1.0
 pitch = 0
 timeout_seconds = 120
-# Semantic-chunk dubbing v1: subtitle cues stay unchanged, while adjacent
-# sentences are synthesized in one request for continuous delivery.
 emotion = ""
 pronunciations = []
-chunk_min_seconds = 6.0
-chunk_target_seconds = 14.0
-chunk_max_seconds = 22.0
-chunk_gap_ms = 800
-chunk_max_chars = 120
-tempo_min = 0.92
-tempo_max = 1.08
-boundary_fade_ms = 40
+
+[dubbing_v2]
+protocol = "speaker-aware-elastic-dubbing-v2"
+# Keep V2 non-publishing until the shadow comparison and authorized blind
+# listening acceptance have passed. Change to "production" only after approval.
+rollout_mode = "shadow"
+speaker_limit = 4
+max_drift_seconds = 3.0
+post_tempo_min = 0.97
+post_tempo_max = 1.2
+asr_max_cer = 0.02
+tail_margin_ms = 80
+tts_concurrency = 2
+tts_rpm = 8
+primary_provider = "minimax-speech-2.8"
+fallback_provider = "indextts2"
+analysis_url = "http://127.0.0.1:8081"
+analysis_timeout_seconds = 1800
+utterance_min_seconds = 4.0
+utterance_max_seconds = 12.0
+utterance_max_chars = 80
+join_gap_ms = 800
+quality_gate_version = "speech-integrity-gate-v2.2"
+cloud_voice_pool = [
+  "male-qn-qingse",
+  "female-shaonv",
+  "male-qn-jingying",
+  "female-yujie",
+]
+# 与 cloud_voice_pool 同序一一配对：低音男、高音女、低音男、高音女。
+local_voice_refs = [
+  "D:/LocalToolset/audio/runtime/synthetic_voices/host.wav",
+  "D:/LocalToolset/audio/runtime/synthetic_voices/guest_1.wav",
+  "D:/LocalToolset/audio/runtime/synthetic_voices/guest_2.wav",
+  "D:/LocalToolset/audio/runtime/synthetic_voices/guest_3.wav",
+]
+analysis_models = { gateway = "local-audio-analysis-v2.1-long-window", diarization = "sortformer-4spk-v1", asr = "qwen3-asr-0.6b", forced_aligner = "qwen3-forced-aligner-0.6b", emotion_events = "sensevoice-small" }
+sidechain_threshold = 0.08
+sidechain_ratio = 3.0
 
 [audio_separator]
 # Fixed production stage: remove English narration while preserving BGM/SFX.
@@ -98,6 +150,13 @@ account = "creator"
 bilibili_tid = 201
 upload_line = "cnbd"
 upload_limit = 1
+# Web submission uses the complete browser-cookie session and avoids app-only
+# submission verification. Keep one explicit mode per attempt for idempotency.
+submit = "web"
+# Web submissions keep a modest gap; app mode may require a longer interval.
+min_submit_interval_seconds = 900
+# Keep Bilibili uploads direct by default. Set a dedicated proxy only if required.
+https_proxy = ""
 tags = ["知识", "科普", "翻译"]
 
 [cover]
@@ -116,3 +175,5 @@ model = "doubao-seedream-5-0-pro-260628"
 request_size = "2K"
 timeout_seconds = 180
 watermark = false
+# 留空时 Seedream 直连；如需代理，请在这里单独配置。
+https_proxy = ""

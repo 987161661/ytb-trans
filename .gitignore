@@ -2,6 +2,7 @@
 .venv-*/
 .hf-home/
 .test-tmp/
+.git-publish/
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -10,7 +11,12 @@ data/
 work/
 *.log
 components/**/.venv/
+components/**/node_modules/
 config.toml
 components/social-auto-upload-main.zip
 components/KrillinAI/build/
 components/social-auto-upload/.venv/
+components/KrillinAI/
+components/TrendRadar/
+components/YouDub-webui/
+state/

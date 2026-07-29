@@ -1,7 +1,9 @@
 @echo off
-chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\run-dashboard.ps1"
-echo.
-pause
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\open-dashboard.ps1"
+if errorlevel 1 (
+  echo.
+  echo Dashboard startup failed. Review the message above.
+  pause
+)

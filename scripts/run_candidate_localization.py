@@ -12,7 +12,11 @@ from threading import Lock
 from typing import Any
 
 from transfer_hub.config import load_settings
-from transfer_hub.service import FULL_CONTEXT_SUBTITLE_PROTOCOL, TransferService
+from transfer_hub.service import (
+    CANDIDATE_INTELLIGENCE_PROTOCOL,
+    FULL_CONTEXT_SUBTITLE_PROTOCOL,
+    TransferService,
+)
 
 
 def now() -> str:
@@ -91,7 +95,7 @@ def main() -> int:
         "mode": "unattended" if service.settings.unattended_mode else "gated",
         "frozen": {
             "subtitle_protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
-            "intelligence_protocol": "full-source-subtitle-intelligence-v1",
+            "intelligence_protocol": CANDIDATE_INTELLIGENCE_PROTOCOL,
             "subtitle_model": service.settings.minimax_model,
             "tts_protocol": service.krillin.active_tts_protocol,
             "tts_model": service.settings.minimax_tts_model,

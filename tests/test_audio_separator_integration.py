@@ -2,15 +2,22 @@ from __future__ import annotations
 
 import json
 import subprocess
+import wave
 from pathlib import Path
 
-from transfer_hub.adapters.audio_cpp import AudioCppTTSAdapter
 from transfer_hub.adapters.audio_separator import (
     STAGE_VERSION,
     AudioSeparatorAdapter,
 )
 from transfer_hub.config import Settings
-from scripts.audio_separator_smoke import shared_runtime_bin
+from transfer_hub.dubbing.track import TrackAssembler
+from scripts.audio_separator_smoke import (
+    MIN_SEPARATOR_INPUT_SECONDS,
+    prepare_separator_input,
+    resolve_ffmpeg,
+    shared_runtime_bin,
+    trim_audio,
+)
 
 
 def _settings(tmp_path: Path) -> Settings:
@@ -82,11 +89,47 @@ def test_audio_separator_ffmpeg_runtime_is_shared_across_jobs(
     )
 
 
+def test_short_audio_is_padded_for_separator_then_trimmed_to_source_duration(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "short.wav"
+    with wave.open(str(source), "wb") as output:
+        output.setnchannels(2)
+        output.setsampwidth(2)
+        output.setframerate(44_100)
+        output.writeframes(b"\0" * 44_100 * 2 * 2)
+    ffmpeg = resolve_ffmpeg(shared_runtime_bin(tmp_path / "models"))
+    padded = tmp_path / "separator_input_padded.wav"
+
+    separator_input, source_duration, was_padded = prepare_separator_input(
+        ffmpeg,
+        source,
+        padded,
+    )
+
+    assert was_padded is True
+    assert source_duration == 1.0
+    assert separator_input == padded
+    with wave.open(str(separator_input), "rb") as padded_audio:
+        padded_duration = (
+            padded_audio.getnframes() / float(padded_audio.getframerate())
+        )
+    assert padded_duration >= MIN_SEPARATOR_INPUT_SECONDS - 0.1
+
+    trim_audio(ffmpeg, separator_input, source_duration)
+
+    with wave.open(str(separator_input), "rb") as trimmed_audio:
+        trimmed_duration = (
+            trimmed_audio.getnframes() / float(trimmed_audio.getframerate())
+        )
+    assert abs(trimmed_duration - 1.0) < 0.01
+
+
 def test_tts_mux_mixes_separated_background_and_chinese_voice(
     tmp_path: Path, monkeypatch
 ) -> None:
     settings = _settings(tmp_path)
-    adapter = AudioCppTTSAdapter(settings)
+    assembler = TrackAssembler(settings)
     video = tmp_path / "video.mp4"
     voice = tmp_path / "voice.wav"
     background = tmp_path / "background.wav"
@@ -100,15 +143,17 @@ def test_tts_mux_mixes_separated_background_and_chinese_voice(
         return subprocess.CompletedProcess(command, 0, "", "")
 
     monkeypatch.setattr(
-        "transfer_hub.adapters.audio_cpp.subprocess.run", fake_run
+        "transfer_hub.dubbing.track.subprocess.run", fake_run
     )
+    monkeypatch.setattr(assembler, "video_duration_ms", lambda _path: 10_000)
 
-    adapter._mux_track(
-        "ffmpeg",
+    assembler.ffmpeg = "ffmpeg"
+    assembler.mux(
         video,
         voice,
+        background,
         output,
-        background_audio=background,
+        video_duration_ms=10_000,
     )
 
     command = observed["command"]

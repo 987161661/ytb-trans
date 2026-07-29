@@ -167,40 +167,40 @@ function pipelineStatusLabel(status = "") {
 }
 const pipelineTopology = [
   { key: "ingest", label: "获取与筛选", stages: ["acquire", "screen"] },
-  { key: "prepare", label: "智能预加工", stages: ["preprocess", "cover", "description"] },
   { key: "gate", label: "授权门禁", stages: ["approval"] },
   { key: "localize", label: "中文本地化", stages: ["subtitle", "separation", "dubbing", "mix", "render"] },
+  { key: "prepare", label: "发布物料制作", stages: ["preprocess", "cover", "description"] },
   { key: "deliver", label: "质检与发布", stages: ["quality", "publish"] },
-  { key: "feedback", label: "反馈闭环", stages: ["feedback"] },
+  { key: "feedback", label: "下一轮选题", stages: ["feedback"] },
 ];
 const pipelineColumns = [
   { key: "acquire", stages: ["acquire"] },
   { key: "screen", stages: ["screen"] },
-  { key: "preprocess", stages: ["preprocess"] },
-  { key: "packaging", stages: ["cover", "description"], parallel: true, parallelLabel: "并行生成" },
   { key: "approval", stages: ["approval"] },
   { key: "localization-inputs", stages: ["subtitle", "separation"], parallel: true, parallelLabel: "并行处理" },
   { key: "dubbing", stages: ["dubbing"] },
   { key: "mix", stages: ["mix"] },
   { key: "render", stages: ["render"] },
+  { key: "preprocess", stages: ["preprocess"] },
+  { key: "packaging", stages: ["cover", "description"], parallel: true, parallelLabel: "并行生成" },
   { key: "quality", stages: ["quality"] },
   { key: "publish", stages: ["publish"] },
   { key: "feedback", stages: ["feedback"] },
 ];
 const pipelineEdges = [
   ["acquire", "screen"],
-  ["screen", "preprocess"],
-  ["preprocess", "cover"],
-  ["preprocess", "description"],
-  ["cover", "approval"],
-  ["description", "approval"],
-  ["approval", "subtitle"],
+  ["screen", "approval"],
   ["approval", "separation"],
+  ["approval", "subtitle"],
   ["subtitle", "dubbing"],
   ["separation", "dubbing"],
   ["dubbing", "mix"],
   ["mix", "render"],
-  ["render", "quality"],
+  ["render", "preprocess"],
+  ["preprocess", "cover"],
+  ["preprocess", "description"],
+  ["cover", "quality"],
+  ["description", "quality"],
   ["quality", "publish"],
   ["publish", "feedback"],
   ["feedback", "screen"],
@@ -208,29 +208,30 @@ const pipelineEdges = [
 const pipelineStageOrder = {
   acquire: "01",
   screen: "02",
-  preprocess: "03",
-  cover: "04A",
-  description: "04B",
-  approval: "05",
-  subtitle: "06A",
-  separation: "06B",
-  dubbing: "07",
-  mix: "08",
-  render: "09",
+  approval: "03",
+  subtitle: "04A",
+  separation: "04B",
+  dubbing: "05",
+  mix: "06",
+  render: "07",
+  preprocess: "08",
+  cover: "09A",
+  description: "09B",
   quality: "10",
   publish: "11",
   feedback: "12",
 };
 const pipelineStageLabels = {
-  feedback: "数据反馈与模型回训",
+  preprocess: "标题制作",
+  feedback: "下一轮搜索选题",
 };
 const pipelineStageDescriptions = {
   acquire: "接收关注博主与主题雷达产生的视频候选",
   screen: "执行 B 站去重与 12 小时表现预测",
-  preprocess: "下载并通读完整原字幕，生成最终中文标题、简介与标签",
+  preprocess: "正片渲染后通读完整原字幕，生成面向 B 站点击的最终中文标题",
   cover: "理解原始封面并生成中文封面",
   description: "生成中文简介、标签与转载来源声明",
-  approval: "核验授权、去重结果和预制作产物",
+  approval: "在制作前核验授权与去重结果",
   subtitle: "获取字幕并执行全文上下文翻译",
   separation: "下载原视频并分离人声与背景音轨",
   dubbing: "等待字幕与背景音轨两路完成，再按语义段落生成中文配音",
@@ -238,7 +239,7 @@ const pipelineStageDescriptions = {
   render: "烧录中文字幕并封装最终视频文件",
   quality: "检查成片、封面、字幕与音轨完整性",
   publish: "提交 B 站并等待投稿回执",
-  feedback: "回收发布 12 小时后的表现数据并回训预测模型",
+  feedback: "投稿成功后跳过数据验证，立即搜索并选择下一条不同视频",
 };
 function pipelineProjectFill(projects = []) {
   const colors = projects
@@ -342,7 +343,7 @@ function renderPipelineEdges(stageByKey) {
     const sourceRect = sourceNode.getBoundingClientRect();
     const targetRect = targetNode.getBoundingClientRect();
     const returnLabel = isReturn
-      ? `<text class="pipeline-return-label" x="${((sourceRect.left + sourceRect.width / 2 + targetRect.left + targetRect.width / 2) / 2) - frameRect.left}" y="${Math.min(frameRect.height - 23, Math.max(sourceRect.bottom, targetRect.bottom) - frameRect.top + 39)}">训练数据回流</text>`
+      ? `<text class="pipeline-return-label" x="${((sourceRect.left + sourceRect.width / 2 + targetRect.left + targetRect.width / 2) / 2) - frameRect.left}" y="${Math.min(frameRect.height - 23, Math.max(sourceRect.bottom, targetRect.bottom) - frameRect.top + 39)}">下一轮搜索</text>`
       : "";
     return `<path class="pipeline-node-edge ${tone}${isReturn ? " is-return" : ""}" data-edge="${sourceKey}-${targetKey}"
       d="${topologyPath(sourceRect, targetRect, frameRect, branch, isReturn)}"
@@ -534,7 +535,9 @@ function renderReadiness(raw) {
     bilibili_account: "B站账号会话",
     trend_radar: "TrendRadar 信号源",
     task_storage: "任务持久化",
-    audio_cpp_index_tts2: "IndexTTS2 本地语音",
+    audio_cpp_index_tts2: "IndexTTS2 整视频备用",
+    indextts2_fallback: "IndexTTS2 整视频备用",
+    dubbing_analysis_v2: "配音 V2 本地分析与回验",
     minimax_tts: "MiniMax Speech 2.8 语音",
     "tool_yt-dlp": "yt-dlp 下载器",
     "tool_ffmpeg": "FFmpeg 渲染器",
@@ -661,6 +664,15 @@ function renderPublisher(publisher) {
   $("#unattended-switch").className = publisher.unattended_mode ? "ready-text" : "";
 }
 
+function formatSubscriberCount(value, hidden = false) {
+  if (hidden) return "订阅数已隐藏";
+  const count = Number(value);
+  if (!Number.isFinite(count) || count <= 0) return "订阅数待同步";
+  if (count >= 100000000) return `${(count / 100000000).toFixed(count >= 1000000000 ? 0 : 1)}亿订阅`;
+  if (count >= 10000) return `${(count / 10000).toFixed(count >= 100000 ? 0 : 1)}万订阅`;
+  return `${Math.round(count).toLocaleString("zh-CN")}订阅`;
+}
+
 function renderCreators(creators) {
   const enabled = creators.filter(creator => creator.enabled);
   $("#creator-count").textContent = `${enabled.length} ENABLED`;
@@ -674,10 +686,22 @@ function renderCreators(creators) {
   list.innerHTML = creators.map(creator => {
     const sourceUrl = externalUrl(creator.source_url);
     const dedupe = creator.metadata?.dedupe;
+    const subscriberCount = Number(creator.metadata?.subscriber_count || 0);
+    const subscriberHidden = Boolean(creator.metadata?.subscriber_count_hidden);
+    const authorized = ["owned", "authorized", "cc_allowed"].includes(creator.license_status) && Boolean(creator.authorization_ref);
+    const subscriberTitle = subscriberHidden
+      ? "该频道已隐藏订阅数"
+      : subscriberCount > 0
+        ? `精确订阅数：${subscriberCount.toLocaleString("zh-CN")}`
+        : "尚未同步到订阅数";
     return `<article class="creator-row ${creator.enabled ? "" : "disabled"}">
       <div class="creator-avatar">${escapeHtml((creator.name || "?").slice(0, 2).toUpperCase())}</div>
       <div class="creator-identity">
-        <h3>${escapeHtml(creator.name)}</h3>
+        <div class="creator-title-line">
+          <h3>${escapeHtml(creator.name)}</h3>
+          <span class="subscriber-signal" title="${escapeHtml(subscriberTitle)}">${escapeHtml(formatSubscriberCount(subscriberCount, subscriberHidden))}</span>
+          <span class="authorization-chip ${authorized ? "authorized" : "unauthorized"}">${authorized ? "已授权" : "未授权"}</span>
+        </div>
         <p>${(creator.topics || []).map(topic => `<span>${escapeHtml(topic)}</span>`).join("") || "<span>未设置主题</span>"}</p>
       </div>
       <div class="creator-channel">
@@ -690,6 +714,7 @@ function renderCreators(creators) {
       </div>
       <div class="creator-actions">
         ${sourceUrl !== "#" ? `<a class="button small" href="${escapeHtml(sourceUrl)}" target="_blank" rel="noreferrer">打开频道</a>` : ""}
+        <button class="button small ${authorized ? "warning" : "primary"}" type="button" data-toggle-authorization="${escapeHtml(creator.id)}" data-authorized="${authorized ? "false" : "true"}">${authorized ? "设为未授权" : "恢复授权"}</button>
         <button class="button small" type="button" data-toggle-creator="${escapeHtml(creator.id)}" data-enabled="${creator.enabled ? "false" : "true"}">${creator.enabled ? "暂停关注" : "恢复关注"}</button>
       </div>
     </article>`;
@@ -707,7 +732,7 @@ function renderCreatorSearchResults(results) {
   container.innerHTML = results.map((creator, index) => `
     <article class="creator-search-item">
       ${externalUrl(creator.thumbnail_url) !== "#" ? `<img src="${escapeHtml(externalUrl(creator.thumbnail_url))}" alt="" loading="lazy">` : `<span class="creator-avatar">${escapeHtml((creator.name || "?").slice(0, 2).toUpperCase())}</span>`}
-      <div><strong>${escapeHtml(creator.name)}</strong><small>${escapeHtml(creator.channel_id || creator.provider || "YouTube")}</small></div>
+      <div><strong>${escapeHtml(creator.name)}</strong><small>${escapeHtml(formatSubscriberCount(creator.subscriber_count, creator.subscriber_count_hidden))} · ${escapeHtml(creator.channel_id || creator.provider || "YouTube")}</small></div>
       <button class="button small primary" type="button" data-add-creator-index="${index}">加入关注</button>
     </article>`).join("");
 }
@@ -739,8 +764,10 @@ async function addCreator(creator, topics = []) {
         source_url: creator.source_url,
         channel_id: creator.channel_id || "",
         topics,
-        license_status: "unknown",
+        license_status: "authorized",
         authorization_ref: "",
+        subscriber_count: creator.subscriber_count ?? null,
+        subscriber_count_hidden: Boolean(creator.subscriber_count_hidden),
       }),
     });
     toast(`已关注：${creator.name}`);
@@ -947,6 +974,20 @@ document.addEventListener("click", event => {
       method: "POST",
       body: JSON.stringify({ enabled: toggleCreator.dataset.enabled === "true" }),
     }).then(refresh).catch(error => toast(`更新失败：${error.message}`, true));
+  }
+  const toggleAuthorization = event.target.closest("[data-toggle-authorization]");
+  if (toggleAuthorization) {
+    const authorized = toggleAuthorization.dataset.authorized === "true";
+    if (!authorized && !window.confirm("设为未授权后，该 UP 的稿件将不能进入生产。确定继续吗？")) return;
+    request(`/creators/${encodeURIComponent(toggleAuthorization.dataset.toggleAuthorization)}/authorization`, {
+      method: "POST",
+      body: JSON.stringify({ authorized }),
+    })
+      .then(() => {
+        toast(authorized ? "已恢复授权" : "已设为未授权");
+        return refresh();
+      })
+      .catch(error => toast(`授权状态更新失败：${error.message}`, true));
   }
   const candidate = event.target.closest("[data-preprocess]")?.dataset.preprocess;
   if (candidate) act(`/jobs/candidates/${encodeURIComponent(candidate)}/preprocess`, { require_dedupe: true });

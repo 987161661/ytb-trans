@@ -14,7 +14,7 @@ from .storage import Store
 STAGES = (
     ("acquire", "自动获取", ("youtube.radar", "radar.scan", "discovery.followed", "discovery.topic")),
     ("screen", "预测筛选", ("dedupe.all",)),
-    ("preprocess", "智能分析", ("candidate.preprocess", "candidate.production")),
+    ("preprocess", "标题制作", ("candidate.preprocess",)),
     ("cover", "封面生成", ()),
     ("description", "简介与转载声明", ()),
     ("approval", "自动门禁", ()),
@@ -25,7 +25,7 @@ STAGES = (
     ("render", "成片渲染", ()),
     ("quality", "成片质检", ()),
     ("publish", "B站发布", ()),
-    ("feedback", "数据反馈与模型回训", ("monitor.once",)),
+    ("feedback", "下一轮搜索选题", ("production.campaign",)),
 )
 
 ARTIFACT_STAGE = {
@@ -66,6 +66,7 @@ FAILURE_WORDS = ("failed", "dead", "error", "blocked")
 MANUAL_STAGE = {
     "dedupe": "screen",
     "semantic_enrichment": "preprocess",
+    "title_generation": "preprocess",
     "cover_generation": "cover",
     "description_generation": "description",
     "approval_gate": "approval",
@@ -77,19 +78,21 @@ MANUAL_STAGE = {
     "dubbing_mix_render": "dubbing",
     "quality_gate": "quality",
     "publish": "publish",
+    "round_discovery": "feedback",
+    "round_selection": "feedback",
 }
 STAGE_PHASE = {
     "acquire": 1,
     "screen": 2,
-    "preprocess": 3,
-    "cover": 4,
-    "description": 4,
-    "approval": 5,
-    "subtitle": 6,
-    "separation": 6,
-    "dubbing": 7,
-    "mix": 8,
-    "render": 9,
+    "approval": 3,
+    "subtitle": 4,
+    "separation": 4,
+    "dubbing": 5,
+    "mix": 6,
+    "render": 7,
+    "preprocess": 8,
+    "cover": 9,
+    "description": 9,
     "quality": 10,
     "publish": 11,
     "feedback": 12,

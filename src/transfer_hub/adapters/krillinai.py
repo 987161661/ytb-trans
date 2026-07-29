@@ -10,7 +10,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import Settings
-from .audio_cpp import AudioCppTTSAdapter
+from ..dubbing import PROTOCOL
+from ..dubbing.fallback import IndexTTS2Provider
+from ..dubbing.pipeline import DubbingPipelineV2
+from ..dubbing.subtitles import normalize_srt_layout
 from .audio_separator import AudioSeparatorAdapter
 from .minimax_tts import MiniMaxTTSAdapter
 
@@ -28,8 +31,13 @@ class KrillinAIAdapter:
 
     def __init__(self, settings: Settings):
         self.settings = settings
-        self.audio_cpp = AudioCppTTSAdapter(settings)
         self.minimax_tts = MiniMaxTTSAdapter(settings)
+        self.index_fallback = IndexTTS2Provider(settings)
+        self.dubbing_v2 = DubbingPipelineV2(
+            settings,
+            primary_provider=self.minimax_tts,
+            fallback_provider=self.index_fallback,
+        )
         self.audio_separator = AudioSeparatorAdapter(settings)
 
     def plan(self, source_url: str, workdir: Path) -> list[list[str]]:
@@ -47,29 +55,22 @@ class KrillinAIAdapter:
             "--caption-source",
             "any",
         ]
-        if self._uses_minimax_tts:
+        if self._uses_dubbing_v2:
             tts = [
-                "minimax-http",
-                "tts",
-                "--model",
-                self.settings.minimax_tts_model,
-                "--voice",
-                self.settings.minimax_tts_voice_id,
+                "dubbing-v2",
+                "run",
+                "--protocol",
+                PROTOCOL,
+                "--primary-provider",
+                self.settings.dubbing_primary_provider,
+                "--fallback-provider",
+                self.settings.dubbing_fallback_provider,
                 "--input-srt",
                 str(workdir / "target_language_srt.srt"),
-            ]
-        elif self._uses_audio_cpp:
-            tts = [
-                "audio.cpp-http",
-                "tts",
-                "--base-url",
-                self.settings.audio_cpp_base_url,
-                "--model",
-                self.settings.audio_cpp_model,
-                "--input-srt",
-                str(workdir / "target_language_srt.srt"),
-                "--voice-ref",
-                str(self.settings.audio_cpp_voice_ref),
+                "--source-speech",
+                str(workdir / "audio_separation" / "speech_removed.wav"),
+                "--output-subtitle",
+                str(workdir / "dubbing_subtitle.srt"),
             ]
         else:
             tts = [
@@ -94,7 +95,14 @@ class KrillinAIAdapter:
             "--video",
             str(workdir / "video_with_tts.mp4"),
             "--subtitle",
-            str(workdir / "target_language_srt.srt"),
+            str(
+                workdir
+                / (
+                    "dubbing_subtitle.srt"
+                    if self._uses_dubbing_v2
+                    else "target_language_srt.srt"
+                )
+            ),
             "--dubbed",
         ]
         commands = [subtitle]
@@ -116,6 +124,7 @@ class KrillinAIAdapter:
         *,
         prepared_subtitle: Path | None = None,
         prepared_background: Path | None = None,
+        creator_id: str = "",
         stage_callback: LocalizationStageCallback | None = None,
     ) -> dict[str, Any]:
         commands = self.plan(source_url, workdir)
@@ -138,9 +147,7 @@ class KrillinAIAdapter:
                 f"KrillinAI CLI not built: {self.settings.krillin_executable}"
             )
         workdir.mkdir(parents=True, exist_ok=True)
-        if self.settings.audio_separator_enabled and not (
-            self._uses_minimax_tts or self._uses_audio_cpp
-        ):
+        if self.settings.audio_separator_enabled and not self._uses_dubbing_v2:
             raise ValueError(
                 "audio separation requires MiniMax TTS or audio.cpp TTS mixing"
             )
@@ -182,20 +189,23 @@ class KrillinAIAdapter:
                 continue
             if self.settings.audio_separator_enabled and index == 1:
                 continue
-            if index == tts_index and (
-                self._uses_minimax_tts or self._uses_audio_cpp
-            ):
+            if index == tts_index and self._uses_dubbing_v2:
                 try:
-                    adapter = (
-                        self.minimax_tts
-                        if self._uses_minimax_tts
-                        else self.audio_cpp
+                    source_speech = (
+                        workdir / "audio_separation" / "speech_removed.wav"
                     )
-                    response = adapter.dub_srt(
+                    if not source_speech.is_file():
+                        raise FileNotFoundError(
+                            "dubbing V2 requires the locally isolated source "
+                            f"speech track: {source_speech}"
+                        )
+                    response = self.dubbing_v2.run(
                         workdir / "target_language_srt.srt",
                         workdir / "origin_video.mp4",
+                        source_speech,
                         workdir,
                         background_audio=prepared_background,
+                        creator_id=creator_id or source_url,
                         stage_callback=report_stage,
                     )
                 except Exception as exc:
@@ -207,7 +217,7 @@ class KrillinAIAdapter:
                         )
                     active_stage = None
                     raise RuntimeError(
-                        f"{self.settings.tts_provider} stage failed: {exc}"
+                        f"{self.settings.dubbing_protocol} stage failed: {exc}"
                     ) from exc
                 responses.append(response)
                 continue
@@ -255,6 +265,597 @@ class KrillinAIAdapter:
             "manifest": str(manifest_path),
             "artifacts": self._collect_artifacts(workdir, manifest),
         }
+
+    def resolve_native_localization(
+        self,
+        source_url: str,
+        *,
+        override: dict[str, Any] | None = None,
+        probe: bool = True,
+    ) -> dict[str, Any] | None:
+        verified = self._validated_native_localization(override)
+        if verified:
+            return verified
+        if not probe:
+            return None
+        try:
+            return self.probe_native_localization(source_url)
+        except (FileNotFoundError, RuntimeError, subprocess.SubprocessError):
+            return None
+
+    def resolve_localization_route(
+        self,
+        source_url: str,
+        *,
+        override: dict[str, Any] | None = None,
+        probe: bool = True,
+    ) -> dict[str, Any]:
+        if isinstance(override, dict) and override.get("mode"):
+            return dict(override)
+        if isinstance(override, dict):
+            legacy = self._validated_native_localization(override)
+            if legacy is not None:
+                legacy["mode"] = "native_audio_official_subtitle"
+                legacy["subtitle_source"] = "official"
+                return legacy
+        if not probe:
+            return {"mode": "generated_localization", "evidence": "unprobed"}
+        try:
+            yt_dlp = self._yt_dlp_executable()
+            if yt_dlp is None:
+                raise FileNotFoundError("yt-dlp is not available")
+            result = subprocess.run(
+                [
+                    yt_dlp,
+                    *self._native_youtube_args(),
+                    "--skip-download",
+                    "--dump-single-json",
+                    source_url,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=300,
+                env=self._subprocess_environment(),
+            )
+            if result.returncode != 0:
+                raise RuntimeError(result.stderr[-1000:])
+            return self.localization_route_from_info(json.loads(result.stdout))
+        except (
+            FileNotFoundError,
+            RuntimeError,
+            json.JSONDecodeError,
+            subprocess.SubprocessError,
+        ):
+            return {"mode": "generated_localization", "evidence": "probe_failed"}
+
+    def probe_native_localization(
+        self, source_url: str
+    ) -> dict[str, Any] | None:
+        yt_dlp = self._yt_dlp_executable()
+        if yt_dlp is None:
+            raise FileNotFoundError("yt-dlp is not available")
+        result = subprocess.run(
+            [
+                yt_dlp,
+                *self._native_youtube_args(),
+                "--skip-download",
+                "--dump-single-json",
+                source_url,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            env=self._subprocess_environment(),
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"native localization probe failed: {result.stderr[-1000:]}"
+            )
+        try:
+            payload = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                "native localization probe returned invalid JSON"
+            ) from exc
+        return self.native_localization_from_info(payload)
+
+    def run_native_localization(
+        self,
+        source_url: str,
+        workdir: Path,
+        localization: dict[str, Any],
+        *,
+        prepared_subtitle: Path | None = None,
+        dry_run: bool = True,
+        stage_callback: LocalizationStageCallback | None = None,
+    ) -> dict[str, Any]:
+        resolved = self._validated_native_localization(localization)
+        if resolved is None:
+            raise ValueError(
+                "native localization requires target audio and subtitle languages"
+            )
+        if not resolved.get("audio_format_id") and not dry_run:
+            try:
+                detected = self.probe_native_localization(source_url)
+            except (FileNotFoundError, RuntimeError, subprocess.SubprocessError):
+                detected = None
+            if detected:
+                resolved = {**resolved, **detected}
+        yt_dlp = self._yt_dlp_executable()
+        if yt_dlp is None:
+            raise FileNotFoundError("yt-dlp is not available")
+        video_format = str(resolved.get("video_format_id") or "bv*")
+        audio_format = str(
+            resolved.get("audio_format_id")
+            or f"ba[language^={self._language_prefix(self.settings.target_language)}]"
+        )
+        video_command = [
+            yt_dlp,
+            *self._native_youtube_args(),
+            "-f",
+            f"{video_format}+{audio_format}",
+            "--merge-output-format",
+            "mp4",
+            "-o",
+            str(workdir / "origin_video.%(ext)s"),
+            source_url,
+        ]
+        subtitle_command = None
+        if prepared_subtitle is None:
+            subtitle_command = [
+                yt_dlp,
+                *self._native_youtube_args(),
+                "--sleep-subtitles",
+                "5",
+                "--retries",
+                "10",
+                "--retry-sleep",
+                "5",
+                "--write-subs",
+                "--sub-langs",
+                str(resolved["subtitle_language"]),
+                "--sub-format",
+                "srt",
+                "--skip-download",
+                "-o",
+                str(workdir / "native_target_subtitle.%(ext)s"),
+                source_url,
+            ]
+        render_command = [
+            str(self.settings.krillin_executable),
+            "render-horizontal",
+            "--workdir",
+            str(workdir),
+            "--video",
+            str(workdir / "origin_video.mp4"),
+            "--subtitle",
+            str(workdir / "target_language_srt.srt"),
+            "--dubbed",
+        ]
+        commands = [
+            command
+            for command in (video_command, subtitle_command, render_command)
+            if command is not None
+        ]
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "localization_mode": "native_target",
+                "native_localization": resolved,
+                "commands": commands,
+                "artifacts": {},
+            }
+        if not self.settings.krillin_executable.exists():
+            raise FileNotFoundError(
+                f"KrillinAI CLI not built: {self.settings.krillin_executable}"
+            )
+        workdir.mkdir(parents=True, exist_ok=True)
+        if prepared_subtitle is not None:
+            if not prepared_subtitle.is_file():
+                raise FileNotFoundError(
+                    f"prepared native subtitle is missing: {prepared_subtitle}"
+                )
+            prepared_native = workdir / "native_target_subtitle.asr.srt"
+            if prepared_subtitle.resolve() != prepared_native.resolve():
+                shutil.copyfile(prepared_subtitle, prepared_native)
+        responses: list[dict[str, Any]] = []
+        acquisitions = [(video_command, "native_audio")]
+        if subtitle_command is not None:
+            acquisitions.append((subtitle_command, "native_subtitle"))
+        for command, label in acquisitions:
+            if label == "native_audio" and (workdir / "origin_video.mp4").is_file():
+                responses.append(
+                    {
+                        "ok": True,
+                        "stage": label,
+                        "prepared": True,
+                        "path": str(workdir / "origin_video.mp4"),
+                    }
+                )
+                continue
+            if label == "native_subtitle" and any(
+                workdir.glob("native_target_subtitle*.srt")
+            ):
+                responses.append(
+                    {
+                        "ok": True,
+                        "stage": label,
+                        "prepared": True,
+                    }
+                )
+                continue
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                timeout=60 * 60,
+                env=self._subprocess_environment(),
+            )
+            response = self._response(result)
+            responses.append(response)
+            if result.returncode != 0:
+                raise RuntimeError(
+                    f"{label} acquisition failed: {result.stderr[-1000:]}"
+                )
+        origin_video = workdir / "origin_video.mp4"
+        if not origin_video.is_file():
+            downloaded = sorted(
+                workdir.glob("origin_video.*"),
+                key=lambda path: path.stat().st_mtime,
+                reverse=True,
+            )
+            if downloaded:
+                downloaded[0].replace(origin_video)
+        subtitle_matches = sorted(
+            workdir.glob("native_target_subtitle*.srt"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+        if not origin_video.is_file():
+            raise FileNotFoundError("native audio download produced no video")
+        if not subtitle_matches:
+            raise FileNotFoundError(
+                "native subtitle download produced no target SRT"
+            )
+        native_subtitle = subtitle_matches[0]
+        target_subtitle = workdir / "target_language_srt.srt"
+        bilingual_subtitle = workdir / "bilingual_srt.srt"
+        normalized_subtitle = normalize_srt_layout(
+            native_subtitle.read_text(encoding="utf-8-sig")
+        )
+        if not normalized_subtitle.strip():
+            raise ValueError("native subtitle layout normalization produced no cues")
+        for subtitle_path in (
+            native_subtitle,
+            target_subtitle,
+            bilingual_subtitle,
+        ):
+            self._write_text_if_changed(
+                subtitle_path,
+                normalized_subtitle,
+            )
+        if stage_callback:
+            stage_callback(
+                "render",
+                "started",
+                {"input": str(origin_video), "localization_mode": "native_target"},
+            )
+        rendered_video = workdir / "horizontal_dubbed.mp4"
+        render_cached = self._render_cache_is_current(
+            rendered_video,
+            (origin_video, target_subtitle),
+        )
+        if render_cached:
+            render_response = {
+                "ok": True,
+                "cached": True,
+                "output": str(rendered_video),
+            }
+            render_result = None
+        else:
+            render_result = subprocess.run(
+                render_command,
+                cwd=self.settings.krillin_repo,
+                capture_output=True,
+                text=True,
+                timeout=60 * 60,
+                env=self._subprocess_environment(),
+            )
+            render_response = self._response(render_result)
+        responses.append(render_response)
+        if (
+            render_result is not None
+            and (
+                render_result.returncode != 0
+                or not render_response.get("ok", False)
+            )
+        ):
+            if stage_callback:
+                stage_callback(
+                    "render",
+                    "failed",
+                    {"error": render_response.get("error") or render_result.stderr[-1000:]},
+                )
+            raise RuntimeError(
+                "native localization render failed: "
+                f"{render_response.get('error') or render_result.stderr[-1000:]}"
+            )
+        if stage_callback:
+            stage_callback(
+                "render",
+                "succeeded",
+                {
+                    "response": render_response,
+                    "localization_mode": "native_target",
+                    "cached": render_cached,
+                },
+            )
+        manifest_path = workdir / "krillinai_manifest.json"
+        manifest = (
+            json.loads(manifest_path.read_text(encoding="utf-8"))
+            if manifest_path.is_file()
+            else {}
+        )
+        artifacts = self._collect_artifacts(workdir, manifest)
+        artifacts.update(
+            {
+                "native_audio_video": str(origin_video),
+                "native_target_subtitle": str(native_subtitle),
+                "target_subtitle": str(target_subtitle),
+            }
+        )
+        return {
+            "ok": True,
+            "dry_run": False,
+            "localization_mode": "native_target",
+            "native_localization": resolved,
+            "responses": responses,
+            "manifest": str(manifest_path) if manifest_path.is_file() else "",
+            "artifacts": artifacts,
+        }
+
+    @staticmethod
+    def _write_text_if_changed(path: Path, content: str) -> bool:
+        if path.is_file():
+            try:
+                if path.read_text(encoding="utf-8-sig") == content:
+                    return False
+            except OSError:
+                pass
+        path.write_text(content, encoding="utf-8")
+        return True
+
+    @staticmethod
+    def _render_cache_is_current(
+        output: Path,
+        inputs: tuple[Path, ...],
+    ) -> bool:
+        if (
+            not output.is_file()
+            or output.stat().st_size <= 0
+            or any(not path.is_file() for path in inputs)
+        ):
+            return False
+        output_mtime = output.stat().st_mtime_ns
+        return all(
+            output_mtime >= path.stat().st_mtime_ns
+            for path in inputs
+        )
+
+    def native_localization_from_info(
+        self, payload: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        route = self.localization_route_from_info(payload)
+        if route["mode"] != "native_audio_official_subtitle":
+            return None
+        return route
+
+    def localization_route_from_info(
+        self, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        target_prefix = self._language_prefix(self.settings.target_language)
+        audio_formats = [
+            item
+            for item in payload.get("formats", [])
+            if item.get("acodec") not in {None, "none"}
+            and self._language_prefix(str(item.get("language") or ""))
+            == target_prefix
+        ]
+        selected_audio = None
+        if audio_formats:
+            audio_only = [
+                item
+                for item in audio_formats
+                if item.get("vcodec") in {None, "none"}
+            ]
+            selected_audio = max(
+                audio_only or audio_formats,
+                key=lambda item: (
+                    str(item.get("protocol") or "") == "https",
+                    "-dashy" not in str(item.get("format_id") or ""),
+                    str(item.get("ext") or "") == "m4a",
+                    str(item.get("acodec") or "").startswith("mp4a"),
+                    float(item.get("abr") or 0),
+                    float(item.get("tbr") or 0),
+                ),
+            )
+        official_matches = [
+            language
+            for language in (payload.get("subtitles") or {})
+            if self._language_prefix(language) == target_prefix
+        ]
+        automatic_matches = [
+            language
+            for language in (payload.get("automatic_captions") or {})
+            if self._language_prefix(language) == target_prefix
+        ]
+        subtitle_language = (
+            self._preferred_language(official_matches)
+            if official_matches
+            else ""
+        )
+        video_formats = [
+            item
+            for item in payload.get("formats", [])
+            if item.get("vcodec") not in {None, "none"}
+            and item.get("acodec") in {None, "none"}
+        ]
+        selected_video = (
+            max(
+                video_formats,
+                key=lambda item: (
+                    str(item.get("protocol") or "") == "https",
+                    "-dashy" not in str(item.get("format_id") or ""),
+                    str(item.get("ext") or "") == "mp4",
+                    str(item.get("vcodec") or "").startswith("avc1"),
+                    int(item.get("height") or 0),
+                    float(item.get("tbr") or 0),
+                ),
+            )
+            if video_formats
+            else None
+        )
+        common = {
+            "video_format_id": (
+                str(selected_video.get("format_id") or "")
+                if selected_video
+                else ""
+            ),
+            "evidence": "yt_dlp",
+        }
+        if selected_audio and subtitle_language:
+            return {
+                **common,
+                "mode": "native_audio_official_subtitle",
+                "audio_language": str(selected_audio.get("language") or ""),
+                "subtitle_language": subtitle_language,
+                "subtitle_source": "official",
+                "audio_format_id": str(selected_audio.get("format_id") or ""),
+            }
+        if selected_audio:
+            route = {
+                **common,
+                "mode": "native_audio_asr_subtitle",
+                "audio_language": str(selected_audio.get("language") or ""),
+                "audio_format_id": str(selected_audio.get("format_id") or ""),
+            }
+            if automatic_matches:
+                route["ignored_automatic_subtitle_language"] = (
+                    self._preferred_language(automatic_matches)
+                )
+            return route
+        if subtitle_language:
+            return {
+                **common,
+                "mode": "official_subtitle_dubbing",
+                "subtitle_language": subtitle_language,
+                "subtitle_source": "official",
+            }
+        return {
+            **common,
+            "mode": "generated_localization",
+        }
+
+    def _validated_native_localization(
+        self, value: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        if not isinstance(value, dict):
+            return None
+        target_prefix = self._language_prefix(self.settings.target_language)
+        audio_language = str(value.get("audio_language") or "")
+        subtitle_language = str(value.get("subtitle_language") or "")
+        mode = str(value.get("mode") or "native_audio_official_subtitle")
+        if mode == "native_audio_asr_subtitle" and not subtitle_language:
+            subtitle_language = self.settings.target_language
+        if (
+            self._language_prefix(audio_language) != target_prefix
+            or self._language_prefix(subtitle_language) != target_prefix
+        ):
+            return None
+        return {
+            **value,
+            "mode": mode,
+            "audio_language": audio_language,
+            "subtitle_language": subtitle_language,
+            "subtitle_source": str(value.get("subtitle_source") or "automatic"),
+            "evidence": str(value.get("evidence") or "configured"),
+        }
+
+    def acquire_native_audio_video(
+        self,
+        source_url: str,
+        workdir: Path,
+        localization: dict[str, Any],
+    ) -> Path:
+        resolved = self._validated_native_localization(localization)
+        if resolved is None:
+            raise ValueError("native audio acquisition requires target audio")
+        yt_dlp = self._yt_dlp_executable()
+        if yt_dlp is None:
+            raise FileNotFoundError("yt-dlp is not available")
+        workdir.mkdir(parents=True, exist_ok=True)
+        native_video = workdir / "native_audio_video.mp4"
+        origin_video = workdir / "origin_video.mp4"
+        if native_video.is_file():
+            if (
+                not origin_video.is_file()
+                or origin_video.stat().st_size != native_video.stat().st_size
+            ):
+                shutil.copyfile(native_video, origin_video)
+            return native_video
+        video_format = str(resolved.get("video_format_id") or "bv*")
+        audio_format = str(
+            resolved.get("audio_format_id")
+            or f"ba[language^={self._language_prefix(self.settings.target_language)}]"
+        )
+        result = subprocess.run(
+            [
+                yt_dlp,
+                *self._native_youtube_args(),
+                "-f",
+                f"{video_format}+{audio_format}",
+                "--merge-output-format",
+                "mp4",
+                "-o",
+                str(workdir / "native_audio_video.%(ext)s"),
+                source_url,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60 * 60,
+            env=self._subprocess_environment(),
+        )
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"native audio acquisition failed: {result.stderr[-1000:]}"
+            )
+        downloaded = sorted(
+            workdir.glob("native_audio_video.*"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+        if not native_video.is_file() and downloaded:
+            downloaded[0].replace(native_video)
+        if not native_video.is_file():
+            raise FileNotFoundError("native audio acquisition produced no video")
+        shutil.copyfile(native_video, origin_video)
+        return native_video
+
+    @staticmethod
+    def _language_prefix(value: str) -> str:
+        return value.strip().casefold().replace("_", "-").split("-", 1)[0]
+
+    @staticmethod
+    def _preferred_language(languages: list[str]) -> str:
+        return sorted(
+            languages,
+            key=lambda language: (
+                "hans" not in language.casefold(),
+                "cn" not in language.casefold(),
+                len(language),
+            ),
+        )[0]
 
     def _prepare_contextual_caption(
         self,
@@ -452,29 +1053,35 @@ class KrillinAIAdapter:
                 continue
         return None
 
-    @property
-    def _uses_audio_cpp(self) -> bool:
-        return self.settings.tts_provider.casefold() in {
-            "index-tts2",
-            "indextts2",
-            "audio.cpp",
-            "audio-cpp",
-        }
+    def _native_youtube_args(self) -> list[str]:
+        target_language = self.settings.target_language.replace("_", "-")
+        language_parts = target_language.split("-", 1)
+        if len(language_parts) == 2 and len(language_parts[1]) == 2:
+            target_language = (
+                f"{language_parts[0].lower()}-{language_parts[1].upper()}"
+            )
+        return [
+            "--js-runtimes",
+            "node",
+            "--remote-components",
+            "ejs:github",
+            "--http-chunk-size",
+            "10M",
+            "--extractor-args",
+            (
+                "youtube:player_client=web_embedded;"
+                f"formats=duplicate;lang={target_language}"
+            ),
+        ]
 
     @property
-    def _uses_minimax_tts(self) -> bool:
-        return self.settings.tts_provider.casefold() in {
-            "minimax",
-            "minimax-tts",
-            "speech-2.8",
-        }
+    def _uses_dubbing_v2(self) -> bool:
+        return self.settings.dubbing_protocol == PROTOCOL
 
     @property
     def active_tts_protocol(self) -> str:
-        if self._uses_minimax_tts:
-            return self.minimax_tts.dubbing_protocol
-        if self._uses_audio_cpp:
-            return self.audio_cpp.dubbing_protocol
+        if self._uses_dubbing_v2:
+            return PROTOCOL
         return "krillinai-line-mode-v1"
 
     @staticmethod
@@ -498,6 +1105,13 @@ class KrillinAIAdapter:
             "final_video": "horizontal_dubbed.mp4",
             "background_audio": "audio_separation/background_preserved.wav",
             "removed_speech": "audio_separation/speech_removed.wav",
+            "source_audio_analysis": "source_audio_analysis.json",
+            "speaker_cast": "speaker_cast.json",
+            "dubbing_script": "dubbing_script.json",
+            "spoken_text_plan": "spoken_text_plan.json",
+            "dubbing_validation": "dubbing_validation.json",
+            "dubbing_subtitle": "dubbing_subtitle.srt",
+            "dubbing_run_receipt": "dubbing_run_receipt.json",
             "audio_separation_receipt": (
                 "audio_separation/audio_separator_receipt.json"
             ),
@@ -513,6 +1127,7 @@ class KrillinAIAdapter:
         if "final_video" not in artifacts and "dubbed_video" in artifacts:
             artifacts["final_video"] = artifacts["dubbed_video"]
         for receipt_name in (
+            "dubbing_run_receipt.json",
             "minimax_tts_receipt.json",
             "index_tts2_receipt.json",
         ):

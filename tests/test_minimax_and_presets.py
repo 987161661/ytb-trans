@@ -13,8 +13,8 @@ from transfer_hub.adapters.minimax import (
     endpoint_for,
     stream_endpoint_for,
 )
-from transfer_hub.adapters.audio_cpp import SubtitleCue
 from transfer_hub.config import Settings
+from transfer_hub.dubbing.contracts import SubtitleCue
 from transfer_hub.service import TransferService
 from transfer_hub.subtitle_compare import resegment_empty_translations
 
@@ -162,6 +162,15 @@ class MiniMaxAdapterTest(unittest.TestCase):
         request_text = calls[0]["messages"][1]["content"]
         self.assertIn("FIRST_CUE", request_text)
         self.assertIn("LAST_CUE", request_text)
+        self.assertIn("不是对 source_title 的简单翻译", request_text)
+        self.assertIn("让关总在 B 站信息流中看到后产生明确的点击理由", request_text)
+        self.assertIn("符合 B 站调性", request_text)
+        self.assertIn("完整字幕是标题创作的第一依据", request_text)
+        system_text = calls[0]["messages"][0]["content"]
+        self.assertIn("核心目标观众是“关总”", system_text)
+        self.assertIn("内部构思至少 5 个方向明显不同的候选标题", request_text)
+        self.assertIn("尤其是对关总的点击吸引力", request_text)
+        self.assertIn("只输出胜出的一个", request_text)
         self.assertNotIn("cover_text", result.to_dict())
 
     def test_transient_transport_failure_retries_once(self) -> None:
@@ -221,7 +230,7 @@ class MiniMaxAdapterTest(unittest.TestCase):
         self.assertIn("ASCII 双引号 U+0022", prompt)
         self.assertIn("中文全角引号", prompt)
 
-    def test_subtitle_translation_rejects_unescaped_inner_quotes(self) -> None:
+    def test_subtitle_translation_repairs_unescaped_inner_quotes(self) -> None:
         content = """```json
         {
           "translations": [
@@ -230,8 +239,10 @@ class MiniMaxAdapterTest(unittest.TestCase):
           ]
         }
         ```"""
-        with self.assertRaisesRegex(RuntimeError, "invalid JSON"):
-            MiniMaxClient.parse_subtitle_translations(content, [1, 2])
+        repaired = MiniMaxClient.parse_subtitle_translations(content, [1, 2])
+
+        self.assertEqual(repaired[0]["text"], "数学多少都是人类自己“造”出来的。")
+        self.assertEqual(repaired[1]["text"], "仿佛看穿了“矩阵”。")
 
     def test_subtitle_translation_rejects_extra_schema_fields(self) -> None:
         content = json.dumps(
@@ -314,7 +325,7 @@ class MiniMaxAdapterTest(unittest.TestCase):
 
 
 class CreatorPresetTest(unittest.TestCase):
-    def test_presets_are_seeded_but_not_authorized(self) -> None:
+    def test_presets_are_seeded_as_authorized_watchlist_entries(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             service = TransferService(
@@ -331,10 +342,14 @@ class CreatorPresetTest(unittest.TestCase):
             self.assertEqual(
                 [item["name"] for item in result["excluded"]], ["3Blue1Brown"]
             )
-            creators = service.store.list_creators()
-            self.assertEqual(len(creators), 3)
+            creators = service.store.list_creators(enabled_only=False)
+            self.assertEqual(len(creators), 4)
             self.assertEqual(
-                {creator["license_status"] for creator in creators}, {"unknown"}
+                {creator["license_status"] for creator in creators},
+                {"authorized"},
+            )
+            self.assertTrue(
+                all(creator["authorization_ref"] for creator in creators)
             )
             self.assertTrue(
                 {"biology", "physics", "mathematics", "artificial_intelligence"}

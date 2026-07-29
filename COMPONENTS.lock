@@ -22,3 +22,13 @@ license = "GPL-3.0"
 path = "components/TrendRadar"
 integration = "separate-process SQLite output"
 install_status = "installed: 2026-07-26"
+
+[YouDub-webui]
+repository = "https://github.com/liuzhao1225/YouDub-webui.git"
+revision = "95743a97cd4ac81b3ea104085081f7cffb4a621b"
+demucs_revision = "e976d93ecc3865e5757426930257e200846a520a"
+license = "Apache-2.0"
+path = "components/YouDub-webui"
+python = "components/YouDub-webui/.venv/Scripts/python.exe"
+integration = "standalone environment only; production localization remains legacy"
+install_status = "installed: 2026-07-29"

@@ -1,67 +1,94 @@
-# MiniMax TTS 接入
+# 中文配音 V2 与 MiniMax Speech 2.8
 
-当前本地化链路为：
-
-```text
-yt-dlp 英文字幕
-  -> MiniMax-M3 全文单次翻译
-  -> 确定性按英文 SRT 时间轴回切与校验
-  -> BS-RoFormer 移除英文旁白并保留 BGM/SFX
-  -> 按完整句、停顿和时长规划语义配音段落
-  -> MiniMax Speech 2.8 按段生成连续中文 WAV
-  -> FFmpeg 按段落边界对齐，混合背景轨与中文人声并限幅
-  -> KrillinAI 烧录中文字幕
-```
-
-生产链路不再直接采用 YouTube 官方中文作为目标字幕。官方中文存在时只生成质量
-对照文本；MiniMax 全文译稿经过编号、非空文本和时间轴一致性校验后，才会写入
-`target_language_srt.srt`。字幕阶段按英文内容哈希、模型和协议版本缓存，配音失败
-后的重试不会重复消耗全文翻译调用。
-
-## 凭据
-
-MiniMax TTS 复用 `[minimax]` 中的区域和已保存在 Windows 凭据管理器中的
-Token Plan Key。项目配置、日志、API 状态和运行收据均不保存原始 Key。
-
-中国区使用：
+当前中文配音协议为 `speaker-aware-elastic-dubbing-v2`。翻译仍生成
+`target_language_srt.srt`，但它只作为配音脚本输入和审计依据；最终渲染字幕
+必须读取根据合格语音对齐生成的 `dubbing_subtitle.srt`。
 
 ```text
-https://api.minimaxi.com/v1/t2a_v2
+target_language_srt.srt + speech_removed.wav
+  -> 127.0.0.1:8081 说话人、韵律、情绪与事件分析
+  -> cue reconciliation（滚动窗、边界侵入和转场归属）
+  -> dubbing_script.json（字符守恒、最多 4 人、归属审计）
+  -> MiniMax Speech 2.8 系统音色
+  -> Qwen3 ASR + Forced Aligner 逐段回验
+  -> 弹性时间轴（不裁音，后处理仅 0.97x–1.03x）
+  -> dubbing_subtitle.srt + tts_final_audio.wav
+  -> 背景侧链混音与 KrillinAI 字幕渲染
 ```
 
-## 配置
+## 不可变约束
+
+- 不调用任何语义缩写或二次改写接口。
+- MiniMax 只接收中文文本、系统 `voice_id` 和合成参数，不接收源音频。
+- 只在原文标点处拆分，`spoken_text` 拼接后必须与输入字幕字符守恒。
+- 每段 CER 不高于 2%；数字、英文/缩写和译文中以引号或书名号标出的中文
+  专有名词必须全部出现；尾字必须对齐且保留至少 80ms。
+- 回验失败只允许按标点拆小后重试一次；仍失败立即阻断。
+- 不裁剪合成语音；只在无声边界补静音。
+- 一条成片只允许一个提供方。云端中途失败时本次运行结束，下一次运行从头使用
+  IndexTTS2。
+
+## 自动 cue reconciliation
+
+字幕 cue 的显示窗口可能覆盖下一条字幕或下一位说话人的开头。脚本构建前会先
+计算不与下一 cue 重复的归属窗口，再按下列顺序处理：
+
+1. 下一说话人侵入不超过 200ms：整条归给主要说话人。
+2. 原文有足够标点：按标点和实际话轮拆分，字符完全守恒。
+3. 无标点但某位说话人覆盖率不低于 60%：整条归给该说话人，并记录置信度。
+4. 接近五五开的转场：只有当前起始说话人与前一 cue 一致、下一 cue 已切换时，
+   才按连续性归属。
+5. 孤立五五开、A-B-A 插话或没有本地话轮：继续阻断，不猜测角色。
+
+每个决定写入 `dubbing_script.json.cue_reconciliations`，包含显示窗、归属窗、
+各说话人覆盖毫秒数、决策模式、最终角色和置信度。当前质量门禁版本为
+`speech-integrity-gate-v2.2`，不会复用 v2.1 的脚本或音频缓存。
+
+## 多角色选声
+
+发言总时长最多者为 `host`，只按创作者 ID 持久化 MiniMax 系统
+`voice_id`，不保存声纹或说话人嵌入。嘉宾按首次出现顺序分配
+`guest_1`～`guest_3`。云端音色池与 4 个 Qwen3 合成本地参考声按配置顺序
+构成声学范围一一配对，因此整视频 fallback 也会保持相近的高低音范围。
+
+## 关键配置
 
 ```toml
-[krillinai]
-tts_provider = "minimax-tts"
-tts_voice = "male-qn-qingse"
-
-[minimax_tts]
-model = "speech-2.8-hd"
-voice_id = "male-qn-qingse"
-speed = 1.0
-volume = 1.0
-pitch = 0
-timeout_seconds = 120
-chunk_min_seconds = 6.0
-chunk_target_seconds = 14.0
-chunk_max_seconds = 22.0
-chunk_gap_ms = 800
-tempo_min = 0.92
-tempo_max = 1.08
+[dubbing_v2]
+protocol = "speaker-aware-elastic-dubbing-v2"
+rollout_mode = "shadow"
+quality_gate_version = "speech-integrity-gate-v2.2"
+speaker_limit = 4
+max_drift_seconds = 3.0
+post_tempo_min = 0.97
+post_tempo_max = 1.03
+asr_max_cer = 0.02
+tts_concurrency = 2
+tts_rpm = 8
+primary_provider = "minimax-speech-2.8"
+fallback_provider = "indextts2"
+analysis_url = "http://127.0.0.1:8081"
 ```
 
-生产配置只启用 MiniMax TTS。IndexTTS2 适配器仅作为代码级兼容层保留，不进入
-就绪门禁、组件锁或默认配置。
+`rollout_mode = "shadow"` 时配音可以生成和验收，但发布入口会明确拒绝该产物。
+获得真实多角色视频的授权盲听验收后，才允许切换为 `production`。
 
-## 验证接口
+## 产物
 
-- `GET /audio-tts/status`：只检查安全配置状态，不消耗额度。
-- `POST /audio-tts/probe`：真实生成一句中文并保存到
-  `work/_probes/minimax_tts_probe.wav`，会消耗少量语音字符。
+- `source_audio_analysis.json`
+- `speaker_cast.json`
+- `dubbing_script.json`
+- `dubbing_validation.json`
+- `dubbing_subtitle.srt`
+- `dubbing_run_receipt.json`
+- `tts_final_audio.wav`
 
-生产字幕保持原 SRT 切片不变，但配音会将相邻字幕合并为 6–22 秒的语义段落。
-每段只请求一次 TTS；所需变速超过 `1.08x` 时，MiniMax-M3 只允许进行一次等义
-压缩，仍超限则显式失败。每次运行保存 `dubbing_chunk_plan.json` 和
-`minimax_tts_receipt.json`，记录字幕范围、输入哈希、模型、音色、时长、变速、
-缓存和重试，不记录 Key。
+缓存哈希包含协议、质量门禁、分析模型、提供方、音色、文本、韵律参数和源音频
+哈希。云端与 fallback 使用不同目录和 `provider_run_id`，不会串用缓存。
+
+## 状态与探测
+
+- `GET /audio-tts/status`：检查 MiniMax、8081 分析服务和 8080 fallback。
+- `POST /audio-tts/probe`：真实生成一条短语音，会消耗少量额度。
+
+MiniMax Key 继续从 Windows 凭据管理器读取，不写入配置、日志或回执。
