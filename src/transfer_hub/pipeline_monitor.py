@@ -16,7 +16,7 @@ STAGES = (
     ("screen", "预测筛选", ("dedupe.all",)),
     ("preprocess", "标题制作", ("candidate.preprocess",)),
     ("cover", "封面生成", ()),
-    ("description", "简介与转载声明", ()),
+    ("description", "简介与原作声明", ()),
     ("approval", "自动门禁", ()),
     ("subtitle", "中文字幕", ("candidate.subtitle_compare",)),
     ("separation", "音轨分离", ("candidate.audio_separate",)),
@@ -403,55 +403,6 @@ def pipeline_snapshot(
     }
 
 
-def _scope_stage_rows_to_focus(
-    stage_rows: list[dict[str, Any]],
-    focus_run: dict[str, Any],
-) -> None:
-    """Project aggregate evidence onto one active production execution."""
-    focus_by_stage = {
-        str(event["stage"]): event for event in focus_run.get("events", [])
-    }
-    reached_phase = max(
-        (STAGE_PHASE.get(stage, 0) for stage in focus_by_stage),
-        default=0,
-    )
-    for row in stage_rows:
-        historical_status = str(row["status"])
-        row["historical_status"] = historical_status
-        event = focus_by_stage.get(str(row["key"]))
-        if event:
-            status = str(event.get("status") or "")
-            row["status"] = (
-                "failed"
-                if _is_failure(status)
-                else "running"
-                if status == "running"
-                else "succeeded"
-                if status == "succeeded"
-                else "waiting"
-            )
-            row["latest_at"] = event.get("at")
-            row["last_duration_ms"] = event.get("duration_ms")
-            row["last_trace_id"] = event.get("trace_id")
-            row["last_error"] = event.get("error", "")
-            row["active_detail"] = (
-                event.get("detail") if row["status"] == "running" else None
-            )
-            row["active_candidate_id"] = (
-                event.get("candidate_id") if row["status"] == "running" else None
-            )
-            continue
-        phase = STAGE_PHASE.get(str(row["key"]), 0)
-        row["status"] = (
-            "reused"
-            if phase < reached_phase and historical_status == "succeeded"
-            else "waiting"
-        )
-        row["active_detail"] = None
-        row["active_candidate_id"] = None
-        row["last_error"] = ""
-
-
 def _allocate_project_colors(candidate_ids: Any) -> dict[str, str]:
     """Assign visually distinct, deterministic palette colors to active projects."""
     assigned: dict[str, str] = {}
@@ -803,7 +754,7 @@ def _manual_stage_label(stage: str) -> str:
         "dedupe": "B站去重验证",
         "semantic_enrichment": "MiniMax 候选内容分析",
         "cover_generation": "封面重绘与生成",
-        "description_generation": "简介与转载声明",
+        "description_generation": "简介与原作声明",
         "approval_gate": "无人值守自动门禁",
         "subtitle_full_context": "MiniMax 全文字幕翻译",
         "audio_separation": "BS-RoFormer 音轨分离",
@@ -824,7 +775,7 @@ def _manual_stage_detail(stage: str, localization_dir: Path) -> str:
     if stage == "cover_generation":
         return "正在理解原封面并生成中文封面"
     if stage == "description_generation":
-        return "正在生成中文简介与转载来源声明"
+        return "正在生成中文简介与原作来源声明"
     if stage == "approval_gate":
         return "正在核验授权、去重结果与预制作产物"
     if stage == "subtitle_full_context":

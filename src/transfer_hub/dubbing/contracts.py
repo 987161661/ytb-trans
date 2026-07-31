@@ -169,6 +169,7 @@ class DubbingUtterance:
     local_voice_ref: str
     sound_tags: tuple[str, ...] = ()
     source_overlap: bool = False
+    continues_previous: bool = False
     input_hash: str = ""
     status: str = "planned"
     retry_count: int = 0

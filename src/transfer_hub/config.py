@@ -52,7 +52,6 @@ class Settings:
     radar_default_topics: list[str] = field(
         default_factory=lambda: ["生物", "物理", "数学", "人工智能", "AI"]
     )
-    radar_max_items: int = 100
     worker_lease_seconds: int = 900
     minimax_enabled: bool = False
     minimax_region: str = "cn"
@@ -77,15 +76,29 @@ class Settings:
     dubbing_speaker_limit: int = 4
     dubbing_max_drift_seconds: float = 3.0
     dubbing_post_tempo_min: float = 0.97
-    dubbing_post_tempo_max: float = 1.2
+    dubbing_post_tempo_max: float = 1.5
     dubbing_asr_max_cer: float = 0.02
     dubbing_tail_margin_ms: int = 80
-    dubbing_tts_concurrency: int = 2
-    dubbing_tts_rpm: int = 8
+    dubbing_tts_concurrency: int = 4
+    dubbing_tts_rpm: int = 30
     dubbing_primary_provider: str = "minimax-speech-2.8"
     dubbing_fallback_provider: str = "indextts2"
     dubbing_analysis_url: str = "http://127.0.0.1:8081"
-    dubbing_analysis_timeout_seconds: float = 1800
+    dubbing_analysis_timeout_seconds: float = 360
+    voxcpm_base_url: str = "http://127.0.0.1:8090"
+    voxcpm_python: Path = Path(
+        "components/YouDub-webui/.venv/Scripts/python.exe"
+    )
+    voxcpm_server_script: Path = Path("scripts/voxcpm_native_server.py")
+    voxcpm_model_dir: Path = Path(
+        "components/YouDub-webui/data/modelscope/OpenBMB__VoxCPM2"
+    )
+    voxcpm_startup_timeout_seconds: float = 120
+    voxcpm_request_timeout_seconds: float = 600
+    voxcpm_min_reference_ms: int = 1200
+    voxcpm_min_reference_rms: float = 100.0
+    voxcpm_cfg_value: float = 2.0
+    voxcpm_inference_timesteps: int = 10
     dubbing_utterance_min_seconds: float = 4.0
     dubbing_utterance_max_seconds: float = 12.0
     dubbing_utterance_max_chars: int = 80
@@ -105,7 +118,7 @@ class Settings:
     )
     dubbing_analysis_models: dict[str, str] = field(
         default_factory=lambda: {
-            "gateway": "local-audio-analysis-v2.1-long-window",
+            "gateway": "local-audio-analysis-v2.4-managed-bounded-asr",
             "diarization": "sortformer-4spk-v1",
             "asr": "qwen3-asr-1.7b",
             "forced_aligner": "qwen3-forced-aligner-0.6b",
@@ -194,6 +207,7 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
     minimax = raw.get("minimax", {})
     minimax_tts = raw.get("minimax_tts", {})
     dubbing_v2 = raw.get("dubbing_v2", {})
+    voxcpm = raw.get("voxcpm", {})
     audio_separator = raw.get("audio_separator", {})
     krillin = raw.get("krillinai", {})
     social = raw.get("social_auto_upload", {})
@@ -311,7 +325,6 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
         radar_default_topics=list(
             radar.get("topics", ["生物", "物理", "数学", "人工智能", "AI"])
         ),
-        radar_max_items=int(radar.get("max_items", 100)),
         worker_lease_seconds=int(tasks.get("lease_seconds", 900)),
         minimax_enabled=bool(minimax.get("enabled", False)),
         minimax_region=minimax_region,
@@ -362,7 +375,7 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
             ),
         ),
         dubbing_post_tempo_max=min(
-            1.25,
+            1.5,
             max(
                 1.0,
                 float(dubbing_v2.get("post_tempo_max", 1.2)),
@@ -376,10 +389,10 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
             80, int(dubbing_v2.get("tail_margin_ms", 80))
         ),
         dubbing_tts_concurrency=max(
-            1, min(2, int(dubbing_v2.get("tts_concurrency", 2)))
+            1, min(4, int(dubbing_v2.get("tts_concurrency", 4)))
         ),
         dubbing_tts_rpm=max(
-            1, min(8, int(dubbing_v2.get("tts_rpm", 8)))
+            1, min(30, int(dubbing_v2.get("tts_rpm", 30)))
         ),
         dubbing_primary_provider=str(
             dubbing_v2.get("primary_provider", "minimax-speech-2.8")
@@ -392,7 +405,43 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
         ).rstrip("/"),
         dubbing_analysis_timeout_seconds=max(
             30.0,
-            float(dubbing_v2.get("analysis_timeout_seconds", 1800)),
+            float(dubbing_v2.get("analysis_timeout_seconds", 360)),
+        ),
+        voxcpm_base_url=str(
+            voxcpm.get("base_url", "http://127.0.0.1:8090")
+        ).rstrip("/"),
+        voxcpm_python=resolved(
+            voxcpm.get(
+                "python",
+                "components/YouDub-webui/.venv/Scripts/python.exe",
+            )
+        ),
+        voxcpm_server_script=resolved(
+            voxcpm.get("server_script", "scripts/voxcpm_native_server.py")
+        ),
+        voxcpm_model_dir=resolved(
+            voxcpm.get(
+                "model_dir",
+                "components/YouDub-webui/data/modelscope/OpenBMB__VoxCPM2",
+            )
+        ),
+        voxcpm_startup_timeout_seconds=max(
+            10.0, float(voxcpm.get("startup_timeout_seconds", 120))
+        ),
+        voxcpm_request_timeout_seconds=max(
+            60.0, float(voxcpm.get("request_timeout_seconds", 600))
+        ),
+        voxcpm_min_reference_ms=max(
+            200, int(voxcpm.get("min_reference_ms", 1200))
+        ),
+        voxcpm_min_reference_rms=max(
+            0.0, float(voxcpm.get("min_reference_rms", 100.0))
+        ),
+        voxcpm_cfg_value=max(
+            0.1, float(voxcpm.get("cfg_value", 2.0))
+        ),
+        voxcpm_inference_timesteps=max(
+            1, int(voxcpm.get("inference_timesteps", 10))
         ),
         dubbing_utterance_min_seconds=max(
             4.0,
@@ -449,7 +498,7 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
             for key, value in dubbing_v2.get(
                 "analysis_models",
                 {
-                    "gateway": "local-audio-analysis-v2.1-long-window",
+                    "gateway": "local-audio-analysis-v2.4-managed-bounded-asr",
                     "diarization": "sortformer-4spk-v1",
                     "asr": "qwen3-asr-0.6b",
                     "forced_aligner": "qwen3-forced-aligner-0.6b",

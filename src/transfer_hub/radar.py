@@ -201,13 +201,6 @@ class TrendRadarAdapter:
             "platform_join": bool(spec["platform_join"]),
         }
 
-    def _databases(self) -> list[Path]:
-        return [
-            path
-            for path in self._inputs()
-            if path.suffix.casefold() in {".db", ".sqlite", ".sqlite3"}
-        ]
-
     def _inputs(self) -> list[Path]:
         patterns = {self.database_glob}
         if re.search(r"\.(?:db|sqlite3?|jsonl?)$", self.database_glob, flags=re.I):

@@ -95,22 +95,22 @@ emotion = ""
 pronunciations = []
 
 [dubbing_v2]
-protocol = "speaker-aware-elastic-dubbing-v2"
+protocol = "voxcpm-reference-aligned-v2"
 # Keep V2 non-publishing until the shadow comparison and authorized blind
 # listening acceptance have passed. Change to "production" only after approval.
 rollout_mode = "shadow"
 speaker_limit = 4
 max_drift_seconds = 3.0
 post_tempo_min = 0.97
-post_tempo_max = 1.2
+post_tempo_max = 1.5
 asr_max_cer = 0.02
 tail_margin_ms = 80
-tts_concurrency = 2
-tts_rpm = 8
+tts_concurrency = 4
+tts_rpm = 30
 primary_provider = "minimax-speech-2.8"
 fallback_provider = "indextts2"
 analysis_url = "http://127.0.0.1:8081"
-analysis_timeout_seconds = 1800
+analysis_timeout_seconds = 360
 utterance_min_seconds = 4.0
 utterance_max_seconds = 12.0
 utterance_max_chars = 80
@@ -129,9 +129,23 @@ local_voice_refs = [
   "D:/LocalToolset/audio/runtime/synthetic_voices/guest_2.wav",
   "D:/LocalToolset/audio/runtime/synthetic_voices/guest_3.wav",
 ]
-analysis_models = { gateway = "local-audio-analysis-v2.1-long-window", diarization = "sortformer-4spk-v1", asr = "qwen3-asr-0.6b", forced_aligner = "qwen3-forced-aligner-0.6b", emotion_events = "sensevoice-small" }
+analysis_models = { gateway = "local-audio-analysis-v2.4-managed-bounded-asr", diarization = "sortformer-4spk-v1", asr = "qwen3-asr-0.6b", forced_aligner = "qwen3-forced-aligner-0.6b", emotion_events = "sensevoice-small" }
 sidechain_threshold = 0.08
 sidechain_ratio = 3.0
+
+[voxcpm]
+# Local reference-cloning backend. The process starts without loading the
+# model, keeps it resident after first use, and reuses prompt caches.
+base_url = "http://127.0.0.1:8090"
+python = "components/YouDub-webui/.venv/Scripts/python.exe"
+server_script = "scripts/voxcpm_native_server.py"
+model_dir = "components/YouDub-webui/data/modelscope/OpenBMB__VoxCPM2"
+startup_timeout_seconds = 120
+request_timeout_seconds = 600
+min_reference_ms = 1200
+min_reference_rms = 100.0
+cfg_value = 2.0
+inference_timesteps = 10
 
 [audio_separator]
 # Fixed production stage: remove English narration while preserving BGM/SFX.

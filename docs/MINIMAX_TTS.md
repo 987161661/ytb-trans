@@ -61,14 +61,23 @@ quality_gate_version = "speech-integrity-gate-v2.2"
 speaker_limit = 4
 max_drift_seconds = 3.0
 post_tempo_min = 0.97
-post_tempo_max = 1.03
+post_tempo_max = 1.5
 asr_max_cer = 0.02
-tts_concurrency = 2
-tts_rpm = 8
+tts_concurrency = 4
+tts_rpm = 30
 primary_provider = "minimax-speech-2.8"
 fallback_provider = "indextts2"
 analysis_url = "http://127.0.0.1:8081"
 ```
+
+Production now freezes `chinese_master_script.json` before dubbing. Subtitle
+layout and the dubbing script are deterministic projections of that file; the
+former batched spoken-text rewrite/review stage has been removed from the
+production path. The active throughput limits are 4 concurrent requests and
+30 request starts per minute, with local post-tempo adaptation up to a 1.5x
+intelligibility safety ceiling; the scheduler uses only the minimum required
+tempo, so a normal timing correction does not require synthesizing the whole
+film again.
 
 `rollout_mode = "shadow"` 时配音可以生成和验收，但发布入口会明确拒绝该产物。
 获得真实多角色视频的授权盲听验收后，才允许切换为 `production`。

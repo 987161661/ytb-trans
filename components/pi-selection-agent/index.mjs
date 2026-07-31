@@ -3,8 +3,15 @@ import { createModels } from "@earendil-works/pi-ai";
 import { minimaxProvider } from "@earendil-works/pi-ai/providers/minimax";
 import { minimaxCnProvider } from "@earendil-works/pi-ai/providers/minimax-cn";
 import { Type } from "typebox";
+import { installCurlFetch } from "./curl-fetch.mjs";
 
-const PROTOCOL = "pi-minimax-topic-editor-v1";
+if (process.env.TRANSFER_HUB_USE_CURL_FETCH === "1") {
+  installCurlFetch();
+}
+
+const PROTOCOL = "pi-minimax-topic-editor-v2";
+const LEGACY_PROTOCOL = "pi-minimax-topic-editor-v1";
+const SUPPORTED_PROTOCOLS = new Set([PROTOCOL, LEGACY_PROTOCOL]);
 const MAX_TOOL_CALLS = 48;
 const MAX_TURNS = 10;
 const ALLOWED_TOOLS = new Set([
@@ -13,6 +20,12 @@ const ALLOWED_TOOLS = new Set([
   "search_recent_news",
   "search_wikipedia",
   "submit_scores",
+]);
+const CONTENT_LIFECYCLES = new Set([
+  "fast_iteration",
+  "event",
+  "research",
+  "evergreen",
 ]);
 
 function textResult(value, details = {}) {
@@ -33,7 +46,9 @@ function cleanText(value, limit = 1200) {
 
 function assertBatch(input) {
   if (!input || typeof input !== "object") throw new Error("input must be an object");
-  if (input.protocol !== PROTOCOL) throw new Error("protocol mismatch");
+  if (!SUPPORTED_PROTOCOLS.has(input.protocol)) {
+    throw new Error("protocol mismatch");
+  }
   if (!Array.isArray(input.candidates) || input.candidates.length !== 20) {
     throw new Error("topic-editor input must contain exactly 20 candidates");
   }
@@ -60,8 +75,13 @@ function validateSubmittedScores(scores, candidateIds, cachedScores) {
         throw new Error(`${id}.${key} must be between -100 and 100`);
       }
     }
+    const contentLifecycle = String(score.content_lifecycle ?? "");
+    if (!CONTENT_LIFECYCLES.has(contentLifecycle)) {
+      throw new Error(`${id}.content_lifecycle is invalid`);
+    }
     const normalized = {
       candidate_id: id,
+      content_lifecycle: contentLifecycle,
       audience_breadth: Number(score.audience_breadth),
       timeliness: Number(score.timeliness),
       topic: score.political_or_current_affairs ? -100 : Number(score.topic),
@@ -80,6 +100,12 @@ function validateSubmittedScores(scores, candidateIds, cachedScores) {
       if (Number(current[key]) !== Number(previous[key])) {
         throw new Error(`cached score is immutable: ${id}.${key}`);
       }
+    }
+    if (
+      previous.content_lifecycle &&
+      current.content_lifecycle !== previous.content_lifecycle
+    ) {
+      throw new Error(`cached score is immutable: ${id}.content_lifecycle`);
     }
   }
   return candidateIds.map((id) => byId.get(id));
@@ -211,6 +237,12 @@ function createTools(input, state) {
         scores: Type.Array(
           Type.Object({
             candidate_id: candidateId,
+            content_lifecycle: Type.Union([
+              Type.Literal("fast_iteration"),
+              Type.Literal("event"),
+              Type.Literal("research"),
+              Type.Literal("evergreen"),
+            ]),
             audience_breadth: Type.Number({ minimum: -100, maximum: 100 }),
             timeliness: Type.Number({ minimum: -100, maximum: 100 }),
             topic: Type.Number({ minimum: -100, maximum: 100 }),
@@ -248,6 +280,17 @@ function systemPrompt() {
 2. timeliness（20%）：新近且正在升温的主题高分；明显过时的产品、疫情阶段、旧模型教程等重罚，可为负分。常青内容不应被误判为过时。
 3. topic（30%）：政治或时事内容一律 political_or_current_affairs=true 且 topic=-100；科普本身不扣分；有趣、有梗、反常识、潜在传播性强则高分。
 
+你还必须为每条稿件选择一个 content_lifecycle：
+- fast_iteration：AI 模型、软件版本、产品发布、芯片、价格、接口，或以“最新/刚刚”为卖点的论文新闻。即使载体是论文，只要价值依赖当前模型或版本，也属于此类。
+- event：航天任务、比赛、会议、灾害等具有明确事件窗口的内容。
+- research：方法或发现仍可脱离当前产品版本成立的研究解读。
+- evergreen：数学、基础科学、历史原理等不依赖发布时间的常青内容。
+
+日期规则：
+- 不得把缺失发布日期猜成“30 天前”；日期未知时必须明确降低 confidence。
+- fast_iteration 超过 60 天后时效性必须为负；程序还会按真实年龄执行不可突破的衰减上限。
+- “话题仍热门”只能提高 topic，不能作为旧内容获得正 timeliness 的理由。
+
 工作要求：
 - 先纵览全部 20 条，再用工具查证不确定项和做横向比较。
 - 客观 30% 已由程序计算，不得改写；你只提交三项主观分。
@@ -264,6 +307,7 @@ async function run(input) {
     finalScores: null,
     toolCalls: 0,
     turns: 0,
+    finalizationOnly: false,
     auditEvents: [],
   };
   const models = createModels();
@@ -293,6 +337,12 @@ async function run(input) {
       if (!ALLOWED_TOOLS.has(toolCall.name)) {
         return { block: true, reason: "Tool is not allowed in the topic-editor sandbox." };
       }
+      if (state.finalizationOnly && toolCall.name !== "submit_scores") {
+        return {
+          block: true,
+          reason: "Evidence collection is complete; only submit_scores is allowed during contract repair.",
+        };
+      }
       if (state.toolCalls > MAX_TOOL_CALLS) {
         return { block: true, reason: "Tool-call budget exceeded." };
       }
@@ -319,7 +369,7 @@ async function run(input) {
     },
     shouldStopAfterTurn: async () => {
       state.turns += 1;
-      return state.turns >= MAX_TURNS;
+      return state.finalizationOnly || state.turns >= MAX_TURNS;
     },
   });
   agent.subscribe((event) => {
@@ -345,18 +395,31 @@ async function run(input) {
       `以下是本批 20 条稿件总览：\n${JSON.stringify(compactCandidates)}\n` +
       "请开始调查、比较并最终提交完整评分。",
   );
+  if (!state.finalScores && !agent.state.errorMessage) {
+    state.finalizationOnly = true;
+    state.auditEvents.push({
+      event: "contract_repair_started",
+      reason: "missing_submit_scores",
+      at: new Date().toISOString(),
+    });
+    await agent.prompt(
+      "调查阶段已经结束。现在不要继续检索、解释或输出普通文本；" +
+        "请根据当前对话中已经收集的证据，单独调用一次 submit_scores，" +
+        "完整覆盖全部 20 个 candidate_id。",
+    );
+  }
   if (!state.finalScores) {
     throw new Error(
       agent.state.errorMessage
         ? `Pi agent ended without scores: ${agent.state.errorMessage}`
-        : "Pi agent ended without calling submit_scores",
+        : "Pi agent ended without calling submit_scores after one contract-repair turn",
     );
   }
   const finalMessage = [...agent.state.messages]
     .reverse()
     .find((message) => message.role === "assistant");
   return {
-    protocol: PROTOCOL,
+    protocol: input.protocol,
     model: `${provider.id}/${model.id}`,
     scores: state.finalScores,
     audit_events: state.auditEvents,
@@ -380,6 +443,7 @@ if (process.argv.includes("--self-test")) {
   });
   const scores = ids.map((candidate_id) => ({
     candidate_id,
+    content_lifecycle: "evergreen",
     audience_breadth: 0,
     timeliness: 0,
     topic: 0,

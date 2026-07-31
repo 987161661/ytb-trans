@@ -13,12 +13,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from PIL import Image
+
 from .application.acceptance import UnattendedLocalizationAcceptanceRunner
 from .application.localization import LocalizationApplication
 from .adapters.audio_separator import AudioSeparationError, STAGE_VERSION
 from .adapters.comfyui_cover import ComfyUICoverClient
 from .adapters.krillinai import KrillinAIAdapter
-from .adapters.minimax import MiniMaxClient
+from .adapters.minimax import MiniMaxBatchLengthError, MiniMaxClient
 from .adapters.pi_topic_editor import PiTopicEditorClient
 from .adapters.minimax_vision import MiniMaxVisionClient
 from .adapters.seedream import SeedreamClient
@@ -57,20 +59,33 @@ from .discovery import YouTubeDiscovery
 from .models import Candidate, CandidateState, Creator, LicenseStatus, utc_now
 from .monitor import BilibiliMetrics
 from .predictor import EngagementPredictor
-from .selection import SCORING_VERSION, combine_score, objective_score
+from .selection import (
+    SCORING_VERSION,
+    SUBJECTIVE_AGENT_VERSION,
+    combine_score,
+    objective_score,
+)
 from .selection_feedback import SelectionWeightCalibrator
 from .preprocess import CoverRenderer, build_description
 from .presets import bilibili_identity_hint, creator_presets
 from .storage import Store
 from .dubbing.contracts import normalize_spoken_text
 from .dubbing.spoken_text import (
+    MASTER_SCRIPT_SPOKEN_TEXT_PROTOCOL,
     MiniMaxSpeechEquivalenceReviewer,
     MiniMaxSpokenTextPlanner,
     SPOKEN_TEXT_PROTOCOL,
 )
+from .dubbing.master_script import load_chinese_master_script
+from .dubbing.voxcpm import (
+    VOXCPM_GENERATION_POLICY,
+    VOXCPM_MEDIA_BOUNDARY_POLICY,
+    VOXCPM_REFERENCE_PROTOCOL,
+)
 from .dubbing.analysis import LocalAudioAnalysisClient
 from .dubbing.subtitles import (
-    normalize_srt_layout,
+    format_srt,
+    is_non_speech_caption,
     parse_srt,
     srt_from_transcription,
     subtitle_overlap_count,
@@ -79,6 +94,15 @@ from .subtitle_compare import (
     resegment_empty_translations,
     write_comparison_markdown,
     write_translated_srt,
+)
+from .subtitle_translation import (
+    SEMANTIC_BATCH_SUBTITLE_PROTOCOL,
+    adjacent_translation_overlap_violations,
+    build_semantic_batches,
+    is_truncated_translation_response,
+    split_failed_batch_at_cue_boundaries,
+    validate_global_plan,
+    write_json_atomic,
 )
 from .core.localization import LocalizationRequest
 from .core.plugins import (
@@ -103,12 +127,16 @@ AUTHORIZED = {
     LicenseStatus.AUTHORIZED.value,
     LicenseStatus.CC_ALLOWED.value,
 }
-FULL_CONTEXT_SUBTITLE_PROTOCOL = "full-context-m3-stream-id-map-v5"
+FULL_CONTEXT_SUBTITLE_PROTOCOL = SEMANTIC_BATCH_SUBTITLE_PROTOCOL
 SUBTITLE_POLICY = "english-source-minimax-required"
 CANDIDATE_INTELLIGENCE_PROTOCOL = (
     "full-source-subtitle-intelligence-v4-guan-click-title-tournament"
 )
 StageCallback = Callable[[str, str, dict[str, Any]], None]
+
+
+class SourceNotLocalizableError(RuntimeError):
+    """The source has no dialogue-bearing transcript to localize."""
 
 
 class _LocalizationEnginePlugin:
@@ -212,10 +240,13 @@ class TransferService:
             script=settings.selection_pi_script,
             timeout_seconds=settings.selection_pi_timeout_seconds,
         )
-        self.krillin.dubbing_v2.spoken_text_planner = (
+        self.krillin.dubbing_v2.speech_equivalence_reviewer = (
+            MiniMaxSpeechEquivalenceReviewer(self.minimax)
+        )
+        self.krillin.voxcpm_dubbing.spoken_text_planner = (
             MiniMaxSpokenTextPlanner(self.minimax)
         )
-        self.krillin.dubbing_v2.speech_equivalence_reviewer = (
+        self.krillin.voxcpm_dubbing.speech_equivalence_reviewer = (
             MiniMaxSpeechEquivalenceReviewer(self.minimax)
         )
         self.minimax_vision = MiniMaxVisionClient(
@@ -224,6 +255,7 @@ class TransferService:
             command=settings.minimax_vision_command,
             package=settings.minimax_vision_package,
             timeout_seconds=settings.minimax_vision_timeout_seconds,
+            https_proxy=settings.network_https_proxy,
         )
         self.bilibili_search = bilibili_search or BilibiliSearch(
             timeout_seconds=settings.dedupe_timeout_seconds,
@@ -994,7 +1026,7 @@ class TransferService:
         started = utc_now()
         input_hash = self._hash(
             {
-                "protocol": "authorized-repost-description-v1",
+                "protocol": "authorized-localized-original-description-v2",
                 "candidate_id": candidate_id,
                 "source_url": candidate.get("source_url"),
                 "creator_name": candidate.get("creator_name"),
@@ -1009,7 +1041,7 @@ class TransferService:
             result = {
                 "description": str(description_path),
                 "input_hash": input_hash,
-                "protocol": "authorized-repost-description-v1",
+                "protocol": "authorized-localized-original-description-v2",
             }
             self.store.save_artifact(
                 candidate_id, "description", description_path, result
@@ -1136,6 +1168,30 @@ class TransferService:
                     started,
                 )
             plan = plan_receipt["plan"]
+            if (
+                self.settings.cover_typography_enabled
+                and not (plan.get("detected_text") or [])
+                and isinstance(plan.get("raw_response"), str)
+            ):
+                try:
+                    recovered_plan = self.minimax_vision.parse_cover_plan(
+                        plan["raw_response"]
+                    )
+                except Exception:
+                    recovered_plan = None
+                if recovered_plan and recovered_plan.get("detected_text"):
+                    plan = recovered_plan
+                    plan_receipt = {
+                        **plan_receipt,
+                        "plan": plan,
+                        "cache_repaired": True,
+                    }
+                    plan_path.write_text(
+                        json.dumps(
+                            plan_receipt, ensure_ascii=False, indent=2
+                        ),
+                        encoding="utf-8",
+                    )
             final_prompt = (
                 f"{plan['seedream_prompt']}\n"
                 "输出保持原封面的横版 16:9 画幅，不裁掉人物、标题或关键视觉元素。"
@@ -1253,6 +1309,17 @@ class TransferService:
         localization_plan_cached: bool,
     ) -> dict[str, Any]:
         replacement = primary_title_replacement(localization_plan)
+        if replacement is None:
+            return self._preserve_cover_without_text_localization(
+                candidate_id=candidate_id,
+                workdir=workdir,
+                reference_artifact=reference_artifact,
+                reference_hash=reference_hash,
+                localization_plan=localization_plan,
+                localization_plan_path=localization_plan_path,
+                localization_plan_cached=localization_plan_cached,
+            )
+
         clean_plate = workdir / "cover_cleanplate.png"
         clean_receipt_path = workdir / "cover_cleanplate_generation.json"
         clean_input_hash = self._hash(
@@ -1432,6 +1499,86 @@ class TransferService:
             generation_input_hash,
             result,
             generation_started,
+        )
+        self._invalidate_approval(candidate_id)
+        return result
+
+    def _preserve_cover_without_text_localization(
+        self,
+        *,
+        candidate_id: str,
+        workdir: Path,
+        reference_artifact: Path,
+        reference_hash: str,
+        localization_plan: dict[str, Any],
+        localization_plan_path: Path,
+        localization_plan_cached: bool,
+    ) -> dict[str, Any]:
+        output = workdir / "cover.png"
+        receipt_path = workdir / "cover_generation.json"
+        input_hash = self._hash(
+            {
+                "protocol": "source-cover-no-text-change-v1",
+                "reference_sha256": reference_hash,
+                "detected_text": localization_plan.get("detected_text", []),
+            }
+        )
+        cached = self._cached_cover_receipt(receipt_path, input_hash, output)
+        if cached is not None:
+            self.store.save_artifact(candidate_id, "cover", output, cached)
+            self._invalidate_approval(candidate_id)
+            return cached
+
+        started = utc_now()
+        temporary_output = workdir / "cover.preserved.tmp.png"
+        with Image.open(reference_artifact) as source:
+            preserved = source.convert("RGB")
+            minimum_scale = max(
+                1.0,
+                1280 / preserved.width,
+                720 / preserved.height,
+            )
+            if minimum_scale > 1.0:
+                preserved = preserved.resize(
+                    (
+                        round(preserved.width * minimum_scale),
+                        round(preserved.height * minimum_scale),
+                    ),
+                    Image.Resampling.LANCZOS,
+                )
+            preserved.save(temporary_output, format="PNG")
+        temporary_output.replace(output)
+        image = self.cover.validate_generated(output)
+        result = {
+            "cover": str(output),
+            "provider": "source-cover-preserved",
+            "protocol": "source-cover-no-text-change-v1",
+            "model": None,
+            "reference": str(reference_artifact),
+            "localization_plan": str(localization_plan_path),
+            "detected_text": localization_plan.get("detected_text", []),
+            "primary_replacement": None,
+            "localization_required": False,
+            "reason": "no_translatable_text",
+            "minimax_vision_tool": "understand_image",
+            "minimax_plan_cached": localization_plan_cached,
+            "input_hash": input_hash,
+            "cached": False,
+            "image": image,
+        }
+        receipt_path.write_text(
+            json.dumps(result, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        self.store.save_artifact(candidate_id, "cover", output, result)
+        self.store.save_artifact(candidate_id, "cover_generated", output)
+        self.store.add_receipt(
+            candidate_id,
+            "cover_generation",
+            "succeeded",
+            input_hash,
+            result,
+            started,
         )
         self._invalidate_approval(candidate_id)
         return result
@@ -1845,7 +1992,7 @@ class TransferService:
                 "semantic_segmentation_version": (
                     SEMANTIC_SEGMENTATION_VERSION
                 ),
-                "spoken_text_protocol": SPOKEN_TEXT_PROTOCOL,
+                "spoken_text_protocol": MASTER_SCRIPT_SPOKEN_TEXT_PROTOCOL,
                 "dubbing_rollout_mode": self.settings.dubbing_rollout_mode,
                 "tts_model": self.settings.minimax_tts_model,
                 "tts_cloud_voice_pool": self.settings.dubbing_cloud_voice_pool,
@@ -2363,7 +2510,9 @@ class TransferService:
             return NativeLocalizationEngine(
                 native_runner,
                 engine_version=(
-                    f"{PROTOCOL}+krillin+{SOURCE_CONTENT_PLAN_VERSION}"
+                    f"{PROTOCOL}+krillin+{VOXCPM_REFERENCE_PROTOCOL}+"
+                    f"{VOXCPM_GENERATION_POLICY}+"
+                    f"{SOURCE_CONTENT_PLAN_VERSION}"
                 ),
                 profiles=(
                     "default",
@@ -2412,7 +2561,7 @@ class TransferService:
                     SEMANTIC_SEGMENTATION_VERSION
                 ),
                 "source_content_plan_version": SOURCE_CONTENT_PLAN_VERSION,
-                "spoken_text_protocol": SPOKEN_TEXT_PROTOCOL,
+                "spoken_text_protocol": MASTER_SCRIPT_SPOKEN_TEXT_PROTOCOL,
                 "subtitle_policy": SUBTITLE_POLICY,
                 "subtitle_protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
                 "quality_gate": self.settings.dubbing_quality_gate_version,
@@ -2646,6 +2795,153 @@ class TransferService:
             "receipt": str(receipt_path),
         }
 
+    def _transcribe_source_english_audio(
+        self,
+        source_url: str,
+        subtitle_dir: Path,
+    ) -> tuple[Path, str]:
+        """Create the source transcript when YouTube exposes no captions."""
+
+        protocol = "source-english-asr-v1"
+        localization_dir = subtitle_dir.parent / "localization"
+        localization_dir.mkdir(parents=True, exist_ok=True)
+        subtitle_dir.mkdir(parents=True, exist_ok=True)
+        origin_video = self.krillin.ensure_origin_video(
+            source_url,
+            localization_dir,
+        )
+        audio_path = localization_dir / "source_audio_for_asr.wav"
+        subtitle_path = subtitle_dir / "english_source_asr.en.srt"
+        receipt_path = subtitle_dir / "english_source_asr_receipt.json"
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg is None:
+            raise FileNotFoundError("ffmpeg is required for source audio ASR")
+        if not audio_path.is_file():
+            extracted = subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-i",
+                    str(origin_video),
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "16000",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(audio_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60 * 30,
+            )
+            if extracted.returncode != 0:
+                raise RuntimeError(
+                    "source audio extraction for ASR failed: "
+                    f"{extracted.stderr[-1000:]}"
+                )
+        audio_sha256 = self._file_sha256(audio_path)
+        if receipt_path.is_file() and subtitle_path.is_file():
+            try:
+                cached = json.loads(
+                    receipt_path.read_text(encoding="utf-8")
+                )
+            except (OSError, ValueError):
+                cached = {}
+            cached_cues = parse_srt(
+                subtitle_path.read_text(encoding="utf-8-sig")
+            )
+            if (
+                cached.get("protocol") == protocol
+                and cached.get("input_audio_sha256") == audio_sha256
+                and cached.get("provider") == "local-qwen3-asr-1.7b"
+                and cached_cues
+                and subtitle_overlap_count(cached_cues) == 0
+            ):
+                return subtitle_path, "local_qwen3_asr_en"
+
+        started = time.monotonic()
+        client = LocalAudioAnalysisClient(
+            self.settings.dubbing_analysis_url,
+            timeout_seconds=self.settings.dubbing_analysis_timeout_seconds,
+        )
+        try:
+            transcription = dict(
+                client.transcribe(audio_path, language="en")
+            )
+        except Exception as exc:
+            response = getattr(exc, "response", None)
+            detail = ""
+            if response is not None:
+                try:
+                    body = response.json()
+                except (TypeError, ValueError):
+                    body = {}
+                detail = str(
+                    body.get("detail") if isinstance(body, dict) else ""
+                )
+            if (
+                getattr(response, "status_code", None) == 400
+                and "empty transcript" in detail.casefold()
+            ):
+                raise SourceNotLocalizableError(
+                    "source has no YouTube captions and local ASR "
+                    "found no dialogue"
+                ) from exc
+            raise
+        transcript = str(transcription.get("transcript") or "").strip()
+        words = transcription.get("words") or []
+        if not isinstance(words, list):
+            raise ValueError("local source ASR returned invalid word timestamps")
+        rendered = srt_from_transcription(transcript, words)
+        cues = parse_srt(rendered)
+        visible = re.sub(r"\s+", "", "".join(cue.text for cue in cues))
+        latin_count = len(re.findall(r"[A-Za-z]", visible))
+        if not visible or latin_count / len(visible) < 0.35:
+            raise ValueError(
+                "local ASR did not produce a useful English source transcript"
+            )
+        subtitle_path.write_text(rendered, encoding="utf-8")
+        receipt = {
+            "protocol": protocol,
+            "input_audio_sha256": audio_sha256,
+            "provider": "local-qwen3-asr-1.7b",
+            "fallback_from": "youtube_caption_track",
+            "model_versions": {
+                str(key): str(value)
+                for key, value in (
+                    transcription.get("model_versions") or {}
+                ).items()
+            },
+            "transcript_sha256": hashlib.sha256(
+                transcript.encode("utf-8")
+            ).hexdigest(),
+            "transcript_char_count": len(visible),
+            "latin_char_ratio": round(latin_count / len(visible), 4),
+            "word_timestamp_count": len(words),
+            "cue_count": len(cues),
+            "overlap_count": subtitle_overlap_count(cues),
+            "transcription_chunk_count": int(
+                transcription.get("transcription_chunk_count") or 1
+            ),
+            "transcription_window_seconds": int(
+                transcription.get("transcription_window_seconds") or 0
+            ),
+            "transcription_overlap_seconds": int(
+                transcription.get("transcription_overlap_seconds") or 0
+            ),
+            "transcription_execution": str(
+                transcription.get("transcription_execution") or ""
+            ),
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+        }
+        receipt_path.write_text(
+            json.dumps(receipt, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return subtitle_path, "local_qwen3_asr_en"
+
     def separate_audio(self, candidate_id: str) -> dict[str, Any]:
         candidate = self.store.get_candidate(candidate_id)
         self._require_approved(candidate)
@@ -2714,76 +3010,12 @@ class TransferService:
             )
             raise
 
-    def select_next_production_candidate(
-        self, *, excluded_source_ids: set[str] | None = None
-    ) -> dict[str, Any]:
-        """Choose a fresh, authorized video from enabled followed creators."""
-        excluded = excluded_source_ids or set()
-        authorized_creators = {
-            creator["id"]: creator
-            for creator in self.store.list_creators()
-            if creator.get("license_status") in AUTHORIZED
-            and creator.get("authorization_ref")
-        }
-        eligible_states = {
-            CandidateState.DISCOVERED.value,
-            CandidateState.PREDICTED.value,
-            CandidateState.PREPARED.value,
-            CandidateState.APPROVED.value,
-        }
-        ranked: list[tuple[tuple[int, int, str], dict[str, Any]]] = []
-        for candidate in self.store.list_candidates():
-            if (
-                candidate.get("creator_id") not in authorized_creators
-                or candidate.get("license_status") not in AUTHORIZED
-                or not candidate.get("authorization_ref")
-                or candidate.get("state") not in eligible_states
-                or candidate.get("source_id") in excluded
-                or candidate.get("source_id") == "vertical-slice-demo"
-            ):
-                continue
-            metadata = candidate.get("metadata") or {}
-            if metadata.get("bilibili_bvid") or self.store.latest_stage_receipt(
-                candidate["id"], "publish", status="succeeded"
-            ):
-                continue
-            prediction = self.store.latest_prediction(candidate["id"]) or {}
-            ranked.append(
-                (
-                    (
-                        int(prediction.get("predicted_views_12h") or 0),
-                        int(candidate.get("views") or 0),
-                        str(candidate.get("published_at") or ""),
-                    ),
-                    candidate,
-                )
-            )
-        for _score, candidate in sorted(
-            ranked, key=lambda item: item[0], reverse=True
-        ):
-            checks = self.store.list_dedupe_checks(
-                "candidate", candidate["id"]
-            )
-            dedupe = checks[0] if checks else None
-            if not dedupe or dedupe.get("status") not in {
-                "clear",
-                "localization_opportunity",
-            }:
-                dedupe = self.check_candidate_duplicate(candidate["id"])
-            if dedupe.get("status") in {
-                "clear",
-                "localization_opportunity",
-            }:
-                return self.store.get_candidate(candidate["id"])
-        raise RuntimeError(
-            "no fresh authorized followed-creator candidate passed dedupe"
-        )
-
     def create_topic_selection_batch(
         self,
         *,
         excluded_source_ids: set[str] | None = None,
         seed: str | None = None,
+        resume: bool = False,
     ) -> dict[str, Any]:
         """Sample 10 creators x 2 videos, score the 20 as one audited batch."""
         if not self.settings.selection_pi_enabled:
@@ -2802,6 +3034,24 @@ class TransferService:
             scoring_version += f"+{score_profile['version']}"
         seed_value = seed or uuid.uuid4().hex
         rng = random.Random(seed_value)
+        resumable_batch = None
+        if resume:
+            resumable_batch = next(
+                (
+                    batch
+                    for batch in self.store.list_selection_batches(limit=500)
+                    if batch["seed"] == seed_value
+                    and batch["scoring_version"] == scoring_version
+                    and batch["status"]
+                    in {"scoring", "failed", "ready_for_production"}
+                ),
+                None,
+            )
+            if (
+                resumable_batch is not None
+                and resumable_batch["status"] == "ready_for_production"
+            ):
+                return resumable_batch
         creators = list(self.store.list_creators())
         if len(creators) < creator_count:
             raise RuntimeError(
@@ -2824,85 +3074,136 @@ class TransferService:
         chosen_candidates: list[dict[str, Any]] = []
         discovery_errors: list[dict[str, str]] = []
 
-        for creator in creators:
-            try:
-                discovered = self.discovery.discover_creator(
-                    creator, include_archive=True
-                )
-                self._persist_creator_statistics_from_candidates(
-                    creator, discovered
-                )
-                for item in discovered:
-                    self.store.upsert_candidate(item)
-                    self.predict_candidate(item.id)
-            except Exception as exc:
-                discovery_errors.append(
-                    {
-                        "creator_id": creator["id"],
-                        "creator_name": creator["name"],
-                        "error": f"{type(exc).__name__}: {exc}"[-1000:],
-                    }
-                )
-            inventory = [
-                candidate
-                for candidate in self.store.list_candidates()
-                if (
-                    candidate.get("creator_id") == creator["id"]
-                    and candidate.get("state") in eligible_states
-                    and candidate.get("id") not in unavailable_candidate_ids
-                    and candidate.get("source_id") not in excluded
-                    and candidate.get("source_id") != "vertical-slice-demo"
-                    and not (candidate.get("metadata") or {}).get(
-                        "bilibili_bvid"
-                    )
-                )
-            ]
-            if len(inventory) < videos_per_creator:
-                discovery_errors.append(
-                    {
-                        "creator_id": creator["id"],
-                        "creator_name": creator["name"],
-                        "error": (
-                            "fewer than 2 unselected videos are available "
-                            f"({len(inventory)})"
-                        ),
-                    }
-                )
-                continue
-            chosen_creators.append(creator)
-            chosen_candidates.extend(rng.sample(inventory, videos_per_creator))
-            if len(chosen_creators) == creator_count:
-                break
-
         expected_candidates = creator_count * videos_per_creator
-        if len(chosen_creators) != creator_count or len(chosen_candidates) != expected_candidates:
-            raise RuntimeError(
-                "could not construct an exact 10x2 selection batch; "
-                f"eligible_creators={len(chosen_creators)}, "
-                f"candidates={len(chosen_candidates)}"
+        if resumable_batch is not None:
+            batch_id = resumable_batch["id"]
+            batch_payload = dict(resumable_batch["payload"])
+            chosen_creators = [
+                self.store.get_creator(creator_id)
+                for creator_id in batch_payload.get("creator_ids") or []
+            ]
+            chosen_candidates = [
+                self.store.get_candidate(candidate_id)
+                for candidate_id in batch_payload.get("candidate_ids") or []
+            ]
+            if (
+                len(chosen_creators) != creator_count
+                or len(chosen_candidates) != expected_candidates
+                or any(
+                    candidate.get("source_id") in excluded
+                    or (candidate.get("metadata") or {}).get("bilibili_bvid")
+                    for candidate in chosen_candidates
+                )
+            ):
+                raise RuntimeError(
+                    "frozen campaign selection batch is no longer eligible"
+                )
+            previous_error = batch_payload.pop("error", "")
+            if previous_error:
+                errors = list(batch_payload.get("attempt_errors") or [])
+                errors.append(
+                    {
+                        "error": previous_error,
+                        "failed_at": resumable_batch["updated_at"],
+                    }
+                )
+                batch_payload["attempt_errors"] = errors[-20:]
+            batch_payload["resume_count"] = (
+                int(batch_payload.get("resume_count") or 0) + 1
             )
+            batch_payload["resumed_at"] = utc_now()
+            self.store.update_selection_batch(
+                batch_id,
+                status="scoring",
+                payload=batch_payload,
+            )
+        else:
+            for creator in creators:
+                try:
+                    discovered = self.discovery.discover_creator(
+                        creator, include_archive=True
+                    )
+                    self._persist_creator_statistics_from_candidates(
+                        creator, discovered
+                    )
+                    for item in discovered:
+                        self.store.upsert_candidate(item)
+                        self.predict_candidate(item.id)
+                except Exception as exc:
+                    discovery_errors.append(
+                        {
+                            "creator_id": creator["id"],
+                            "creator_name": creator["name"],
+                            "error": f"{type(exc).__name__}: {exc}"[-1000:],
+                        }
+                    )
+                inventory = [
+                    candidate
+                    for candidate in self.store.list_candidates()
+                    if (
+                        candidate.get("creator_id") == creator["id"]
+                        and candidate.get("state") in eligible_states
+                        and candidate.get("id") not in unavailable_candidate_ids
+                        and candidate.get("source_id") not in excluded
+                        and candidate.get("source_id") != "vertical-slice-demo"
+                        and not (candidate.get("metadata") or {}).get(
+                            "bilibili_bvid"
+                        )
+                    )
+                ]
+                if len(inventory) < videos_per_creator:
+                    discovery_errors.append(
+                        {
+                            "creator_id": creator["id"],
+                            "creator_name": creator["name"],
+                            "error": (
+                                "fewer than 2 unselected videos are available "
+                                f"({len(inventory)})"
+                            ),
+                        }
+                    )
+                    continue
+                chosen_creators.append(creator)
+                chosen_candidates.extend(
+                    rng.sample(inventory, videos_per_creator)
+                )
+                if len(chosen_creators) == creator_count:
+                    break
 
-        batch_id = str(uuid.uuid4())
-        batch_payload: dict[str, Any] = {
-            "contract": {
-                "creator_sample_size": creator_count,
-                "videos_per_creator": videos_per_creator,
-                "candidate_count": expected_candidates,
-                "sampling": "seeded-random-without-replacement",
-            },
-            "creator_ids": [creator["id"] for creator in chosen_creators],
-            "candidate_ids": [
-                candidate["id"] for candidate in chosen_candidates
-            ],
-            "discovery_errors": discovery_errors,
-        }
-        self.store.create_selection_batch(
-            batch_id=batch_id,
-            seed=seed_value,
-            scoring_version=scoring_version,
-            status="scoring",
-            payload=batch_payload,
-        )
+            if (
+                len(chosen_creators) != creator_count
+                or len(chosen_candidates) != expected_candidates
+            ):
+                raise RuntimeError(
+                    "could not construct an exact 10x2 selection batch; "
+                    f"eligible_creators={len(chosen_creators)}, "
+                    f"candidates={len(chosen_candidates)}"
+                )
+
+            batch_id = str(uuid.uuid4())
+            batch_payload = {
+                "contract": {
+                    "creator_sample_size": creator_count,
+                    "videos_per_creator": videos_per_creator,
+                    "candidate_count": expected_candidates,
+                    "sampling": "seeded-random-without-replacement",
+                },
+                "creator_ids": [
+                    creator["id"] for creator in chosen_creators
+                ],
+                "candidate_ids": [
+                    candidate["id"] for candidate in chosen_candidates
+                ],
+                "discovery_errors": discovery_errors,
+                "resume_count": 0,
+            }
+            self.store.create_selection_batch(
+                batch_id=batch_id,
+                seed=seed_value,
+                scoring_version=scoring_version,
+                status="scoring",
+                payload=batch_payload,
+            )
 
         creators_by_id = {creator["id"]: creator for creator in chosen_creators}
         cached: dict[str, dict[str, Any]] = {}
@@ -2916,30 +3217,29 @@ class TransferService:
                 )
                 if previous and previous["pool_status"] == "available":
                     cached[candidate_id] = previous["payload"]
-                    objective = previous["payload"]["objective"]
                     cached_subjective = previous["payload"]["subjective"]
                 else:
-                    checks = self.store.list_dedupe_checks(
-                        "candidate", candidate_id
-                    )
-                    if checks:
-                        dedupe = checks[0]
-                    else:
-                        try:
-                            dedupe = self.check_candidate_duplicate(candidate_id)
-                        except Exception as exc:
-                            dedupe = {
-                                "status": "error",
-                                "error": f"{type(exc).__name__}: {exc}"[-1000:],
-                            }
-                    objective = objective_score(
-                        candidate,
-                        creators_by_id.get(candidate["creator_id"]),
-                        dedupe,
-                        weights=score_profile["weights"],
-                    )
                     cached_subjective = None
-                    objective_by_id[candidate_id] = objective
+                checks = self.store.list_dedupe_checks(
+                    "candidate", candidate_id
+                )
+                if checks:
+                    dedupe = checks[0]
+                else:
+                    try:
+                        dedupe = self.check_candidate_duplicate(candidate_id)
+                    except Exception as exc:
+                        dedupe = {
+                            "status": "error",
+                            "error": f"{type(exc).__name__}: {exc}"[-1000:],
+                        }
+                objective = objective_score(
+                    candidate,
+                    creators_by_id.get(candidate["creator_id"]),
+                    dedupe,
+                    weights=score_profile["weights"],
+                )
+                objective_by_id[candidate_id] = objective
                 metadata = candidate.get("metadata") or {}
                 agent_candidates.append(
                     {
@@ -2972,7 +3272,7 @@ class TransferService:
 
             if len(cached) == expected_candidates:
                 agent_result = {
-                    "protocol": "pi-minimax-topic-editor-v1",
+                    "protocol": SUBJECTIVE_AGENT_VERSION,
                     "model": "cache",
                     "scores": [
                         cached[item["candidate_id"]]["subjective"]
@@ -3006,39 +3306,35 @@ class TransferService:
         scored: list[dict[str, Any]] = []
         for candidate in chosen_candidates:
             candidate_id = candidate["id"]
-            if candidate_id in cached:
-                receipt = dict(cached[candidate_id])
-                receipt["cache_reused"] = True
-            else:
-                receipt = combine_score(
-                    objective_by_id[candidate_id],
-                    subjective_by_id[candidate_id],
-                    weights=score_profile["weights"],
-                    scoring_version=scoring_version,
-                )
-                receipt.update(
-                    {
-                        "candidate_id": candidate_id,
-                        "batch_id": batch_id,
-                        "cache_reused": False,
-                        "candidate_snapshot": {
-                            key: candidate.get(key)
-                            for key in (
-                                "source_id",
-                                "source_url",
-                                "creator_id",
-                                "creator_name",
-                                "title",
-                                "topic",
-                                "published_at",
-                                "duration_seconds",
-                                "views",
-                                "likes",
-                                "comments",
-                            )
-                        },
-                    }
-                )
+            receipt = combine_score(
+                objective_by_id[candidate_id],
+                subjective_by_id[candidate_id],
+                weights=score_profile["weights"],
+                scoring_version=scoring_version,
+            )
+            receipt.update(
+                {
+                    "candidate_id": candidate_id,
+                    "batch_id": batch_id,
+                    "cache_reused": candidate_id in cached,
+                    "candidate_snapshot": {
+                        key: candidate.get(key)
+                        for key in (
+                            "source_id",
+                            "source_url",
+                            "creator_id",
+                            "creator_name",
+                            "title",
+                            "topic",
+                            "published_at",
+                            "duration_seconds",
+                            "views",
+                            "likes",
+                            "comments",
+                        )
+                    },
+                }
+            )
             receipt["authorization_eligible"] = (
                 candidate.get("license_status") in AUTHORIZED
                 and bool(candidate.get("authorization_ref"))
@@ -3220,7 +3516,12 @@ class TransferService:
             pending = [
                 candidate
                 for candidate in current
-                if candidate.get("state") != CandidateState.PUBLISHED.value
+                if candidate.get("state")
+                not in {
+                    CandidateState.PUBLISHED.value,
+                    CandidateState.REJECTED.value,
+                    CandidateState.FAILED.value,
+                }
             ]
             if pending:
                 selected = min(
@@ -3243,24 +3544,50 @@ class TransferService:
                     )
                 )
             else:
+                round_number = len(published) + 1
+                selection_attempt = (
+                    sum(
+                        int(
+                            (
+                                (item.get("metadata") or {})
+                                .get("production_campaign", {})
+                                .get("round")
+                                or 0
+                            )
+                        )
+                        == round_number
+                        for item in current
+                    )
+                    + 1
+                )
                 self._notify_stage(
                     stage_callback,
                     "round_selection_batch",
                     "started",
                     campaign_id=campaign_id,
-                    round=len(published) + 1,
+                    round=round_number,
                 )
                 selection_batch = self.create_topic_selection_batch(
                     excluded_source_ids={
                         item["source_id"] for item in current
-                    }
+                    },
+                    seed=(
+                        "production-campaign-selection-v1:"
+                        f"{campaign_id}:round:{round_number}"
+                        + (
+                            ""
+                            if selection_attempt == 1
+                            else f":attempt:{selection_attempt}"
+                        )
+                    ),
+                    resume=True,
                 )
                 self._notify_stage(
                     stage_callback,
                     "round_selection_batch",
                     "succeeded",
                     campaign_id=campaign_id,
-                    round=len(published) + 1,
+                    round=round_number,
                     result={
                         "batch_id": selection_batch["id"],
                         "status": selection_batch["status"],
@@ -3272,13 +3599,13 @@ class TransferService:
                 selected = self.store.get_candidate(
                     selection_batch["selected_candidate_id"]
                 )
-                round_number = len(published) + 1
                 metadata = dict(selected.get("metadata") or {})
                 metadata["production_campaign"] = {
                     "id": campaign_id,
                     "round": round_number,
                     "status": selection_batch["status"],
                     "selection_batch_id": selection_batch["id"],
+                    "selection_attempt": selection_attempt,
                     "selected_at": utc_now(),
                 }
                 selected = self.store.update_candidate(
@@ -3339,6 +3666,46 @@ class TransferService:
                     execute_publish=True,
                     stage_callback=stage_callback,
                 )
+            except SourceNotLocalizableError as exc:
+                rejected = self.store.get_candidate(selected["id"])
+                metadata = dict(rejected.get("metadata") or {})
+                campaign = dict(metadata.get("production_campaign") or {})
+                campaign.update(
+                    {
+                        "id": campaign_id,
+                        "round": round_number,
+                        "status": "rejected_not_localizable",
+                        "last_error": f"{type(exc).__name__}: {exc}"[-1000:],
+                        "rejected_at": utc_now(),
+                    }
+                )
+                metadata["production_campaign"] = campaign
+                self.store.update_candidate(
+                    selected["id"],
+                    state=CandidateState.REJECTED.value,
+                    metadata=metadata,
+                )
+                self.store.mark_selection_pool_status(
+                    selected["id"],
+                    (
+                        (metadata.get("topic_selection") or {}).get(
+                            "scoring_version"
+                        )
+                        or SCORING_VERSION
+                    ),
+                    "rejected",
+                )
+                self._notify_stage(
+                    stage_callback,
+                    "round_source_rejected",
+                    "succeeded",
+                    campaign_id=campaign_id,
+                    round=round_number,
+                    candidate_id=selected["id"],
+                    source_id=selected["source_id"],
+                    reason=str(exc),
+                )
+                continue
             except Exception as exc:
                 failed = self.store.get_candidate(selected["id"])
                 metadata = dict(failed.get("metadata") or {})
@@ -3468,11 +3835,34 @@ class TransferService:
                 result=quality,
             )
         else:
-            localization = self.localize(
-                candidate_id,
-                dry_run=False,
-                stage_callback=stage_callback,
-            )
+            cached_localization = self._cached_localization(candidate_id)
+            if cached_localization is not None:
+                localization = cached_localization
+                self._notify_stage(
+                    stage_callback,
+                    "subtitle_full_context",
+                    "succeeded",
+                    result={"cached": True},
+                )
+                self._notify_stage(
+                    stage_callback,
+                    "audio_separation",
+                    "succeeded",
+                    result={"cached": True},
+                )
+                for stage in ("dubbing", "mix", "render"):
+                    self._notify_stage(
+                        stage_callback,
+                        stage,
+                        "succeeded",
+                        result={"cached": True},
+                    )
+            else:
+                localization = self.localize(
+                    candidate_id,
+                    dry_run=False,
+                    stage_callback=stage_callback,
+                )
             self._notify_stage(stage_callback, "title_generation", "started")
             try:
                 intelligence = self.enrich_candidate(candidate_id)
@@ -3692,6 +4082,32 @@ class TransferService:
             "finished_at": receipt["finished_at"],
         }
 
+    def _cached_localization(
+        self, candidate_id: str
+    ) -> dict[str, Any] | None:
+        artifacts = self.store.artifacts(candidate_id)
+        required = tuple(
+            kind
+            for kind in self._quality_gate_required_artifacts(artifacts)
+            if kind not in {"cover", "description"}
+        )
+        if any(
+            kind not in artifacts
+            or not Path(artifacts[kind]).is_file()
+            or Path(artifacts[kind]).stat().st_size == 0
+            for kind in required
+        ):
+            return None
+        if "dubbing_run_receipt" in required:
+            self._validate_dubbing_artifacts(artifacts)
+        return {
+            "ok": True,
+            "dry_run": False,
+            "cached": True,
+            "cache_reason": "validated localization artifacts matched",
+            "artifacts": artifacts,
+        }
+
     @staticmethod
     def _quality_gate_required_artifacts(
         artifacts: dict[str, str],
@@ -3713,6 +4129,21 @@ class TransferService:
                     "native_audio_transcription_receipt",
                 ]
             return tuple(required)
+        if "voxcpm_sentence_plan" in artifacts:
+            return (
+                "cover",
+                "description",
+                "minimax_contextual_subtitle",
+                "background_audio",
+                "chinese_master_script",
+                "voxcpm_sentence_plan",
+                "spoken_text_plan",
+                "voxcpm_validation",
+                "dubbing_subtitle",
+                "dubbing_run_receipt",
+                "tts_audio",
+                "final_video",
+            )
         return (
             "cover",
             "description",
@@ -3720,6 +4151,7 @@ class TransferService:
             "background_audio",
             "source_audio_analysis",
             "speaker_cast",
+            "chinese_master_script",
             "dubbing_script",
             "spoken_text_plan",
             "dubbing_validation",
@@ -3733,6 +4165,8 @@ class TransferService:
         self,
         artifacts: dict[str, str],
     ) -> dict[str, Any]:
+        if "voxcpm_sentence_plan" in artifacts:
+            return self._validate_voxcpm_artifacts(artifacts)
         try:
             analysis = json.loads(
                 Path(artifacts["source_audio_analysis"]).read_text(
@@ -3749,6 +4183,9 @@ class TransferService:
                 Path(artifacts["spoken_text_plan"]).read_text(
                     encoding="utf-8"
                 )
+            )
+            master_cues = load_chinese_master_script(
+                Path(artifacts["chinese_master_script"])
             )
             validation = json.loads(
                 Path(artifacts["dubbing_validation"]).read_text(
@@ -3804,11 +4241,16 @@ class TransferService:
             receipt.get("spoken_text_plan_applied") is not True
             or spoken_text_plan.get("ok") is not True
             or spoken_text_plan.get("protocol")
-            != SPOKEN_TEXT_PROTOCOL
-            or spoken_text_plan.get("model_decision") is not True
-            or spoken_text_plan.get("reviewed_by_model") is not True
+            != MASTER_SCRIPT_SPOKEN_TEXT_PROTOCOL
+            or spoken_text_plan.get("semantic_rewrite") is not False
+            or spoken_text_plan.get("reviewed_by_model") is not False
+            or spoken_text_plan.get("model_calls") != 0
+            or spoken_text_plan.get("source_text_hash")
+            != spoken_text_plan.get("output_text_hash")
         ):
-            raise ValueError("quality gate found no valid MiniMax spoken-text plan")
+            raise ValueError(
+                "quality gate found no valid frozen master-script derivation"
+            )
         if receipt.get("speech_cropped") is not False:
             raise ValueError("quality gate found cropped speech")
         if receipt.get("source_audio_uploaded") is not False:
@@ -3895,6 +4337,11 @@ class TransferService:
                 encoding="utf-8-sig"
             )
         )
+        if master_cues != source_cues:
+            raise ValueError(
+                "quality gate found subtitle divergence from Chinese master "
+                "script"
+            )
         dubbed_cues = parse_srt(
             Path(artifacts["dubbing_subtitle"]).read_text(
                 encoding="utf-8-sig"
@@ -3927,7 +4374,8 @@ class TransferService:
             != list(grouped_script.items())
         ):
             raise ValueError(
-                "quality gate found script divergence from MiniMax spoken-text plan"
+                "quality gate found script divergence from frozen master "
+                "derivation"
             )
         validation_by_id = {
             str(item.get("utterance_id") or ""): item
@@ -4053,6 +4501,266 @@ class TransferService:
             ),
         }
 
+    def _validate_voxcpm_artifacts(
+        self,
+        artifacts: dict[str, str],
+    ) -> dict[str, Any]:
+        try:
+            plan = json.loads(
+                Path(artifacts["voxcpm_sentence_plan"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            validation = json.loads(
+                Path(artifacts["voxcpm_validation"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            receipt = json.loads(
+                Path(artifacts["dubbing_run_receipt"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            pronunciation_plan = json.loads(
+                Path(artifacts["spoken_text_plan"]).read_text(
+                    encoding="utf-8"
+                )
+            )
+            master_cues = load_chinese_master_script(
+                Path(artifacts["chinese_master_script"])
+            )
+            target_cues = parse_srt(
+                Path(artifacts["minimax_contextual_subtitle"]).read_text(
+                    encoding="utf-8-sig"
+                )
+            )
+            dubbed_cues = parse_srt(
+                Path(artifacts["dubbing_subtitle"]).read_text(
+                    encoding="utf-8-sig"
+                )
+            )
+        except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                f"quality gate cannot read VoxCPM evidence: {exc}"
+            ) from exc
+        if any(
+            item.get("protocol") != VOXCPM_REFERENCE_PROTOCOL
+            for item in (plan, validation, receipt)
+        ):
+            raise ValueError("quality gate found a non-VoxCPM protocol")
+        if master_cues != target_cues:
+            raise ValueError(
+                "quality gate found subtitle divergence from Chinese master "
+                "script"
+            )
+        if (
+            not plan.get("ok")
+            or not receipt.get("ok")
+            or not receipt.get("text_conserved")
+            or receipt.get("semantic_rewrite") is not False
+            or receipt.get("pronunciation_plan_applied") is not True
+            or pronunciation_plan.get("ok") is not True
+            or pronunciation_plan.get("protocol") != SPOKEN_TEXT_PROTOCOL
+            or pronunciation_plan.get("semantic_rewrite") is not False
+            or pronunciation_plan.get("pronunciation_only") is not True
+            or pronunciation_plan.get("reviewed_by_model") is not True
+            or pronunciation_plan.get("single_model_pass") is not True
+            or pronunciation_plan.get("semantic_conservation_attested")
+            is not True
+            or plan.get("media_boundary_policy")
+            != VOXCPM_MEDIA_BOUNDARY_POLICY
+            or plan.get("semantic_source")
+            != "chinese-master-script-v2-semantic-map"
+            or receipt.get("source_audio_uploaded") is not False
+            or receipt.get("model_lifecycle")
+            != "lazy-loaded-resident-service"
+            or receipt.get("prompt_cache") is not True
+            or receipt.get("stage_cache") != "content-hash"
+        ):
+            raise ValueError("quality gate found invalid VoxCPM run evidence")
+        for key in (
+            "speaker_recognition",
+            "person_ids",
+            "emotion_recognition",
+            "system_voice_assignment",
+        ):
+            if plan.get(key) is not False or receipt.get(key) is not False:
+                raise ValueError(
+                    f"quality gate found forbidden VoxCPM stage: {key}"
+                )
+        sentences = plan.get("sentences") or []
+        excluded = {
+            int(key): str(value)
+            for key, value in (plan.get("excluded_cues") or {}).items()
+        }
+        if not sentences or any(
+            not isinstance(item, dict) for item in sentences
+        ):
+            raise ValueError("quality gate found an empty VoxCPM plan")
+        if any(
+            not str(item.get("semantic_sentence_id") or "")
+            or not isinstance(item.get("continues_previous"), bool)
+            for item in sentences
+        ):
+            raise ValueError(
+                "quality gate found missing semantic sentence ownership"
+            )
+        forbidden = {
+            "speaker_id",
+            "person_id",
+            "role",
+            "emotion",
+            "voice_id",
+            "cloud_voice_id",
+            "local_voice_ref",
+        }
+        if any(
+            forbidden.intersection(item)
+            for item in sentences
+            if isinstance(item, dict)
+        ):
+            raise ValueError(
+                "quality gate found speaker/emotion/voice metadata in VoxCPM "
+                "sentence plan"
+            )
+        planned_ids = [
+            int(cue_id)
+            for item in sentences
+            for cue_id in item.get("cue_ids") or []
+        ]
+        master_ids = [cue.index for cue in master_cues]
+        if (
+            len(planned_ids) != len(set(planned_ids))
+            or sorted(planned_ids + list(excluded)) != sorted(master_ids)
+            or any(
+                value not in {
+                    "non_dialogue_credit",
+                    "non_speech_event",
+                    "outside_media_duration",
+                }
+                for value in excluded.values()
+            )
+        ):
+            raise ValueError(
+                "quality gate found missing or duplicated VoxCPM cue IDs"
+            )
+        master_by_id = {cue.index: cue for cue in master_cues}
+        readings = {
+            str(item.get("id") or ""): str(item.get("spoken_text") or "")
+            for item in pronunciation_plan.get("utterances") or []
+            if isinstance(item, dict)
+        }
+        frozen_display_hash = hashlib.sha256(
+            "".join(
+                str(item.get("display_text") or "")
+                for item in sentences
+            ).encode("utf-8")
+        ).hexdigest()
+        pronunciation_plan_hash = self._file_sha256(
+            Path(artifacts["spoken_text_plan"])
+        )
+        if (
+            len(readings) != len(sentences)
+            or pronunciation_plan.get("frozen_subtitle_text_sha256")
+            != frozen_display_hash
+            or plan.get("pronunciation_plan_sha256")
+            != pronunciation_plan_hash
+            or receipt.get("pronunciation_plan_sha256")
+            != pronunciation_plan_hash
+        ):
+            raise ValueError(
+                "quality gate found an unbound VoxCPM pronunciation plan"
+            )
+        for item in sentences:
+            display = "".join(
+                master_by_id[int(cue_id)].text
+                for cue_id in item.get("cue_ids") or []
+            )
+            if (
+                item.get("display_text") != display
+                or item.get("spoken_text")
+                != readings.get(str(item.get("id") or ""))
+                or not item.get("source_text")
+                or not item.get("reference_path")
+            ):
+                raise ValueError(
+                    "quality gate found VoxCPM master/reference divergence"
+                )
+        segments = validation.get("segments") or []
+        validation_by_id = {
+            str(item.get("sentence_id") or ""): item
+            for item in segments
+            if isinstance(item, dict)
+        }
+        if (
+            not validation.get("all_passed")
+            or validation.get("semantic_continuity_passed") is not True
+            or validation.get("semantic_continuity_violations") != []
+            or validation.get("timeline_alignment_passed") is not True
+            or validation.get("timeline_alignment_violations") != []
+            or validation.get("acoustic_continuity_passed") is not True
+            or validation.get("acoustic_continuity_violations") != []
+            or int(receipt.get("max_timeline_advance_ms") or 0) > 5_000
+            or len(validation_by_id) != len(sentences)
+            or any(
+                not validation_by_id.get(str(item.get("id") or ""), {}).get(
+                    "passed"
+                )
+                or validation_by_id[str(item.get("id") or "")].get(
+                    "expected_text"
+                )
+                != item.get("spoken_text")
+                for item in sentences
+            )
+        ):
+            raise ValueError(
+                "quality gate found failed or incomplete VoxCPM validation"
+            )
+        audible_display = normalize_spoken_text(
+            "".join(str(item.get("display_text") or "") for item in sentences)
+        )
+        dubbed_text = normalize_spoken_text(
+            "".join(cue.text for cue in dubbed_cues)
+        )
+        if not audible_display or audible_display != dubbed_text:
+            raise ValueError(
+                "quality gate found VoxCPM rolling-subtitle text divergence"
+            )
+        assembly = receipt.get("assembly") or {}
+        mix = receipt.get("mix") or {}
+        video_duration_ms = int(receipt.get("video_duration_ms") or 0)
+        if (
+            assembly.get("speech_crop") is not False
+            or not mix.get("ok")
+            or abs(int(assembly.get("duration_ms") or 0) - video_duration_ms)
+            > 100
+            or abs(int(mix.get("duration_ms") or 0) - video_duration_ms) > 100
+        ):
+            raise ValueError(
+                "quality gate found VoxCPM audio/video duration failure"
+            )
+        return {
+            "protocol": VOXCPM_REFERENCE_PROTOCOL,
+            "segment_count": len(sentences),
+            "reference_fallback_count": int(
+                receipt.get("reference_fallback_count") or 0
+            ),
+            "prompt_cache_hits": int(
+                receipt.get("prompt_cache_hits") or 0
+            ),
+            "semantic_sentence_count": int(
+                receipt.get("semantic_sentence_count") or 0
+            ),
+            "max_timeline_advance_ms": int(
+                receipt.get("max_timeline_advance_ms") or 0
+            ),
+            "text_conserved": True,
+            "source_audio_uploaded": False,
+            "duration_error_ms": abs(
+                int(mix.get("duration_ms") or 0) - video_duration_ms
+            ),
+        }
+
     def translate_subtitles_once(self, candidate_id: str) -> dict[str, Any]:
         return self._translate_subtitles_once(candidate_id)
 
@@ -4080,8 +4788,26 @@ class TransferService:
             )
             or "zh-Hans,zh-CN,zh-TW,zh"
         )
-        english_path, english_caption_source = self.krillin.download_english_subtitle(
-            candidate["source_url"], workdir, stem="english_official"
+        try:
+            english_path, english_caption_source = (
+                self.krillin.download_english_subtitle(
+                    candidate["source_url"],
+                    workdir,
+                    stem="english_official",
+                )
+            )
+        except FileNotFoundError:
+            english_path, english_caption_source = (
+                self._transcribe_source_english_audio(
+                    candidate["source_url"],
+                    workdir,
+                )
+            )
+        raw_english_path = english_path
+        english_path = self.krillin.prepare_in_media_source_subtitle(
+            candidate["source_url"],
+            workdir,
+            english_path,
         )
         official_zh_path = (
             self.settings.work_dir
@@ -4102,6 +4828,21 @@ class TransferService:
         english_cues = parse_srt(
             english_path.read_text(encoding="utf-8-sig")
         )
+        excluded_source_cues = [
+            cue for cue in english_cues if is_non_speech_caption(cue.text)
+        ]
+        if excluded_source_cues:
+            english_cues = [
+                cue
+                for cue in english_cues
+                if not is_non_speech_caption(cue.text)
+            ]
+            spoken_source_path = workdir / "english_spoken_in_media.en.srt"
+            spoken_source_path.write_text(
+                format_srt(english_cues, preserve_indices=True),
+                encoding="utf-8",
+            )
+            english_path = spoken_source_path
         official_cues = (
             parse_srt(
                 official_zh_path.read_text(encoding="utf-8-sig")
@@ -4110,10 +4851,15 @@ class TransferService:
             else []
         )
         if not english_cues:
-            raise ValueError("downloaded official English subtitle has no usable cues")
+            raise SourceNotLocalizableError(
+                "source captions contain no dialogue after non-speech "
+                "annotations were removed"
+            )
         prompt_cues = [
             {
                 "id": cue.index,
+                "start_ms": cue.start_ms,
+                "end_ms": cue.end_ms,
                 "duration_ms": cue.end_ms - cue.start_ms,
                 "text": cue.text,
             }
@@ -4158,6 +4904,15 @@ class TransferService:
                 "cache_source_protocol": source_protocol,
                 "english_sha256": english_sha256,
                 "english_caption_source": english_caption_source,
+                "excluded_source_cue_count": len(excluded_source_cues),
+                "excluded_source_cues": [
+                    {
+                        "id": cue.index,
+                        "text": cue.text,
+                        "reason": "non_speech_event",
+                    }
+                    for cue in excluded_source_cues
+                ],
                 "generated": True,
                 "source": (
                     "minimax_full_context_from_english_official_comparison"
@@ -4178,8 +4933,12 @@ class TransferService:
                 encoding="utf-8",
             )
             self.store.save_artifact(
-                candidate_id, "english_official_subtitle", english_path
+                candidate_id, "english_official_subtitle", raw_english_path
             )
+            if english_path != raw_english_path:
+                self.store.save_artifact(
+                    candidate_id, "english_in_media_subtitle", english_path
+                )
             self.store.save_artifact(
                 candidate_id, "minimax_contextual_subtitle", translated_srt
             )
@@ -4207,43 +4966,17 @@ class TransferService:
                 started,
             )
             return cached
-        raw_path = workdir / "minimax_raw_completion.txt"
-        previous_failure = self.store.latest_stage_receipt(
-            candidate_id, "subtitle_compare", status="failed"
-        )
-        recovered_raw_completion = False
+        legacy_raw_path = workdir / "minimax_raw_completion.txt"
         try:
-            if (
-                previous_failure is not None
-                and previous_failure.get("input_hash") == input_hash
-                and raw_path.is_file()
-            ):
-                try:
-                    translations = self.minimax.parse_subtitle_translations(
-                        raw_path.read_text(encoding="utf-8"),
-                        [cue["id"] for cue in prompt_cues],
-                    )
-                    recovered_raw_completion = True
-                except RuntimeError:
-                    self.minimax.last_completion_content = ""
-                    translations = self.minimax.translate_subtitles_once(
-                        prompt_cues,
-                        target_locale=target_locale,
-                    )
-                    raw_path.write_text(
-                        self.minimax.last_completion_content,
-                        encoding="utf-8",
-                    )
-            else:
-                self.minimax.last_completion_content = ""
-                translations = self.minimax.translate_subtitles_once(
+            translations, batch_workflow = (
+                self._translate_subtitles_in_semantic_batches(
                     prompt_cues,
                     target_locale=target_locale,
+                    workdir=workdir,
+                    input_hash=input_hash,
+                    legacy_raw_path=legacy_raw_path,
                 )
-                raw_path.write_text(
-                    self.minimax.last_completion_content,
-                    encoding="utf-8",
-                )
+            )
             translations, resegmented_ids = resegment_empty_translations(
                 english_cues, translations
             )
@@ -4270,21 +5003,41 @@ class TransferService:
                 "region": self.settings.minimax_region,
                 "protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
                 "subtitle_policy": SUBTITLE_POLICY,
-                "generation_calls": (
-                    0
-                    if recovered_raw_completion
-                    else self.minimax.last_translation_generation_calls
-                ),
-                "generation_calls_this_run": (
-                    0
-                    if recovered_raw_completion
-                    else self.minimax.last_translation_generation_calls
-                ),
-                "recovered_raw_completion": recovered_raw_completion,
+                "generation_calls": batch_workflow["generation_calls"],
+                "generation_calls_this_run": batch_workflow[
+                    "generation_calls_this_run"
+                ],
+                "recovered_raw_completion": False,
+                "global_plan": batch_workflow["global_plan"],
+                "global_plan_cache_hit": batch_workflow[
+                    "global_plan_cache_hit"
+                ],
+                "batch_count": batch_workflow["batch_count"],
+                "batch_cache_hits": batch_workflow["batch_cache_hits"],
+                "batch_receipts": batch_workflow["batch_receipts"],
+                "fallback_batch_count": batch_workflow[
+                    "fallback_batch_count"
+                ],
+                "fallback_part_cache_hits": batch_workflow[
+                    "fallback_part_cache_hits"
+                ],
+                "fallback_part_receipts": batch_workflow[
+                    "fallback_part_receipts"
+                ],
+                "fallback_reason": batch_workflow["fallback_reason"],
                 "cache_hit": False,
                 "cue_count": len(english_cues),
                 "english_sha256": english_sha256,
                 "english_caption_source": english_caption_source,
+                "excluded_source_cue_count": len(excluded_source_cues),
+                "excluded_source_cues": [
+                    {
+                        "id": cue.index,
+                        "text": cue.text,
+                        "reason": "non_speech_event",
+                    }
+                    for cue in excluded_source_cues
+                ],
                 "generated": True,
                 "source": (
                     "minimax_full_context_from_english_official_comparison"
@@ -4302,7 +5055,11 @@ class TransferService:
                 "official_chinese_subtitle": (
                     str(official_zh_path) if official_zh_path else None
                 ),
-                "raw_completion": str(raw_path),
+                "raw_completion": (
+                    str(legacy_raw_path)
+                    if legacy_raw_path.is_file()
+                    else None
+                ),
                 "translated_subtitle": str(translated_srt),
                 "translated_srt_sha256": translated_srt_sha256,
                 "comparison": (
@@ -4314,8 +5071,22 @@ class TransferService:
                 encoding="utf-8",
             )
             self.store.save_artifact(
-                candidate_id, "english_official_subtitle", english_path
+                candidate_id,
+                "english_official_subtitle",
+                raw_english_path,
             )
+            if english_path != raw_english_path:
+                self.store.save_artifact(
+                    candidate_id,
+                    "english_in_media_subtitle",
+                    english_path,
+                    {
+                        "excluded_source_cue_count": len(
+                            excluded_source_cues
+                        ),
+                        "exclusion_policy": "explicit_non_speech_events",
+                    },
+                )
             self.store.save_artifact(
                 candidate_id, "minimax_contextual_subtitle", translated_srt
             )
@@ -4347,7 +5118,12 @@ class TransferService:
             raw_content = self.minimax.last_completion_content
             raw_path = None
             if raw_content:
-                raw_path = workdir / "minimax_raw_completion.txt"
+                raw_path = (
+                    workdir
+                    / "semantic_batches"
+                    / "last_failed_completion.txt"
+                )
+                raw_path.parent.mkdir(parents=True, exist_ok=True)
                 raw_path.write_text(raw_content, encoding="utf-8")
             self.store.add_receipt(
                 candidate_id,
@@ -4361,6 +5137,538 @@ class TransferService:
                 started,
             )
             raise
+
+    def _translate_subtitles_in_semantic_batches(
+        self,
+        prompt_cues: list[dict[str, Any]],
+        *,
+        target_locale: str,
+        workdir: Path,
+        input_hash: str,
+        legacy_raw_path: Path,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        expected_ids = [int(cue["id"]) for cue in prompt_cues]
+        batch_dir = workdir / "semantic_batches"
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        fallback_reason = None
+        if legacy_raw_path.is_file():
+            try:
+                legacy_raw = legacy_raw_path.read_text(encoding="utf-8")
+            except OSError:
+                legacy_raw = ""
+            if is_truncated_translation_response(legacy_raw, expected_ids):
+                fallback_reason = (
+                    "legacy_whole_response_truncated_missing_tail"
+                )
+
+        plan_path = batch_dir / "global_plan.json"
+        plan_cache_hit = False
+        plan_generation_calls = 0
+        global_plan = None
+        if plan_path.is_file():
+            try:
+                stored_plan = json.loads(
+                    plan_path.read_text(encoding="utf-8")
+                )
+                if (
+                    stored_plan.get("ok") is True
+                    and stored_plan.get("protocol")
+                    == FULL_CONTEXT_SUBTITLE_PROTOCOL
+                    and stored_plan.get("input_hash") == input_hash
+                    and stored_plan.get("model")
+                    == self.settings.minimax_model
+                ):
+                    global_plan = validate_global_plan(
+                        stored_plan.get("plan"),
+                        expected_ids,
+                        require_semantic_sentences=True,
+                    )
+                    plan_cache_hit = True
+                    plan_generation_calls = int(
+                        stored_plan.get("generation_calls") or 0
+                    )
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                global_plan = None
+        generation_calls_this_run = 0
+        if global_plan is None:
+            self.minimax.last_translation_generation_calls = 0
+            global_plan = self.minimax.plan_subtitle_translation(
+                prompt_cues,
+                target_locale=target_locale,
+            )
+            global_plan = validate_global_plan(
+                global_plan,
+                expected_ids,
+                require_semantic_sentences=True,
+            )
+            plan_generation_calls = int(
+                self.minimax.last_translation_generation_calls
+            )
+            generation_calls_this_run += plan_generation_calls
+            write_json_atomic(
+                plan_path,
+                {
+                    "ok": True,
+                    "protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
+                    "model": self.settings.minimax_model,
+                    "input_hash": input_hash,
+                    "cue_count": len(expected_ids),
+                    "generation_calls": plan_generation_calls,
+                    "plan": global_plan,
+                },
+            )
+
+        batches = build_semantic_batches(prompt_cues, global_plan)
+        translated_by_id: dict[int, dict[str, Any]] = {}
+        batch_cache_hits = 0
+        batch_receipts: list[str] = []
+        fallback_batch_count = 0
+        fallback_part_cache_hits = 0
+        fallback_part_receipts: list[str] = []
+        cumulative_generation_calls = plan_generation_calls
+        for batch in batches:
+            batch_index = int(batch["index"])
+            core_cues = [dict(cue) for cue in batch["core_cues"]]
+            context_before = []
+            for cue in batch["context_before"]:
+                contextual = dict(cue)
+                previous_translation = translated_by_id.get(
+                    int(contextual["id"])
+                )
+                if previous_translation is not None:
+                    contextual["translated_text"] = previous_translation[
+                        "text"
+                    ]
+                context_before.append(contextual)
+            context_after = [
+                dict(cue) for cue in batch["context_after"]
+            ]
+            core_ids = [int(cue["id"]) for cue in core_cues]
+            batch_input_hash = self._hash(
+                {
+                    "protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
+                    "model": self.settings.minimax_model,
+                    "target_locale": target_locale,
+                    "context_before": context_before,
+                    "core_cues": core_cues,
+                    "context_after": context_after,
+                }
+            )
+            legacy_batch_input_hash = self._hash(
+                {
+                    "protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
+                    "model": self.settings.minimax_model,
+                    "target_locale": target_locale,
+                    "global_plan": global_plan,
+                    "context_before": context_before,
+                    "core_cues": core_cues,
+                    "context_after": context_after,
+                }
+            )
+            batch_path = batch_dir / f"batch-{batch_index:03d}.json"
+            batch_receipts.append(str(batch_path))
+            cached_translations = None
+            cached_fallback_receipts: list[str] = []
+            previous_generation_calls = 0
+            if batch_path.is_file():
+                try:
+                    stored_batch = json.loads(
+                        batch_path.read_text(encoding="utf-8")
+                    )
+                    if (
+                        stored_batch.get("protocol")
+                        == FULL_CONTEXT_SUBTITLE_PROTOCOL
+                        and (
+                            stored_batch.get("input_hash")
+                            in {
+                                batch_input_hash,
+                                legacy_batch_input_hash,
+                            }
+                            or stored_batch.get("local_input_hash")
+                            == batch_input_hash
+                        )
+                        and stored_batch.get("expected_ids") == core_ids
+                    ):
+                        previous_generation_calls = int(
+                            stored_batch.get("generation_calls_total") or 0
+                        )
+                        if stored_batch.get("ok") is True:
+                            cached_translations = (
+                                self.minimax.parse_subtitle_translations(
+                                    json.dumps(
+                                        {
+                                            "translations": stored_batch.get(
+                                                "translations"
+                                            )
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                    core_ids,
+                                )
+                            )
+                            if adjacent_translation_overlap_violations(
+                                core_cues,
+                                cached_translations,
+                            ):
+                                cached_translations = None
+                            if (
+                                stored_batch.get("local_input_hash")
+                                != batch_input_hash
+                            ):
+                                stored_batch["local_input_hash"] = (
+                                    batch_input_hash
+                                )
+                                stored_batch["global_plan_hash"] = self._hash(
+                                    global_plan
+                                )
+                                write_json_atomic(
+                                    batch_path,
+                                    stored_batch,
+                                )
+                        if (
+                            cached_translations is not None
+                            and stored_batch.get("fallback_mode")
+                        ):
+                            cached_fallback_receipts = [
+                                str(path)
+                                for path in stored_batch.get(
+                                    "fallback_part_receipts", []
+                                )
+                            ]
+                except (
+                    OSError,
+                    TypeError,
+                    ValueError,
+                    json.JSONDecodeError,
+                    RuntimeError,
+                ):
+                    cached_translations = None
+            if cached_translations is not None:
+                translations = cached_translations
+                batch_cache_hits += 1
+                if cached_fallback_receipts:
+                    fallback_batch_count += 1
+                    fallback_part_cache_hits += len(
+                        cached_fallback_receipts
+                    )
+                    fallback_part_receipts.extend(
+                        cached_fallback_receipts
+                    )
+                cumulative_generation_calls += previous_generation_calls
+            else:
+                self.minimax.last_translation_generation_calls = 0
+                try:
+                    translations = self.minimax.translate_subtitle_batch(
+                        core_cues,
+                        context_before=context_before,
+                        context_after=context_after,
+                        global_plan=global_plan,
+                        target_locale=target_locale,
+                    )
+                    translations = (
+                        self.minimax.parse_subtitle_translations(
+                            json.dumps(
+                                {"translations": translations},
+                                ensure_ascii=False,
+                            ),
+                            core_ids,
+                        )
+                    )
+                except MiniMaxBatchLengthError as exc:
+                    calls = int(
+                        self.minimax.last_translation_generation_calls
+                    )
+                    generation_calls_this_run += calls
+                    fallback_batch_count += 1
+                    (
+                        translations,
+                        fallback_calls_this_run,
+                        fallback_calls_total,
+                        part_receipts,
+                        part_cache_hits,
+                    ) = self._translate_failed_subtitle_batch(
+                        prompt_cues,
+                        core_cues=core_cues,
+                        translated_by_id=translated_by_id,
+                        global_plan=global_plan,
+                        target_locale=target_locale,
+                        batch_dir=batch_dir,
+                        batch_index=batch_index,
+                        parent_input_hash=batch_input_hash,
+                    )
+                    generation_calls_this_run += fallback_calls_this_run
+                    fallback_part_cache_hits += part_cache_hits
+                    fallback_part_receipts.extend(part_receipts)
+                    total_calls = (
+                        previous_generation_calls
+                        + calls
+                        + fallback_calls_total
+                    )
+                    cumulative_generation_calls += total_calls
+                    write_json_atomic(
+                        batch_path,
+                        {
+                            "ok": True,
+                            "protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
+                            "model": self.settings.minimax_model,
+                            "input_hash": batch_input_hash,
+                            "local_input_hash": batch_input_hash,
+                            "global_plan_hash": self._hash(global_plan),
+                            "expected_ids": core_ids,
+                            "fallback_mode": "semantic_parts_after_16k_length",
+                            "fallback_trigger": str(exc),
+                            "fallback_part_receipts": part_receipts,
+                            "generation_calls_total": total_calls,
+                            "translations": translations,
+                        },
+                    )
+                except Exception as exc:
+                    calls = int(
+                        self.minimax.last_translation_generation_calls
+                    )
+                    write_json_atomic(
+                        batch_path,
+                        {
+                            "ok": False,
+                            "protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
+                            "model": self.settings.minimax_model,
+                            "input_hash": batch_input_hash,
+                            "expected_ids": core_ids,
+                            "generation_calls_total": (
+                                previous_generation_calls + calls
+                            ),
+                            "error": str(exc),
+                        },
+                    )
+                    raise
+                calls = int(
+                    self.minimax.last_translation_generation_calls
+                )
+                generation_calls_this_run += calls
+                total_calls = previous_generation_calls + calls
+                cumulative_generation_calls += total_calls
+                write_json_atomic(
+                    batch_path,
+                    {
+                        "ok": True,
+                        "protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
+                        "model": self.settings.minimax_model,
+                        "input_hash": batch_input_hash,
+                        "local_input_hash": batch_input_hash,
+                        "global_plan_hash": self._hash(global_plan),
+                        "expected_ids": core_ids,
+                        "context_before_ids": [
+                            int(cue["id"]) for cue in context_before
+                        ],
+                        "context_after_ids": [
+                            int(cue["id"]) for cue in context_after
+                        ],
+                        "generation_calls_total": total_calls,
+                        "translations": translations,
+                    },
+                )
+            for translation in translations:
+                cue_id = int(translation["id"])
+                if cue_id in translated_by_id:
+                    raise ValueError(
+                        "semantic subtitle batches returned duplicate cue ids"
+                    )
+                translated_by_id[cue_id] = translation
+
+        if set(translated_by_id) != set(expected_ids):
+            missing = sorted(set(expected_ids) - set(translated_by_id))
+            extra = sorted(set(translated_by_id) - set(expected_ids))
+            raise ValueError(
+                "semantic subtitle batch merge did not preserve source ids "
+                f"(missing={missing}, extra={extra})"
+            )
+        translations = [translated_by_id[cue_id] for cue_id in expected_ids]
+        if len(translations) != len(expected_ids):
+            raise ValueError(
+                "semantic subtitle batch merge did not preserve cue count"
+            )
+        return translations, {
+            "global_plan": str(plan_path),
+            "global_plan_cache_hit": plan_cache_hit,
+            "batch_count": len(batches),
+            "batch_cache_hits": batch_cache_hits,
+            "batch_receipts": batch_receipts,
+            "fallback_batch_count": fallback_batch_count,
+            "fallback_part_cache_hits": fallback_part_cache_hits,
+            "fallback_part_receipts": fallback_part_receipts,
+            "fallback_reason": fallback_reason,
+            "generation_calls": cumulative_generation_calls,
+            "generation_calls_this_run": generation_calls_this_run,
+        }
+
+    def _translate_failed_subtitle_batch(
+        self,
+        prompt_cues: list[dict[str, Any]],
+        *,
+        core_cues: list[dict[str, Any]],
+        translated_by_id: dict[int, dict[str, Any]],
+        global_plan: dict[str, Any],
+        target_locale: str,
+        batch_dir: Path,
+        batch_index: int,
+        parent_input_hash: str,
+    ) -> tuple[list[dict[str, Any]], int, int, list[str], int]:
+        """Translate smaller persisted parts only after a 16K length failure."""
+        parts = split_failed_batch_at_cue_boundaries(core_cues)
+        position_by_id = {
+            int(cue["id"]): position
+            for position, cue in enumerate(prompt_cues)
+        }
+        translated_parts: list[dict[str, Any]] = []
+        calls_this_run = 0
+        calls_total = 0
+        cache_hits = 0
+        receipts: list[str] = []
+        fallback_dir = (
+            batch_dir / f"batch-{batch_index:03d}-fallback"
+        )
+        for part_index, part_cues in enumerate(parts, start=1):
+            part_ids = [int(cue["id"]) for cue in part_cues]
+            start = position_by_id[part_ids[0]]
+            end = position_by_id[part_ids[-1]]
+            context_before = []
+            for cue in prompt_cues[max(0, start - 3) : start]:
+                contextual = dict(cue)
+                prior = translated_by_id.get(int(contextual["id"]))
+                if prior is None:
+                    prior = next(
+                        (
+                            item
+                            for item in translated_parts
+                            if int(item["id"]) == int(contextual["id"])
+                        ),
+                        None,
+                    )
+                if prior is not None:
+                    contextual["translated_text"] = prior["text"]
+                context_before.append(contextual)
+            context_after = [
+                dict(cue)
+                for cue in prompt_cues[end + 1 : end + 4]
+            ]
+            part_input_hash = self._hash(
+                {
+                    "protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
+                    "fallback": "after_16k_length",
+                    "parent_input_hash": parent_input_hash,
+                    "model": self.settings.minimax_model,
+                    "target_locale": target_locale,
+                    "global_plan": global_plan,
+                    "context_before": context_before,
+                    "core_cues": part_cues,
+                    "context_after": context_after,
+                }
+            )
+            part_path = fallback_dir / f"part-{part_index:03d}.json"
+            receipts.append(str(part_path))
+            cached = None
+            previous_calls = 0
+            if part_path.is_file():
+                try:
+                    stored = json.loads(part_path.read_text(encoding="utf-8"))
+                    if (
+                        stored.get("protocol")
+                        == FULL_CONTEXT_SUBTITLE_PROTOCOL
+                        and stored.get("input_hash") == part_input_hash
+                        and stored.get("expected_ids") == part_ids
+                    ):
+                        previous_calls = int(
+                            stored.get("generation_calls_total") or 0
+                        )
+                        if stored.get("ok") is True:
+                            cached = self.minimax.parse_subtitle_translations(
+                                json.dumps(
+                                    {
+                                        "translations": stored.get(
+                                            "translations"
+                                        )
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                                part_ids,
+                            )
+                except (
+                    OSError,
+                    TypeError,
+                    ValueError,
+                    json.JSONDecodeError,
+                    RuntimeError,
+                ):
+                    cached = None
+            if cached is not None:
+                translations = cached
+                cache_hits += 1
+                calls_total += previous_calls
+            else:
+                self.minimax.last_translation_generation_calls = 0
+                try:
+                    translations = self.minimax.translate_subtitle_batch(
+                        part_cues,
+                        context_before=context_before,
+                        context_after=context_after,
+                        global_plan=global_plan,
+                        target_locale=target_locale,
+                    )
+                    translations = self.minimax.parse_subtitle_translations(
+                        json.dumps(
+                            {"translations": translations},
+                            ensure_ascii=False,
+                        ),
+                        part_ids,
+                    )
+                except Exception as exc:
+                    calls = int(
+                        self.minimax.last_translation_generation_calls
+                    )
+                    write_json_atomic(
+                        part_path,
+                        {
+                            "ok": False,
+                            "protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
+                            "input_hash": part_input_hash,
+                            "expected_ids": part_ids,
+                            "generation_calls_total": previous_calls + calls,
+                            "error": str(exc),
+                        },
+                    )
+                    raise
+                calls = int(self.minimax.last_translation_generation_calls)
+                calls_this_run += calls
+                total = previous_calls + calls
+                calls_total += total
+                write_json_atomic(
+                    part_path,
+                    {
+                        "ok": True,
+                        "protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
+                        "model": self.settings.minimax_model,
+                        "input_hash": part_input_hash,
+                        "expected_ids": part_ids,
+                        "generation_calls_total": total,
+                        "translations": translations,
+                    },
+                )
+            translated_parts.extend(translations)
+        expected_ids = [int(cue["id"]) for cue in core_cues]
+        validated = self.minimax.parse_subtitle_translations(
+            json.dumps(
+                {"translations": translated_parts},
+                ensure_ascii=False,
+            ),
+            expected_ids,
+        )
+        return (
+            validated,
+            calls_this_run,
+            calls_total,
+            receipts,
+            cache_hits,
+        )
 
     def _cached_subtitle_receipt(
         self,
@@ -4403,6 +5711,17 @@ class TransferService:
         ):
             return None
         if len(translated_cues) != len(english_cues):
+            return None
+        if adjacent_translation_overlap_violations(
+            [
+                {"id": cue.index, "text": cue.text}
+                for cue in english_cues
+            ],
+            [
+                {"id": cue.index, "text": cue.text}
+                for cue in translated_cues
+            ],
+        ):
             return None
         for source, translated in zip(english_cues, translated_cues, strict=True):
             if (
@@ -4452,10 +5771,7 @@ class TransferService:
                             "successful quality-gate receipt"
                         )
         description = Path(artifacts["description"]).read_text(encoding="utf-8")
-        intelligence = candidate.get("metadata", {}).get("intelligence", {})
-        publish_title = format_bilibili_title(
-            str(intelligence.get("chinese_title") or candidate["title"])
-        )
+        publish_title = format_bilibili_title(str(candidate["title"]))
         started = utc_now()
         bvid = ""
         try:
@@ -4644,28 +5960,6 @@ class TransferService:
             raise PermissionError(
                 "candidate must pass authorization and the configured approval gate"
             )
-
-    def _require_preproduction_artifacts(
-        self, candidate_id: str
-    ) -> dict[str, str]:
-        artifacts = self.store.artifacts(candidate_id)
-        required = ("cover", "description")
-        missing = [
-            kind
-            for kind in required
-            if kind not in artifacts or not Path(artifacts[kind]).is_file()
-        ]
-        if missing:
-            raise FileNotFoundError(
-                "missing preproduction artifacts: " + ", ".join(missing)
-            )
-        if Path(artifacts["cover"]).stat().st_size == 0:
-            raise ValueError("preproduction cover is empty")
-        if not Path(artifacts["description"]).read_text(
-            encoding="utf-8"
-        ).strip():
-            raise ValueError("preproduction description is empty")
-        return artifacts
 
     def _require_unattended_dedupe(self, candidate_id: str) -> dict[str, Any]:
         checks = self.store.list_dedupe_checks("candidate", candidate_id)

@@ -8,8 +8,6 @@ from typing import Any, Mapping, Protocol, runtime_checkable
 class Capability(StrEnum):
     CONTENT_SOURCE = "content_source"
     DUPLICATE_DETECTOR = "duplicate_detector"
-    CANDIDATE_SCORER = "candidate_scorer"
-    EDITORIAL_REVIEWER = "editorial_reviewer"
     CONTENT_INTELLIGENCE = "content_intelligence"
     COVER_PRODUCER = "cover_producer"
     VIDEO_LOCALIZATION = "video_localization"

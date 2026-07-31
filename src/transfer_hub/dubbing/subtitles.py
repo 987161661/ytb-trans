@@ -15,14 +15,40 @@ from .contracts import (
 
 
 _NON_SPEECH_EVENT = re.compile(
-    r"^(?:\[[^\]]+\]|【[^】]+】|"
-    r"(?:(?:\[|【)\s*(?:音乐|music|掌声|applause|笑声|laughter)"
-    r"\s*(?:\]|】)\s*)+)$",
+    r"(?:\bmusic\b|\bapplause\b|\blaughter\b|音乐|掌声|笑声)",
     re.IGNORECASE,
+)
+_ENCLOSED_ANNOTATION = re.compile(
+    r"^\s*(?:"
+    r"\([^()\r\n]+\)|（[^（）\r\n]+）|"
+    r"\[[^\[\]\r\n]+\]|【[^【】\r\n]+】"
+    r")\s*$"
 )
 _DISPLAY_SPEAKER_LABEL = re.compile(
     r"^\s*[\w\u3400-\u9fff·]{1,12}[：:]\s*(?=[“\"‘'])"
 )
+_CAPTION_SPEAKER_PREFIX = re.compile(r"^\s*(?:(?:>{2,}|＞{2,})\s*)+")
+
+
+def is_non_speech_caption(text: str) -> bool:
+    """Return whether a whole source cue is an explicit non-dialogue event.
+
+    YouTube captions commonly prefix a new speaker with ``>>`` even when the
+    following cue is only an event annotation (for example ``>> [music]``).
+    The prefix is display syntax, not part of the annotation.  Normalize that
+    syntax before applying the deliberately narrow event taxonomy so ordinary
+    bracketed speech remains translatable.
+    """
+
+    normalized = _CAPTION_SPEAKER_PREFIX.sub("", text).strip()
+    annotation = re.fullmatch(
+        r"(?:\[|【)\s*(?P<label>[^\]】\r\n]+?)\s*(?:\]|】)",
+        normalized,
+    )
+    return bool(
+        annotation
+        and _NON_SPEECH_EVENT.search(annotation.group("label"))
+    )
 
 
 def parse_srt(content: str) -> list[SubtitleCue]:
@@ -169,18 +195,23 @@ def reconcile_spoken_cues(
     cross_cue_non_speech = _cross_cue_non_speech_ids(cues)
     for cue in cues:
         mode = ""
+        nearby_speech = any(
+            turn.end_ms >= cue.start_ms - max_speaker_gap_ms
+            and turn.start_ms <= min(cue.end_ms, video_duration_ms)
+            for turn in analysis.turns
+        )
         if (
             cue.index in cross_cue_non_speech
-            or _NON_SPEECH_EVENT.fullmatch(cue.text.strip())
+            or is_non_speech_caption(cue.text)
         ):
             mode = "non_speech_event"
+        elif (
+            _ENCLOSED_ANNOTATION.fullmatch(cue.text.strip())
+            and not nearby_speech
+        ):
+            mode = "no_local_speech_annotation"
         else:
             available_tail_ms = max(video_duration_ms - cue.start_ms, 0)
-            nearby_speech = any(
-                turn.end_ms >= cue.start_ms - max_speaker_gap_ms
-                and turn.start_ms <= min(cue.end_ms, video_duration_ms)
-                for turn in analysis.turns
-            )
             if (
                 cue.end_ms > video_duration_ms
                 and available_tail_ms < 500
@@ -332,10 +363,14 @@ def subtitle_overlap_count(cues: Sequence[SubtitleCue]) -> int:
     )
 
 
-def format_srt(cues: Sequence[SubtitleCue]) -> str:
+def format_srt(
+    cues: Sequence[SubtitleCue],
+    *,
+    preserve_indices: bool = False,
+) -> str:
     blocks = [
         (
-            f"{index}\n"
+            f"{cue.index if preserve_indices else index}\n"
             f"{format_timestamp(cue.start_ms)} --> {format_timestamp(cue.end_ms)}\n"
             f"{cue.text}"
         )

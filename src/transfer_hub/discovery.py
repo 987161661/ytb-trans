@@ -5,8 +5,6 @@ import re
 import shutil
 import subprocess
 import sys
-import urllib.parse
-import urllib.request
 import uuid
 import time
 from datetime import datetime, timedelta, timezone
@@ -14,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from .models import Candidate, Creator, LicenseStatus
+from .models import Candidate, LicenseStatus
 
 
 def parse_youtube_duration(value: str) -> int:
@@ -34,6 +32,23 @@ def parse_youtube_duration(value: str) -> int:
         + parts["minutes"] * 60
         + parts["seconds"]
     )
+
+
+def ytdlp_published_at(item: dict[str, Any]) -> str:
+    timestamp = item.get("timestamp")
+    if timestamp is not None:
+        try:
+            return datetime.fromtimestamp(
+                float(timestamp), timezone.utc
+            ).isoformat()
+        except (TypeError, ValueError, OSError):
+            pass
+    upload_date = str(item.get("upload_date") or "")
+    if re.fullmatch(r"\d{8}", upload_date):
+        return datetime.strptime(upload_date, "%Y%m%d").replace(
+            tzinfo=timezone.utc
+        ).isoformat()
+    return ""
 
 
 class YouTubeDiscovery:
@@ -363,9 +378,7 @@ class YouTubeDiscovery:
                     creator_name=creator["name"],
                     title=item.get("title", ""),
                     topic=(creator.get("topics") or ["followed"])[0],
-                    published_at=item.get("timestamp")
-                    and datetime.fromtimestamp(item["timestamp"], timezone.utc).isoformat()
-                    or "",
+                    published_at=ytdlp_published_at(item),
                     duration_seconds=int(item.get("duration") or 0),
                     views=int(item.get("view_count") or 0),
                     thumbnail_url=thumbnail,
@@ -422,11 +435,7 @@ class YouTubeDiscovery:
                     creator_name=item.get("channel") or item.get("uploader") or "",
                     title=item.get("title", ""),
                     topic=topic,
-                    published_at=item.get("timestamp")
-                    and datetime.fromtimestamp(
-                        item["timestamp"], timezone.utc
-                    ).isoformat()
-                    or "",
+                    published_at=ytdlp_published_at(item),
                     duration_seconds=int(item.get("duration") or 0),
                     views=int(item.get("view_count") or 0),
                     thumbnail_url=thumbnail,

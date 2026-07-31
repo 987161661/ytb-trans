@@ -6,21 +6,29 @@ import shutil
 import site
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Callable
 
 from ..config import Settings
 from ..dubbing import PROTOCOL
+from ..dubbing.contracts import SubtitleCue
 from ..dubbing.fallback import IndexTTS2Provider
 from ..dubbing.pipeline import DubbingPipelineV2
-from ..dubbing.subtitles import normalize_srt_layout
+from ..dubbing.voxcpm import (
+    VOXCPM_REFERENCE_PROTOCOL,
+    VoxCPMReferencePipeline,
+)
+from ..dubbing.master_script import (
+    load_chinese_master_script,
+    write_chinese_master_script,
+)
+from ..dubbing.subtitles import format_srt, normalize_srt_layout, parse_srt
 from .audio_separator import AudioSeparatorAdapter
 from .minimax_tts import MiniMaxTTSAdapter
 
 
 LocalizationStageCallback = Callable[[str, str, dict[str, Any]], None]
-
-
 class KrillinAIAdapter:
     ORIGIN_VIDEO_FORMAT = (
         "bv*[vcodec^=avc1][ext=mp4]+ba[acodec^=mp4a]/"
@@ -38,7 +46,10 @@ class KrillinAIAdapter:
             primary_provider=self.minimax_tts,
             fallback_provider=self.index_fallback,
         )
+        self.voxcpm_dubbing = VoxCPMReferencePipeline(settings)
         self.audio_separator = AudioSeparatorAdapter(settings)
+        self._origin_video_locks_guard = threading.Lock()
+        self._origin_video_locks: dict[Path, threading.Lock] = {}
 
     def plan(self, source_url: str, workdir: Path) -> list[list[str]]:
         executable = str(self.settings.krillin_executable)
@@ -55,12 +66,25 @@ class KrillinAIAdapter:
             "--caption-source",
             "any",
         ]
-        if self._uses_dubbing_v2:
+        if self._uses_voxcpm:
+            tts = [
+                "voxcpm-reference-dubbing",
+                "run",
+                "--protocol",
+                VOXCPM_REFERENCE_PROTOCOL,
+                "--input-srt",
+                str(workdir / "target_language_srt.srt"),
+                "--source-speech",
+                str(workdir / "audio_separation" / "speech_removed.wav"),
+                "--output-subtitle",
+                str(workdir / "dubbing_subtitle.srt"),
+            ]
+        elif self._uses_dubbing_v2:
             tts = [
                 "dubbing-v2",
                 "run",
                 "--protocol",
-                PROTOCOL,
+                self.active_tts_protocol,
                 "--primary-provider",
                 self.settings.dubbing_primary_provider,
                 "--fallback-provider",
@@ -199,15 +223,27 @@ class KrillinAIAdapter:
                             "dubbing V2 requires the locally isolated source "
                             f"speech track: {source_speech}"
                         )
-                    response = self.dubbing_v2.run(
-                        workdir / "target_language_srt.srt",
-                        workdir / "origin_video.mp4",
-                        source_speech,
-                        workdir,
-                        background_audio=prepared_background,
-                        creator_id=creator_id or source_url,
-                        stage_callback=report_stage,
-                    )
+                    if self._uses_voxcpm:
+                        response = self.voxcpm_dubbing.run(
+                            workdir / "target_language_srt.srt",
+                            self._source_subtitle_path(workdir),
+                            workdir / "origin_video.mp4",
+                            source_speech,
+                            workdir,
+                            background_audio=prepared_background,
+                            creator_id=creator_id or source_url,
+                            stage_callback=report_stage,
+                        )
+                    else:
+                        response = self.dubbing_v2.run(
+                            workdir / "target_language_srt.srt",
+                            workdir / "origin_video.mp4",
+                            source_speech,
+                            workdir,
+                            background_audio=prepared_background,
+                            creator_id=creator_id or source_url,
+                            stage_callback=report_stage,
+                        )
                 except Exception as exc:
                     if active_stage and stage_callback:
                         stage_callback(
@@ -266,23 +302,6 @@ class KrillinAIAdapter:
             "artifacts": self._collect_artifacts(workdir, manifest),
         }
 
-    def resolve_native_localization(
-        self,
-        source_url: str,
-        *,
-        override: dict[str, Any] | None = None,
-        probe: bool = True,
-    ) -> dict[str, Any] | None:
-        verified = self._validated_native_localization(override)
-        if verified:
-            return verified
-        if not probe:
-            return None
-        try:
-            return self.probe_native_localization(source_url)
-        except (FileNotFoundError, RuntimeError, subprocess.SubprocessError):
-            return None
-
     def resolve_localization_route(
         self,
         source_url: str,
@@ -307,7 +326,7 @@ class KrillinAIAdapter:
             result = subprocess.run(
                 [
                     yt_dlp,
-                    *self._native_youtube_args(),
+                    *self._youtube_args(),
                     "--skip-download",
                     "--dump-single-json",
                     source_url,
@@ -337,7 +356,7 @@ class KrillinAIAdapter:
         result = subprocess.run(
             [
                 yt_dlp,
-                *self._native_youtube_args(),
+                *self._youtube_args(),
                 "--skip-download",
                 "--dump-single-json",
                 source_url,
@@ -391,7 +410,7 @@ class KrillinAIAdapter:
         )
         video_command = [
             yt_dlp,
-            *self._native_youtube_args(),
+            *self._youtube_args(),
             "-f",
             f"{video_format}+{audio_format}",
             "--merge-output-format",
@@ -404,7 +423,7 @@ class KrillinAIAdapter:
         if prepared_subtitle is None:
             subtitle_command = [
                 yt_dlp,
-                *self._native_youtube_args(),
+                *self._youtube_args(),
                 "--sleep-subtitles",
                 "5",
                 "--retries",
@@ -816,7 +835,7 @@ class KrillinAIAdapter:
         result = subprocess.run(
             [
                 yt_dlp,
-                *self._native_youtube_args(),
+                *self._youtube_args(),
                 "-f",
                 f"{video_format}+{audio_format}",
                 "--merge-output-format",
@@ -874,10 +893,56 @@ class KrillinAIAdapter:
         workdir.mkdir(parents=True, exist_ok=True)
         target_srt = workdir / "target_language_srt.srt"
         bilingual_srt = workdir / "bilingual_srt.srt"
-        if prepared_subtitle.resolve() != target_srt.resolve():
-            shutil.copyfile(prepared_subtitle, target_srt)
-        shutil.copyfile(target_srt, bilingual_srt)
         origin_video = self._download_origin_video(source_url, workdir)
+        prepared_cues = parse_srt(
+            prepared_subtitle.read_text(encoding="utf-8-sig")
+        )
+        all_prepared_ids = [cue.index for cue in prepared_cues]
+        semantic_sentences = None
+        if self._uses_voxcpm:
+            media_duration_ms = (
+                self.voxcpm_dubbing.assembler.video_duration_ms(
+                    origin_video
+                )
+            )
+            comparison = workdir.parent / "subtitle-comparison"
+            source_path = self._source_subtitle_path(workdir)
+            source_cues = parse_srt(
+                source_path.read_text(encoding="utf-8-sig")
+            )
+            in_media_source = self._trim_cues_to_media_semantic_boundary(
+                source_cues,
+                media_duration_ms,
+            )
+            eligible_ids = {cue.index for cue in in_media_source}
+            prepared_cues = [
+                cue for cue in prepared_cues if cue.index in eligible_ids
+            ]
+            prepared_ids = {cue.index for cue in prepared_cues}
+            in_media_source = [
+                cue for cue in in_media_source if cue.index in prepared_ids
+            ]
+            semantic_sentences = self._load_semantic_sentence_map(
+                comparison,
+                all_prepared_ids,
+                prepared_ids,
+            )
+            (comparison / "english_in_media.en.srt").write_text(
+                format_srt(in_media_source, preserve_indices=True),
+                encoding="utf-8",
+            )
+        master_script = workdir / "chinese_master_script.json"
+        write_chinese_master_script(
+            prepared_cues,
+            master_script,
+            semantic_sentences=semantic_sentences,
+        )
+        frozen_cues = load_chinese_master_script(master_script)
+        target_srt.write_text(
+            format_srt(frozen_cues, preserve_indices=True),
+            encoding="utf-8",
+        )
+        shutil.copyfile(target_srt, bilingual_srt)
         return {
             "ok": True,
             "stage": "subtitle",
@@ -885,6 +950,7 @@ class KrillinAIAdapter:
             "translation_prepared": True,
             "outputs": {
                 "target_srt": str(target_srt),
+                "chinese_master_script": str(master_script),
                 "origin_video": str(origin_video),
             },
         }
@@ -904,6 +970,7 @@ class KrillinAIAdapter:
         result = subprocess.run(
             [
                 yt_dlp,
+                *self._youtube_args(),
                 "--write-subs",
                 "--sub-langs",
                 language,
@@ -962,6 +1029,7 @@ class KrillinAIAdapter:
             result = subprocess.run(
                 [
                     yt_dlp,
+                    *self._youtube_args(),
                     "--write-auto-subs",
                     "--sub-langs",
                     "en",
@@ -993,43 +1061,58 @@ class KrillinAIAdapter:
                 )
             return matches[0], "youtube_auto_en"
 
+    def _origin_video_lock(self, workdir: Path) -> threading.Lock:
+        key = (workdir / "origin_video.mp4").resolve()
+        with self._origin_video_locks_guard:
+            return self._origin_video_locks.setdefault(key, threading.Lock())
+
     def _download_origin_video(self, source_url: str, workdir: Path) -> Path:
         origin_video = workdir / "origin_video.mp4"
         if origin_video.exists():
             return origin_video
-        yt_dlp = self._yt_dlp_executable()
-        if yt_dlp is None:
-            raise FileNotFoundError("yt-dlp is not available")
-        video_result = subprocess.run(
-            [
-                yt_dlp,
-                "-f",
-                self.ORIGIN_VIDEO_FORMAT,
-                "--merge-output-format",
-                "mp4",
-                "-o",
-                str(workdir / "origin_video.%(ext)s"),
-                source_url,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60 * 60,
-            env=self._subprocess_environment(),
-        )
-        if video_result.returncode != 0:
-            raise RuntimeError(
-                f"source video download failed: {video_result.stderr[-1000:]}"
+        with self._origin_video_lock(workdir):
+            # Subtitle preparation and audio separation intentionally run in
+            # parallel, but they consume the same source media. Recheck after
+            # acquiring the candidate-scoped lock so only one yt-dlp process
+            # owns its .part files and every consumer shares the final artifact.
+            if origin_video.exists():
+                return origin_video
+            yt_dlp = self._yt_dlp_executable()
+            if yt_dlp is None:
+                raise FileNotFoundError("yt-dlp is not available")
+            video_result = subprocess.run(
+                [
+                    yt_dlp,
+                    *self._youtube_args(),
+                    "-f",
+                    self.ORIGIN_VIDEO_FORMAT,
+                    "--merge-output-format",
+                    "mp4",
+                    "-o",
+                    str(workdir / "origin_video.%(ext)s"),
+                    source_url,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60 * 60,
+                env=self._subprocess_environment(),
             )
-        downloaded = sorted(
-            workdir.glob("origin_video.*"),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
-        )
-        if not origin_video.exists() and downloaded:
-            downloaded[0].replace(origin_video)
-        if not origin_video.exists():
-            raise FileNotFoundError("video download produced no origin_video.mp4")
-        return origin_video
+            if video_result.returncode != 0:
+                raise RuntimeError(
+                    f"source video download failed: {video_result.stderr[-1000:]}"
+                )
+            downloaded = sorted(
+                workdir.glob("origin_video.*"),
+                key=lambda path: path.stat().st_mtime,
+                reverse=True,
+            )
+            if not origin_video.exists() and downloaded:
+                downloaded[0].replace(origin_video)
+            if not origin_video.exists():
+                raise FileNotFoundError(
+                    "video download produced no origin_video.mp4"
+                )
+            return origin_video
 
     def ensure_origin_video(self, source_url: str, workdir: Path) -> Path:
         return self._download_origin_video(source_url, workdir)
@@ -1057,18 +1140,30 @@ class KrillinAIAdapter:
                 continue
         return None
 
-    def _native_youtube_args(self) -> list[str]:
+    def _youtube_args(self) -> list[str]:
         target_language = self.settings.target_language.replace("_", "-")
         language_parts = target_language.split("-", 1)
         if len(language_parts) == 2 and len(language_parts[1]) == 2:
             target_language = (
                 f"{language_parts[0].lower()}-{language_parts[1].upper()}"
             )
+        node = shutil.which("node")
+        runtime = f"node:{node}" if node else "node"
         return [
             "--js-runtimes",
-            "node",
+            runtime,
             "--remote-components",
             "ejs:github",
+            "--retries",
+            "10",
+            "--fragment-retries",
+            "10",
+            "--extractor-retries",
+            "10",
+            "--retry-sleep",
+            "http:exp=1:20",
+            "--retry-sleep",
+            "extractor:exp=1:20",
             "--http-chunk-size",
             "10M",
             "--extractor-args",
@@ -1080,13 +1175,145 @@ class KrillinAIAdapter:
 
     @property
     def _uses_dubbing_v2(self) -> bool:
-        return self.settings.dubbing_protocol == PROTOCOL
+        return self.settings.dubbing_protocol in {
+            PROTOCOL,
+            VOXCPM_REFERENCE_PROTOCOL,
+        }
+
+    @staticmethod
+    def _load_semantic_sentence_map(
+        comparison: Path,
+        all_cue_ids: list[int],
+        eligible_ids: set[int],
+    ) -> list[dict[str, int]] | None:
+        plan_path = comparison / "semantic_batches" / "global_plan.json"
+        if not plan_path.is_file():
+            return None
+        try:
+            stored = json.loads(plan_path.read_text(encoding="utf-8"))
+            raw = (stored.get("plan") or {}).get("semantic_sentences")
+        except (OSError, json.JSONDecodeError, AttributeError) as exc:
+            raise ValueError(
+                f"cannot read subtitle semantic sentence map: {exc}"
+            ) from exc
+        if not isinstance(raw, list) or not raw:
+            raise ValueError(
+                "subtitle global plan omitted semantic sentence boundaries"
+            )
+        position_by_id = {
+            cue_id: position for position, cue_id in enumerate(all_cue_ids)
+        }
+        clipped: list[dict[str, int]] = []
+        for item in raw:
+            try:
+                start = position_by_id[int(item["start_id"])]
+                end = position_by_id[int(item["end_id"])]
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError(
+                    "subtitle semantic sentence map contains unknown cue ids"
+                ) from exc
+            kept = [
+                cue_id
+                for cue_id in all_cue_ids[start : end + 1]
+                if cue_id in eligible_ids
+            ]
+            if kept:
+                clipped.append(
+                    {"start_id": kept[0], "end_id": kept[-1]}
+                )
+        flattened = [
+            cue_id
+            for item in clipped
+            for cue_id in all_cue_ids[
+                position_by_id[item["start_id"]]
+                : position_by_id[item["end_id"]] + 1
+            ]
+            if cue_id in eligible_ids
+        ]
+        expected = [
+            cue_id for cue_id in all_cue_ids if cue_id in eligible_ids
+        ]
+        if flattened != expected:
+            raise ValueError(
+                "subtitle semantic sentence map does not cover media cues"
+            )
+        return clipped
+
+    def prepare_in_media_source_subtitle(
+        self,
+        source_url: str,
+        comparison_dir: Path,
+        source_path: Path,
+    ) -> Path:
+        if not self._uses_voxcpm:
+            return source_path
+        localization_dir = comparison_dir.parent / "localization"
+        origin_video = self.ensure_origin_video(
+            source_url,
+            localization_dir,
+        )
+        duration_ms = self.voxcpm_dubbing.assembler.video_duration_ms(
+            origin_video
+        )
+        cues = parse_srt(source_path.read_text(encoding="utf-8-sig"))
+        in_media = self._trim_cues_to_media_semantic_boundary(
+            cues,
+            duration_ms,
+        )
+        output = comparison_dir / "english_in_media.en.srt"
+        output.write_text(
+            format_srt(in_media, preserve_indices=True),
+            encoding="utf-8",
+        )
+        return output
+
+    @staticmethod
+    def _trim_cues_to_media_semantic_boundary(
+        cues: list[SubtitleCue],
+        media_duration_ms: int,
+    ) -> list[SubtitleCue]:
+        return [
+            SubtitleCue(
+                index=cue.index,
+                start_ms=cue.start_ms,
+                end_ms=min(cue.end_ms, media_duration_ms),
+                text=cue.text,
+            )
+            for cue in cues
+            if cue.start_ms < media_duration_ms
+        ]
+
+    @property
+    def _uses_voxcpm(self) -> bool:
+        return self.settings.dubbing_protocol == VOXCPM_REFERENCE_PROTOCOL
 
     @property
     def active_tts_protocol(self) -> str:
+        if self._uses_voxcpm:
+            return VOXCPM_REFERENCE_PROTOCOL
         if self._uses_dubbing_v2:
             return PROTOCOL
         return "krillinai-line-mode-v1"
+
+    @staticmethod
+    def _source_subtitle_path(workdir: Path) -> Path:
+        comparison = workdir.parent / "subtitle-comparison"
+        spoken_in_media = comparison / "english_spoken_in_media.en.srt"
+        if spoken_in_media.is_file():
+            return spoken_in_media
+        in_media = comparison / "english_in_media.en.srt"
+        if in_media.is_file():
+            return in_media
+        preferred = comparison / "english_official.en.srt"
+        if preferred.is_file():
+            return preferred
+        candidates = sorted(comparison.glob("english*.srt"))
+        if candidates:
+            return candidates[0]
+        raise FileNotFoundError(
+            "VoxCPM requires a source-language subtitle with matching cue IDs "
+            f"under {comparison}"
+        )
 
     @staticmethod
     def _response(result: subprocess.CompletedProcess[str]) -> dict[str, Any]:
@@ -1113,8 +1340,11 @@ class KrillinAIAdapter:
             "source_content_plan": "source_content_plan.json",
             "speaker_cast": "speaker_cast.json",
             "dubbing_script": "dubbing_script.json",
+            "chinese_master_script": "chinese_master_script.json",
             "spoken_text_plan": "spoken_text_plan.json",
             "dubbing_validation": "dubbing_validation.json",
+            "voxcpm_sentence_plan": "voxcpm_sentence_plan.json",
+            "voxcpm_validation": "voxcpm_validation.json",
             "dubbing_subtitle": "dubbing_subtitle.srt",
             "dubbing_run_receipt": "dubbing_run_receipt.json",
             "audio_separation_receipt": (
@@ -1131,6 +1361,15 @@ class KrillinAIAdapter:
                 artifacts[kind] = filename
         if "final_video" not in artifacts and "dubbed_video" in artifacts:
             artifacts["final_video"] = artifacts["dubbed_video"]
+        if "voxcpm_sentence_plan" in artifacts:
+            for obsolete_kind in (
+                "source_audio_analysis",
+                "source_content_plan",
+                "speaker_cast",
+                "dubbing_script",
+                "dubbing_validation",
+            ):
+                artifacts.pop(obsolete_kind, None)
         for receipt_name in (
             "dubbing_run_receipt.json",
             "minimax_tts_receipt.json",

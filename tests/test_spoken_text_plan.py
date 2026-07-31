@@ -12,20 +12,12 @@ from transfer_hub.dubbing.contracts import (
     DubbingUtterance,
 )
 from transfer_hub.dubbing.spoken_text import (
+    MASTER_SCRIPT_SPOKEN_TEXT_PROTOCOL,
+    IdentitySpokenTextPlanner,
     MiniMaxSpeechEquivalenceReviewer,
     MiniMaxSpokenTextPlanner,
     SPOKEN_TEXT_PROTOCOL,
 )
-
-
-@pytest.fixture(autouse=True)
-def _english_source_semantic_evidence(tmp_path: Path) -> None:
-    comparison = tmp_path.parent / "subtitle-comparison"
-    comparison.mkdir(exist_ok=True)
-    (comparison / "english_official.en.srt").write_text(
-        "1\n00:00:00,000 --> 00:00:02,000\nCanonical English source.\n",
-        encoding="utf-8",
-    )
 
 
 class FakeMiniMax:
@@ -77,13 +69,38 @@ def _utterance(item_id: str, text: str) -> DubbingUtterance:
     )
 
 
+def test_identity_planner_freezes_master_text_without_model_rewrite(
+    tmp_path: Path,
+) -> None:
+    script = DubbingScript(
+        protocol="speaker-aware-elastic-dubbing-v2",
+        quality_gate_version="speech-integrity-gate-v2.3",
+        semantic_segmentation_version=SEMANTIC_SEGMENTATION_VERSION,
+        source_text_sha256="source",
+        source_cue_count=1,
+        speaker_limit=4,
+        utterances=(_utterance("utt-00001", "唯一中文母稿。"),),
+    )
+
+    planned = IdentitySpokenTextPlanner().plan(script, tmp_path)
+    receipt = json.loads(
+        (tmp_path / "spoken_text_plan.json").read_text(encoding="utf-8")
+    )
+
+    assert planned == script
+    assert receipt["protocol"] == MASTER_SCRIPT_SPOKEN_TEXT_PROTOCOL
+    assert receipt["semantic_rewrite"] is False
+    assert receipt["model_calls"] == 0
+    assert receipt["source_text_hash"] == receipt["output_text_hash"]
+
+
 @pytest.mark.parametrize(
-    ("script_changes", "utterance_changes"),
+    ("script_changes", "utterance_changes", "expected_calls"),
     [
-        ({"protocol": "speaker-aware-elastic-dubbing-v3"}, {}),
-        ({}, {"input_hash": "resegmented-input"}),
-        ({}, {"cue_ids": (7, 8)}),
-        ({}, {"speaker_id": "speaker_2"}),
+        ({"protocol": "speaker-aware-elastic-dubbing-v3"}, {}, 2),
+        ({}, {"input_hash": "resegmented-input"}, 1),
+        ({}, {"cue_ids": (7, 8)}, 1),
+        ({}, {"speaker_id": "speaker_2"}, 1),
         (
             {},
             {
@@ -92,6 +109,7 @@ def _utterance(item_id: str, text: str) -> DubbingUtterance:
                 "elastic_start_ms": 1000,
                 "elastic_end_ms": 2000,
             },
+            1,
         ),
     ],
     ids=(
@@ -106,6 +124,7 @@ def test_spoken_text_cache_is_invalidated_by_frozen_script_semantics(
     tmp_path: Path,
     script_changes: dict,
     utterance_changes: dict,
+    expected_calls: int,
 ) -> None:
     minimax = FakeMiniMax()
     planner = MiniMaxSpokenTextPlanner(minimax)  # type: ignore[arg-type]
@@ -138,7 +157,7 @@ def test_spoken_text_cache_is_invalidated_by_frozen_script_semantics(
         (tmp_path / "spoken_text_plan.json").read_text(encoding="utf-8")
     )
 
-    assert minimax.calls == 4
+    assert minimax.calls == expected_calls
     assert second_receipt["input_hash"] != first_receipt["input_hash"]
 
 
@@ -161,12 +180,12 @@ def test_minimax_decides_spoken_text_and_preserves_subtitle(tmp_path: Path) -> N
     planned = planner.plan(script, tmp_path)
     cached = planner.plan(script, tmp_path)
 
-    assert minimax.calls == 2
+    assert minimax.calls == 1
     assert planned.utterances[0].spoken_text == (
         "比如，x 的立方减三 x 等于零。"
     )
     assert planned.utterances[0].subtitle_text == (
-        "比如，x 的立方减三 x 等于零。"
+        "比如 x³-3x=0。"
     )
     assert planned.utterances[0].input_hash != script.utterances[0].input_hash
     assert cached == planned
@@ -176,15 +195,97 @@ def test_minimax_decides_spoken_text_and_preserves_subtitle(tmp_path: Path) -> N
     assert receipt["protocol"] == SPOKEN_TEXT_PROTOCOL
     assert receipt["model_decision"] is True
     assert receipt["reviewed_by_model"] is True
+    assert receipt["semantic_rewrite"] is False
+    assert receipt["pronunciation_only"] is True
+    assert receipt["single_model_pass"] is True
+    assert receipt["semantic_conservation_attested"] is True
     draft_prompt = json.loads(minimax.requests[0]["prompt"])
-    review_prompt = json.loads(minimax.requests[1]["prompt"])
     assert draft_prompt["utterances"][0]["target_duration_ms"] == 1000
     assert "timing_objective" in draft_prompt
-    assert review_prompt["pairs"][0]["target_duration_ms"] == 1000
-    assert "timing_review" in review_prompt
+    assert "character by character" in draft_prompt[
+        "semantic_fidelity_contract"
+    ]
 
 
-def test_canonical_script_moves_boundaries_to_complete_sentences() -> None:
+def test_spoken_text_batches_resume_after_only_the_failed_batch(
+    tmp_path: Path,
+) -> None:
+    class FailingSecondBatchMiniMax:
+        model = "MiniMax-M3"
+        timeout_seconds = 60
+
+        def __init__(self) -> None:
+            self.calls = 0
+            self.failed_once = False
+            self.requests: list[dict] = []
+
+        def generate_json_candidate(self, **kwargs):
+            self.calls += 1
+            prompt = json.loads(kwargs["prompt"])
+            self.requests.append(prompt)
+            values = prompt.get("utterances") or prompt.get("pairs")
+            if (
+                "utterances" in prompt
+                and values[0]["id"] == "utt-00033"
+                and not self.failed_once
+            ):
+                self.failed_once = True
+                raise RuntimeError("truncated batch")
+            payload = {
+                "utterances": [
+                    {
+                        "id": item["id"],
+                        "spoken_text": (
+                            item.get("draft_spoken_text")
+                            or item["subtitle_text"]
+                        ),
+                    }
+                    for item in values
+                ]
+            }
+            return payload, json.dumps(payload, ensure_ascii=False)
+
+    minimax = FailingSecondBatchMiniMax()
+    planner = MiniMaxSpokenTextPlanner(minimax)  # type: ignore[arg-type]
+    script = DubbingScript(
+        protocol="speaker-aware-elastic-dubbing-v2",
+        quality_gate_version="speech-integrity-gate-v2.3",
+        semantic_segmentation_version=SEMANTIC_SEGMENTATION_VERSION,
+        source_text_sha256="source",
+        source_cue_count=65,
+        speaker_limit=4,
+        utterances=tuple(
+            _utterance(f"utt-{index:05d}", f"第{index}句。")
+            for index in range(1, 66)
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="truncated batch"):
+        planner.plan(script, tmp_path)
+
+    checkpoint_dir = tmp_path / "spoken_text_batches"
+    assert (checkpoint_dir / "draft-001.json").is_file()
+    assert not (checkpoint_dir / "draft-002.json").exists()
+
+    planner.plan(script, tmp_path)
+
+    assert minimax.calls == 4
+    receipt = json.loads(
+        (tmp_path / "spoken_text_plan.json").read_text(encoding="utf-8")
+    )
+    assert receipt["utterance_count"] == 65
+    assert receipt["batch_count"] == 3
+    assert receipt["generation_calls"] == 2
+    assert all(
+        len(request.get("utterances") or request.get("pairs")) <= 32
+        for request in minimax.requests
+    )
+    resumed_first_request = minimax.requests[2]
+    assert resumed_first_request["utterances"][0]["id"] == "utt-00033"
+    assert resumed_first_request["context_before"][-1]["id"] == "utt-00032"
+
+
+def test_pronunciation_plan_never_moves_frozen_boundaries() -> None:
     script = DubbingScript(
         protocol="speaker-aware-elastic-dubbing-v2",
         quality_gate_version="speech-integrity-gate-v2.3",
@@ -210,141 +311,48 @@ def test_canonical_script_moves_boundaries_to_complete_sentences() -> None:
         ),
     )
 
-    canonical = MiniMaxSpokenTextPlanner._canonicalize(script)
-    texts = [item.spoken_text for item in canonical.utterances]
-
-    assert len(texts) == 5
-    assert texts[:2] == [
-        "想象一个数列，它让数学家和科学家着迷了数百年。",
-        "这个数列出现在自然、艺术和建筑中。",
+    readings = [
+        {"id": item.utterance_id, "spoken_text": item.spoken_text}
+        for item in script.utterances
     ]
-    assert "".join(texts) == "".join(
-        item.spoken_text for item in script.utterances
-    )
-    assert all(
-        item.spoken_text == item.subtitle_text
-        for item in canonical.utterances
-    )
-    assert not any(text.endswith("自然、") for text in texts)
-    assert not any(text.startswith("艺术和建筑中") for text in texts)
-    assert not any(text.endswith("这就是") for text in texts)
+    planned = MiniMaxSpokenTextPlanner._apply(script, readings)
+
+    assert [item.utterance_id for item in planned.utterances] == [
+        item.utterance_id for item in script.utterances
+    ]
+    assert [item.cue_ids for item in planned.utterances] == [
+        item.cue_ids for item in script.utterances
+    ]
+    assert [item.subtitle_text for item in planned.utterances] == [
+        item.subtitle_text for item in script.utterances
+    ]
 
 
-def test_spoken_text_review_reuses_draft_for_an_omitted_utterance(
-    tmp_path: Path,
-) -> None:
-    class OmittedReviewItemMiniMax:
-        model = "MiniMax-M3"
-        timeout_seconds = 60
+def test_pronunciation_plan_ignores_benign_echoed_fields() -> None:
+    source = [
+        {
+            "id": "utt-00001",
+            "subtitle_text": "IP 地址。",
+            "target_duration_ms": 1_000,
+        }
+    ]
 
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def generate_json_candidate(self, **_kwargs):
-            self.calls += 1
-            utterances = [
-                {"id": "utt-00001", "spoken_text": "审校后的第一句。"},
-                {"id": "utt-00002", "spoken_text": "草稿第二句。"},
+    readings = MiniMaxSpokenTextPlanner._validate(
+        {
+            "utterances": [
+                {
+                    "id": "utt-00001",
+                    "subtitle_text": "IP 地址。",
+                    "spoken_text": "I-P 地址。",
+                }
             ]
-            if self.calls == 2:
-                utterances = utterances[:1]
-            payload = {"utterances": utterances}
-            return payload, json.dumps(payload, ensure_ascii=False)
-
-    minimax = OmittedReviewItemMiniMax()
-    planner = MiniMaxSpokenTextPlanner(minimax)  # type: ignore[arg-type]
-    script = DubbingScript(
-        protocol="speaker-aware-elastic-dubbing-v2",
-        quality_gate_version="speech-integrity-gate-v2.3",
-        semantic_segmentation_version=SEMANTIC_SEGMENTATION_VERSION,
-        source_text_sha256="source",
-        source_cue_count=2,
-        speaker_limit=4,
-        utterances=(
-            _utterance("utt-00001", "第一句"),
-            _utterance("utt-00002", "第二句"),
-        ),
+        },
+        source,
     )
 
-    planned = planner.plan(script, tmp_path)
-
-    assert [item.spoken_text for item in planned.utterances] == [
-        "审校后的第一句。",
-        "草稿第二句。",
+    assert readings == [
+        {"id": "utt-00001", "spoken_text": "I-P 地址。"}
     ]
-    receipt = json.loads(
-        (tmp_path / "spoken_text_plan.json").read_text(encoding="utf-8")
-    )
-    assert receipt["review_fallback_count"] == 1
-    assert receipt["review_fallback_ids"] == ["utt-00002"]
-
-
-def test_spoken_text_review_cannot_delete_a_complete_source_sentence(
-    tmp_path: Path,
-) -> None:
-    class SentenceDeletingReviewMiniMax:
-        model = "MiniMax-M3"
-        timeout_seconds = 60
-
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def generate_json_candidate(self, **_kwargs):
-            self.calls += 1
-            spoken_text = (
-                "现在去参加AP生物考试吧——愿原力与你们同在！"
-                "也祝星战日五月四日快乐！"
-            )
-            if self.calls == 2:
-                spoken_text = (
-                    "现在去参加AP生物考试吧——愿原力与你们同在！"
-                )
-            payload = {
-                "utterances": [
-                    {"id": "utt-00001", "spoken_text": spoken_text}
-                ]
-            }
-            return payload, json.dumps(payload, ensure_ascii=False)
-
-    minimax = SentenceDeletingReviewMiniMax()
-    planner = MiniMaxSpokenTextPlanner(minimax)  # type: ignore[arg-type]
-    source_text = (
-        "现在去参加AP生物考试吧——愿原力与你们同在！"
-        "也祝星战日（五月四日）快乐！"
-    )
-    script = DubbingScript(
-        protocol="speaker-aware-elastic-dubbing-v2",
-        quality_gate_version="speech-integrity-gate-v2.3",
-        semantic_segmentation_version=SEMANTIC_SEGMENTATION_VERSION,
-        source_text_sha256="source",
-        source_cue_count=1,
-        speaker_limit=4,
-        utterances=(_utterance("utt-00001", source_text),),
-    )
-
-    planned = planner.plan(script, tmp_path)
-
-    assert "".join(
-        item.spoken_text for item in planned.utterances
-    ) == source_text
-    receipt = json.loads(
-        (tmp_path / "spoken_text_plan.json").read_text(encoding="utf-8")
-    )
-    assert receipt["review_fallback_ids"] == ["utt-00001"]
-
-
-def test_spoken_text_review_cannot_delete_a_parenthetical_semantic_anchor(
-    tmp_path: Path,
-) -> None:
-    source_text = "也祝星战日（五月四日）快乐！"
-
-    assert (
-        MiniMaxSpokenTextPlanner._preserves_complete_source_sentences(
-            source_text,
-            "也祝星战日快乐！",
-        )
-        is False
-    )
 
 
 def test_speech_reviewer_retries_one_invalid_structured_response() -> None:

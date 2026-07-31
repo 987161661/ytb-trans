@@ -4,9 +4,9 @@ import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
-from .models import Candidate, CandidateState, Creator, LicenseStatus, Prediction, utc_now
+from .models import Candidate, CandidateState, Creator, Prediction, utc_now
 
 
 SCHEMA = """

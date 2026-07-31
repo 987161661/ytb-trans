@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
+import subprocess
 import wave
 from pathlib import Path
 from typing import Any, Mapping
@@ -17,6 +19,8 @@ class IndexTTS2Provider:
     """Whole-video fallback provider using only pre-generated synthetic references."""
 
     provider_name = "indextts2"
+    synthesis_revision = "indextts2-post-tempo-v1"
+    unmetered_local_provider = True
 
     def __init__(
         self,
@@ -25,6 +29,7 @@ class IndexTTS2Provider:
         client: httpx.Client | None = None,
     ) -> None:
         self.settings = settings
+        self.ffmpeg = shutil.which("ffmpeg")
         self.client = client or httpx.Client(
             base_url=settings.audio_cpp_base_url,
             timeout=settings.audio_cpp_timeout_seconds,
@@ -100,27 +105,49 @@ class IndexTTS2Provider:
             # later by the provider-neutral scheduler/post-tempo stage.
             "speed": 1.0,
         }
-        response = self.client.post("/v1/audio/speech", json=payload)
-        try:
-            response.raise_for_status()
-        except httpx.HTTPStatusError as exc:
-            detail = response.text.strip()[:1000]
-            raise RuntimeError(
-                "IndexTTS2 gateway rejected "
-                f"{request.utterance_id} with HTTP {response.status_code}: "
-                f"{detail or '<empty response>'}"
-            ) from exc
-        content = response.content
-        if (
-            len(content) < 44
-            or content[:4] != b"RIFF"
-            or content[8:12] != b"WAVE"
-        ):
-            raise RuntimeError("IndexTTS2 returned an invalid WAV response")
         output.parent.mkdir(parents=True, exist_ok=True)
-        temporary = output.with_suffix(output.suffix + ".part")
-        temporary.write_bytes(content)
-        temporary.replace(output)
+        raw_path = self._raw_cache_path(output.parent, payload)
+        raw_cache_hit = self._valid_wav(raw_path)
+        raw_cache_source = "raw_cache" if raw_cache_hit else "provider"
+        if not raw_cache_hit:
+            legacy = self._recover_legacy_natural_audio(
+                output.parent,
+                request,
+                reference,
+            )
+            if legacy is not None:
+                raw_path.parent.mkdir(parents=True, exist_ok=True)
+                raw_temporary = raw_path.with_name(
+                    f"{raw_path.stem}.{request.utterance_id}.legacy.part.wav"
+                )
+                shutil.copyfile(legacy, raw_temporary)
+                raw_temporary.replace(raw_path)
+                raw_cache_hit = True
+                raw_cache_source = "validated_legacy_natural_audio"
+        if not raw_cache_hit:
+            response = self.client.post("/v1/audio/speech", json=payload)
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                detail = response.text.strip()[:1000]
+                raise RuntimeError(
+                    "IndexTTS2 gateway rejected "
+                    f"{request.utterance_id} with HTTP "
+                    f"{response.status_code}: {detail or '<empty response>'}"
+                ) from exc
+            content = response.content
+            if not self._valid_wav_bytes(content):
+                raise RuntimeError("IndexTTS2 returned an invalid WAV response")
+            raw_path.parent.mkdir(parents=True, exist_ok=True)
+            raw_temporary = raw_path.with_name(
+                f"{raw_path.stem}.{request.utterance_id}.part.wav"
+            )
+            raw_temporary.write_bytes(content)
+            raw_temporary.replace(raw_path)
+        shutil.copyfile(raw_path, output)
+        requested_speed = min(max(float(request.speed), 0.5), 2.0)
+        if abs(requested_speed - 1.0) >= 0.0001:
+            self._apply_post_tempo(output, requested_speed)
         tail_padding = ensure_tail_margin(output, margin_ms=120)
         with wave.open(str(output), "rb") as handle:
             duration_ms = round(
@@ -133,12 +160,16 @@ class IndexTTS2Provider:
             "utterance_id": request.utterance_id,
             "voice_ref": str(reference),
             "duration_ms": duration_ms,
-            "bytes": len(content),
+            "bytes": output.stat().st_size,
+            "raw_cache_hit": raw_cache_hit,
+            "raw_cache_path": str(raw_path),
+            "raw_cache_source": raw_cache_source,
             "source_audio_uploaded": False,
             "synthetic_reference_verified": True,
-            "requested_speed": float(request.speed),
-            "applied_speed": 1.0,
+            "requested_speed": requested_speed,
+            "applied_speed": requested_speed,
             "speed_control": "provider-neutral-post-tempo",
+            "synthesis_revision": self.synthesis_revision,
             "tail_padding": tail_padding,
             "output": str(output),
         }
@@ -149,6 +180,125 @@ class IndexTTS2Provider:
             model=self.model_name,
             receipt=receipt,
         )
+
+    def _raw_cache_path(
+        self,
+        provider_dir: Path,
+        payload: Mapping[str, Any],
+    ) -> Path:
+        raw_hash = hashlib.sha256(
+            json.dumps(
+                {
+                    "revision": "indextts2-raw-v1",
+                    **dict(payload),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        return provider_dir / "_raw" / f"{raw_hash}.wav"
+
+    def _recover_legacy_natural_audio(
+        self,
+        provider_dir: Path,
+        request: SynthesisRequest,
+        reference: Path,
+    ) -> Path | None:
+        provider_root = provider_dir.resolve()
+        expected_reference = reference.resolve()
+        receipts = sorted(
+            provider_dir.glob(f"{request.utterance_id}-*.json"),
+            key=lambda path: path.stat().st_mtime_ns,
+            reverse=True,
+        )
+        for receipt_path in receipts:
+            try:
+                receipt = json.loads(
+                    receipt_path.read_text(encoding="utf-8")
+                )
+                utterance = receipt.get("utterance") or {}
+                synthesis = receipt.get("synthesis") or {}
+                validation = receipt.get("validation") or {}
+                audio_path = Path(
+                    str(synthesis.get("output") or "")
+                ).resolve()
+                audio_path.relative_to(provider_root)
+                stored_reference = Path(
+                    str(utterance.get("local_voice_ref") or "")
+                ).resolve()
+            except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if (
+                receipt.get("ok") is True
+                and receipt.get("provider") == self.provider_name
+                and receipt.get("model") == self.model_name
+                and utterance.get("utterance_id") == request.utterance_id
+                and utterance.get("spoken_text") == request.spoken_text
+                and stored_reference == expected_reference
+                and str(utterance.get("emotion") or "neutral")
+                == request.emotion
+                and validation.get("passed") is True
+                and float(synthesis.get("applied_speed") or 0.0) == 1.0
+                and not synthesis.get("synthesis_revision")
+                and synthesis.get("source_audio_uploaded") is False
+                and synthesis.get("synthetic_reference_verified") is True
+                and self._valid_wav(audio_path)
+            ):
+                return audio_path
+        return None
+
+    @staticmethod
+    def _valid_wav(path: Path) -> bool:
+        try:
+            content = path.read_bytes()
+        except OSError:
+            return False
+        return IndexTTS2Provider._valid_wav_bytes(content)
+
+    @staticmethod
+    def _valid_wav_bytes(content: bytes) -> bool:
+        return (
+            len(content) >= 44
+            and content[:4] == b"RIFF"
+            and content[8:12] == b"WAVE"
+        )
+
+    def _apply_post_tempo(self, output: Path, speed: float) -> None:
+        if not self.ffmpeg:
+            raise FileNotFoundError(
+                "ffmpeg is required for IndexTTS2 post-tempo"
+            )
+        temporary = output.with_suffix(".tempo.wav")
+        try:
+            result = subprocess.run(
+                [
+                    self.ffmpeg,
+                    "-y",
+                    "-i",
+                    str(output),
+                    "-filter:a",
+                    f"atempo={speed:.6f}",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "24000",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(temporary),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=180,
+            )
+            if result.returncode:
+                raise RuntimeError(
+                    "IndexTTS2 post-tempo failed: "
+                    f"{result.stderr[-1500:]}"
+                )
+            temporary.replace(output)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     @staticmethod
     def _emotion(value: str) -> str:

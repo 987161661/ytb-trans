@@ -27,7 +27,7 @@ KrillinAI 和 social-auto-upload 当作可替换组件，提供候选发现、12
           ↓
 获取原封面 → MiniMax 视觉本地化提示词 → Seedream 整图中文化
           ↓
-转载声明/内容简介
+原作声明/内容简介
           ↓
 人工审批
           ↓
@@ -41,7 +41,7 @@ social-auto-upload: Bilibili upload-video
 ```
 
 B 站投稿由本机 `biliup` 运行时执行。发布预检会校验最终视频、封面、简介、
-登录会话和投稿参数；真实投稿固定使用转载类型 `copyright=2`，并把原始
+登录会话和投稿参数；真实投稿固定使用自制类型 `copyright=1`，并在简介保留原始
 YouTube 链接写入 `source`。后台不会把 Cookie 内容返回给浏览器。
 
 每次本地化和发布都会保存输入哈希、开始/结束时间、状态和响应收据。KrillinAI

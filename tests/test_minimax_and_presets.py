@@ -4,10 +4,12 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from transfer_hub.adapters.minimax import (
     CandidateIntelligence,
+    MiniMaxBatchLengthError,
     MiniMaxClient,
     MiniMaxTransientError,
     constrain_to_available_facts,
@@ -28,6 +30,79 @@ class MiniMaxAdapterTest(unittest.TestCase):
         self.assertEqual(
             endpoint_for("global"), "https://api.minimax.io/v1/chat/completions"
         )
+
+    def test_stream_rejects_partial_content_without_terminal_event(self) -> None:
+        lines = [
+            'data: {"choices":[{"delta":{"content":"{\\"translations\\":["}}]}',
+            'data: {"choices":[{"delta":{"content":"{\\"id\\":1,\\"text\\":\\"第一条\\"}"}}]}',
+        ]
+
+        with self.assertRaisesRegex(
+            MiniMaxTransientError, "ended before a terminal event"
+        ):
+            MiniMaxClient._stream_response_from_lines(lines)
+
+    def test_stream_accepts_done_marker_as_terminal_event(self) -> None:
+        lines = [
+            'data: {"choices":[{"delta":{"content":"{\\"translations\\":[]}"}}]}',
+            "data: [DONE]",
+        ]
+
+        response = MiniMaxClient._stream_response_from_lines(lines)
+
+        self.assertEqual(
+            response["choices"][0]["message"]["content"],
+            '{"translations":[]}',
+        )
+
+    def test_stream_accepts_stop_finish_reason_as_terminal_event(self) -> None:
+        lines = [
+            'data: {"choices":[{"delta":{"content":"{\\"translations\\":[]}"}}]}',
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+        ]
+
+        response = MiniMaxClient._stream_response_from_lines(lines)
+
+        self.assertEqual(
+            response["choices"][0]["message"]["content"],
+            '{"translations":[]}',
+        )
+
+    def test_curl_stream_does_not_concatenate_automatic_post_retries(
+        self,
+    ) -> None:
+        captured = {}
+
+        def run(command, **_kwargs):
+            captured["config"] = Path(command[2]).read_text(encoding="utf-8")
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    'data: {"choices":[{"delta":{"content":"ok"}}]}\n'
+                    "data: [DONE]\n"
+                    "__MINIMAX_HTTP_STATUS__:200"
+                ),
+                stderr="",
+            )
+
+        client = MiniMaxClient(api_key="key", region="cn")
+        with patch(
+            "transfer_hub.adapters.minimax.shutil.which",
+            return_value=r"C:\Windows\System32\curl.exe",
+        ), patch(
+            "transfer_hub.adapters.minimax.subprocess.run",
+            side_effect=run,
+        ):
+            response = client._curl_stream_transport(
+                client.stream_endpoint,
+                {"Authorization": "Bearer key"},
+                {"stream": True},
+                300,
+            )
+
+        self.assertEqual(response["choices"][0]["message"]["content"], "ok")
+        self.assertNotIn("\nretry =", captured["config"])
+        self.assertNotIn("retry-all-errors", captured["config"])
         self.assertEqual(
             stream_endpoint_for("cn"),
             "https://api.minimaxi.com/v1/text/chatcompletion_v2",
@@ -59,7 +134,10 @@ class MiniMaxAdapterTest(unittest.TestCase):
         self.assertGreaterEqual(calls[0][2]["max_completion_tokens"], 256)
 
     def test_candidate_analysis_is_schema_validated(self) -> None:
-        def transport(_endpoint, _headers, _payload, _timeout):
+        calls = []
+
+        def transport(_endpoint, _headers, payload, _timeout):
+            calls.append(payload)
             return {
                 "choices": [
                     {
@@ -88,6 +166,7 @@ class MiniMaxAdapterTest(unittest.TestCase):
         )
         self.assertEqual(result.topic_fit, 92)
         self.assertEqual(len(result.tags), 3)
+        self.assertEqual(calls[0]["max_completion_tokens"], 16384)
 
     def test_candidate_analysis_repairs_too_few_tags(self) -> None:
         def transport(_endpoint, _headers, _payload, _timeout):
@@ -120,6 +199,63 @@ class MiniMaxAdapterTest(unittest.TestCase):
         )
         self.assertGreaterEqual(len(result.tags), 3)
         self.assertIn("数学", result.tags)
+
+    def test_candidate_analysis_retries_only_invalid_metadata_fields(
+        self,
+    ) -> None:
+        calls = []
+        responses = [
+            {
+                "topic_fit": 90,
+                "selection_reason": "The transcript supports this AI topic and its economic implications.",
+                "chinese_title": "Kimi K3 changes AI economics",
+                "intro": "too short",
+                "tags": ["AI", "Kimi", "open source"],
+            },
+            {
+                "topic_fit": 90,
+                "selection_reason": "The transcript supports this AI topic and its economic implications.",
+                "chinese_title": "Kimi K3 changes AI economics",
+                "intro": "This video explains how Kimi K3 changes the cost structure and availability of capable AI systems.",
+                "tags": ["AI", "Kimi", "open source"],
+            },
+        ]
+
+        def transport(_endpoint, _headers, payload, _timeout):
+            calls.append(payload)
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(responses[len(calls) - 1])
+                        }
+                    }
+                ],
+                "base_resp": {"status_code": 0},
+            }
+
+        result = MiniMaxClient(
+            api_key="key",
+            region="cn",
+            transport=transport,
+        ).analyze_candidate(
+            {
+                "title": "Kimi K3",
+                "creator_name": "Two Minute Papers",
+                "topic": "AI",
+                "metadata": {},
+            },
+            source_transcript="The model is open weight and changes AI costs.",
+        )
+
+        repair = json.loads(calls[1]["messages"][1]["content"])
+        self.assertEqual(
+            repair["validation_error"],
+            "intro length must be 20..160",
+        )
+        self.assertEqual(repair["previous_output"]["intro"], "too short")
+        self.assertEqual(repair["task"], "Repair the previous metadata JSON.")
+        self.assertEqual(result.intro, responses[1]["intro"])
 
     def test_candidate_analysis_uses_complete_source_subtitle_without_cover_copy(
         self,
@@ -354,6 +490,68 @@ class MiniMaxAdapterTest(unittest.TestCase):
             ],
         )
 
+    def test_subtitle_translation_normalizes_decimal_string_ids(self) -> None:
+        content = json.dumps(
+            {
+                "translations": [
+                    {"id": "75", "text": "第一条。"},
+                    {"id": "77", "text": "第三条。"},
+                ]
+            },
+            ensure_ascii=False,
+        )
+
+        translated = MiniMaxClient.parse_subtitle_translations(
+            content,
+            [75, 77],
+        )
+
+        self.assertEqual(
+            translated,
+            [
+                {"id": 75, "text": "第一条。"},
+                {"id": 77, "text": "第三条。"},
+            ],
+        )
+
+    def test_subtitle_translation_rejects_noncanonical_string_id(self) -> None:
+        content = json.dumps(
+            {"translations": [{"id": "75.0", "text": "第一条。"}]},
+            ensure_ascii=False,
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "invalid cue id"):
+            MiniMaxClient.parse_subtitle_translations(content, [75])
+
+    def test_closed_json_missing_tail_activates_semantic_fallback(self) -> None:
+        client = MiniMaxClient(api_key="test-key", region="global")
+        incomplete = json.dumps(
+            {
+                "translations": [
+                    {"id": "173", "text": "第一条。"},
+                    {"id": "174", "text": "第二条。"},
+                ]
+            },
+            ensure_ascii=False,
+        )
+        core_cues = [
+            {"id": cue_id, "text": f"source {cue_id}"}
+            for cue_id in [173, 174, 175]
+        ]
+
+        with patch.object(
+            client,
+            "_complete",
+            side_effect=[incomplete, incomplete],
+        ):
+            with self.assertRaises(MiniMaxBatchLengthError):
+                client.translate_subtitle_batch(
+                    core_cues,
+                    context_before=[],
+                    context_after=[],
+                    global_plan={"summary": "fixture"},
+                )
+
     def test_subtitle_translation_retries_once_with_id_contract_feedback(self) -> None:
         responses = [
             {
@@ -406,6 +604,412 @@ class MiniMaxAdapterTest(unittest.TestCase):
         self.assertEqual(
             retry_payload["contract_repair"]["expected_ids"],
             [7, 9],
+        )
+
+    def test_subtitle_global_plan_reads_all_cues_and_returns_semantic_sections(
+        self,
+    ) -> None:
+        calls = []
+        plan = {
+            "summary": "The complete argument.",
+            "terminology": [{"source": "cell", "target": "细胞"}],
+            "speaker_tone": "Conversational science narration.",
+            "style_rules": ["Use natural concise Chinese."],
+            "semantic_sections": [
+                {"start_id": 1, "end_id": 2, "summary": "Origins."},
+                {"start_id": 3, "end_id": 4, "summary": "Cells."},
+            ],
+            "semantic_sentences": [
+                {"start_id": 1, "end_id": 2},
+                {"start_id": 3, "end_id": 4},
+            ],
+        }
+
+        def transport(url, headers, payload, timeout):
+            calls.append(payload)
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(plan, ensure_ascii=False)
+                        }
+                    }
+                ],
+                "base_resp": {"status_code": 0},
+            }
+
+        client = MiniMaxClient(
+            api_key="key",
+            region="cn",
+            transport=transport,
+        )
+        result = client.plan_subtitle_translation(
+            [
+                {"id": cue_id, "text": f"sentence fragment {cue_id}"}
+                for cue_id in range(1, 5)
+            ]
+        )
+
+        prompt = json.loads(calls[0]["messages"][1]["content"])
+        self.assertEqual([cue["id"] for cue in prompt["cues"]], [1, 2, 3, 4])
+        self.assertEqual(result, plan)
+
+    def test_subtitle_global_plan_falls_back_to_compact_boundary_batches_after_two_lengths(
+        self,
+    ) -> None:
+        client = MiniMaxClient(api_key="key", region="cn")
+        calls = []
+        compact_plan = {
+            "summary": "The complete argument.",
+            "terminology": [{"source": "cell", "target": "细胞"}],
+            "speaker_tone": "Conversational science narration.",
+            "style_rules": ["Use natural concise Chinese."],
+            "semantic_sections": [
+                {"start_id": 1, "end_id": 4, "summary": "Cells."},
+            ],
+        }
+        boundaries = {
+            "boundaries": [
+                {"id": 1, "continues_previous": False},
+                {"id": 2, "continues_previous": True},
+                {"id": 3, "continues_previous": False},
+                {"id": 4, "continues_previous": True},
+            ]
+        }
+
+        def complete(messages, **_kwargs):
+            payload = json.loads(messages[1]["content"])
+            calls.append(payload)
+            if len(calls) <= 2:
+                raise RuntimeError(
+                    "MiniMax stream terminated without completing the "
+                    "response (finish_reason=length)"
+                )
+            if len(calls) == 3:
+                return json.dumps(compact_plan, ensure_ascii=False)
+            return json.dumps(boundaries, ensure_ascii=False)
+
+        client._complete = complete
+        result = client.plan_subtitle_translation(
+            [
+                {"id": cue_id, "text": f"Caption {cue_id}"}
+                for cue_id in range(1, 5)
+            ]
+        )
+
+        self.assertEqual(
+            result["semantic_sentences"],
+            [
+                {"start_id": 1, "end_id": 2},
+                {"start_id": 3, "end_id": 4},
+            ],
+        )
+        self.assertEqual(client.last_translation_generation_calls, 4)
+        self.assertNotIn("semantic_sentences", calls[2]["schema"])
+        self.assertEqual(calls[3]["contract"]["expected_ids"], [1, 2, 3, 4])
+
+    def test_semantic_boundary_fallback_retries_only_invalid_core_batch(
+        self,
+    ) -> None:
+        client = MiniMaxClient(api_key="key", region="cn")
+        calls = []
+        compact_plan = {
+            "summary": "Whole video.",
+            "terminology": [],
+            "speaker_tone": "Conversational.",
+            "style_rules": ["Use natural Chinese."],
+            "semantic_sections": [
+                {"start_id": 1, "end_id": 2, "summary": "Section."},
+            ],
+        }
+
+        def complete(messages, **_kwargs):
+            payload = json.loads(messages[1]["content"])
+            calls.append(payload)
+            if len(calls) <= 2:
+                raise RuntimeError(
+                    "MiniMax stream terminated without completing the "
+                    "response (finish_reason=length)"
+                )
+            if len(calls) == 3:
+                return json.dumps(compact_plan)
+            if len(calls) == 4:
+                return json.dumps(
+                    {
+                        "boundaries": [
+                            {"id": 1, "continues_previous": False}
+                        ]
+                    }
+                )
+            return json.dumps(
+                {
+                    "boundaries": [
+                        {"id": 1, "continues_previous": False},
+                        {"id": 2, "continues_previous": True},
+                    ]
+                }
+            )
+
+        client._complete = complete
+        result = client.plan_subtitle_translation(
+            [{"id": 1, "text": "One"}, {"id": 2, "text": "continued"}]
+        )
+
+        self.assertEqual(
+            result["semantic_sentences"],
+            [{"start_id": 1, "end_id": 2}],
+        )
+        self.assertEqual(client.last_translation_generation_calls, 5)
+        self.assertIn("contract_repair", calls[4])
+        self.assertEqual(calls[4]["contract"]["expected_ids"], [1, 2])
+
+    def test_semantic_boundary_conflict_uses_bounded_pair_adjudication(
+        self,
+    ) -> None:
+        client = MiniMaxClient(api_key="key", region="cn")
+        calls = []
+        conflicting = {
+            "boundaries": [
+                {"id": 1, "continues_previous": False},
+                {"id": 2, "continues_previous": True},
+            ]
+        }
+
+        def complete(messages, **_kwargs):
+            payload = json.loads(messages[1]["content"])
+            calls.append(payload)
+            if len(calls) <= 2:
+                return json.dumps(conflicting)
+            return json.dumps(
+                {
+                    "decisions": [
+                        {"id": 2, "continues_previous": False}
+                    ]
+                }
+            )
+
+        client._complete = complete
+        result = client._plan_subtitle_translation_in_boundary_batches(
+            [
+                {"id": 1, "text": "What?"},
+                {"id": 2, "text": "A new answer."},
+            ],
+            target_locale="zh_cn",
+            generation_calls=0,
+            global_plan={
+                "summary": "Interview.",
+                "terminology": [],
+                "speaker_tone": "Conversational.",
+                "style_rules": ["Natural Chinese."],
+                "semantic_sections": [
+                    {"start_id": 1, "end_id": 2, "summary": "Exchange."}
+                ],
+            },
+        )
+
+        self.assertEqual(
+            result["semantic_sentences"],
+            [
+                {"start_id": 1, "end_id": 1},
+                {"start_id": 2, "end_id": 2},
+            ],
+        )
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[2]["contract"]["expected_ids"], [2])
+
+    def test_subtitle_batch_retries_only_its_core_ids_with_overlap_context(
+        self,
+    ) -> None:
+        calls = []
+        responses = [
+            {"translations": [{"id": 20, "text": "错误上下文。"}]},
+            {
+                "translations": [
+                    {"id": 21, "text": "第一条。"},
+                    {"id": 22, "text": "第二条。"},
+                ]
+            },
+        ]
+
+        def transport(url, headers, payload, timeout):
+            calls.append(payload)
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                responses[len(calls) - 1],
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ],
+                "base_resp": {"status_code": 0},
+            }
+
+        client = MiniMaxClient(
+            api_key="key",
+            region="cn",
+            transport=transport,
+        )
+        translated = client.translate_subtitle_batch(
+            [
+                {"id": 21, "text": "First."},
+                {"id": 22, "text": "Second."},
+            ],
+            context_before=[
+                {"id": 20, "text": "Before.", "translated_text": "前文。"}
+            ],
+            context_after=[{"id": 23, "text": "After."}],
+            global_plan={
+                "summary": "Whole video.",
+                "terminology": [],
+                "speaker_tone": "Conversational.",
+                "style_rules": ["Natural Chinese."],
+                "semantic_sections": [
+                    {"start_id": 1, "end_id": 30, "summary": "Section."}
+                ],
+            },
+        )
+
+        self.assertEqual([item["id"] for item in translated], [21, 22])
+        self.assertEqual(len(calls), 2)
+        retry_prompt = json.loads(calls[1]["messages"][1]["content"])
+        self.assertEqual(retry_prompt["contract"]["expected_ids"], [21, 22])
+        self.assertEqual(retry_prompt["context_before"][0]["id"], 20)
+        self.assertEqual(retry_prompt["context_after"][0]["id"], 23)
+        self.assertIn("contract_repair", retry_prompt)
+
+    def test_subtitle_batch_repairs_target_only_adjacent_duplication(
+        self,
+    ) -> None:
+        client = MiniMaxClient(api_key="key", region="cn")
+        calls = []
+        responses = [
+            {
+                "translations": [
+                    {"id": 40, "text": "因为它是用肠衣做的。"},
+                    {"id": 41, "text": "肠衣做的。"},
+                ]
+            },
+            {
+                "translations": [
+                    {"id": 40, "text": "因为它是由"},
+                    {"id": 41, "text": "肠衣制成的。"},
+                ]
+            },
+        ]
+
+        def complete(messages, **_kwargs):
+            calls.append(json.loads(messages[1]["content"]))
+            return json.dumps(responses[len(calls) - 1], ensure_ascii=False)
+
+        client._complete = complete
+        translated = client.translate_subtitle_batch(
+            [
+                {"id": 40, "text": "digested because it is made out of"},
+                {"id": 41, "text": "sausage casing."},
+            ],
+            context_before=[],
+            context_after=[],
+            global_plan={
+                "summary": "A robot.",
+                "terminology": [],
+                "speaker_tone": "Conversational.",
+                "style_rules": ["Natural Chinese."],
+                "semantic_sections": [
+                    {"start_id": 40, "end_id": 41, "summary": "Ending."}
+                ],
+            },
+        )
+
+        self.assertEqual(
+            [item["text"] for item in translated],
+            ["因为它是由", "肠衣制成的。"],
+        )
+        self.assertEqual(len(calls), 2)
+        self.assertIn(
+            "相邻字幕块",
+            calls[1]["contract_repair"]["instruction"],
+        )
+
+    def test_subtitle_batch_retries_stream_length_failure_inside_batch(
+        self,
+    ) -> None:
+        client = MiniMaxClient(api_key="key", region="cn")
+        calls = []
+        completion_options = []
+
+        def complete(messages, **kwargs):
+            calls.append(json.loads(messages[1]["content"]))
+            completion_options.append(kwargs)
+            if len(calls) == 1:
+                raise RuntimeError(
+                    "MiniMax stream terminated without completing the "
+                    "response (finish_reason=length)"
+                )
+            return json.dumps(
+                {"translations": [{"id": 7, "text": "成功。"}]},
+                ensure_ascii=False,
+            )
+
+        client._complete = complete
+        translated = client.translate_subtitle_batch(
+            [{"id": 7, "text": "Success."}],
+            context_before=[],
+            context_after=[],
+            global_plan={
+                "summary": "Whole video.",
+                "terminology": [],
+                "speaker_tone": "Conversational.",
+                "style_rules": ["Natural Chinese."],
+                "semantic_sections": [
+                    {"start_id": 1, "end_id": 10, "summary": "Section."}
+                ],
+            },
+        )
+
+        self.assertEqual(translated, [{"id": 7, "text": "成功。"}])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            completion_options[0]["max_completion_tokens"], 16384
+        )
+        self.assertIn("finish_reason=length", calls[1]["contract_repair"]["reason"])
+
+    def test_subtitle_batch_exposes_fallback_only_after_two_16k_length_failures(
+        self,
+    ) -> None:
+        client = MiniMaxClient(api_key="key", region="cn")
+        options = []
+
+        def complete(_messages, **kwargs):
+            options.append(kwargs)
+            raise RuntimeError(
+                "MiniMax stream terminated without completing the "
+                "response (finish_reason=length)"
+            )
+
+        client._complete = complete
+        with self.assertRaises(MiniMaxBatchLengthError):
+            client.translate_subtitle_batch(
+                [{"id": 7, "text": "Success."}],
+                context_before=[],
+                context_after=[],
+                global_plan={
+                    "summary": "Whole video.",
+                    "terminology": [],
+                    "speaker_tone": "Conversational.",
+                    "style_rules": ["Natural Chinese."],
+                    "semantic_sections": [
+                        {"start_id": 1, "end_id": 10, "summary": "Section."}
+                    ],
+                },
+            )
+
+        self.assertEqual(len(options), 2)
+        self.assertEqual(
+            [item["max_completion_tokens"] for item in options],
+            [16384, 16384],
         )
 
     def test_empty_continuation_cue_is_deterministically_resegmented(self) -> None:

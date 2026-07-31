@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import time
 import wave
 from datetime import datetime, timezone
@@ -62,6 +68,7 @@ class MiniMaxTTSAdapter:
         self.settings = settings
         self.endpoint = tts_endpoint_for(settings.minimax_region)
         self.voice_endpoint = voice_endpoint_for(settings.minimax_region)
+        self._client_injected = client is not None
         self.client = client or httpx.Client(
             headers={
                 "Authorization": f"Bearer {settings.minimax_api_key}",
@@ -250,6 +257,12 @@ class MiniMaxTTSAdapter:
         *,
         attempts: int,
     ) -> dict[str, Any]:
+        if (
+            not self._client_injected
+            and sys.platform == "win32"
+            and shutil.which("curl.exe")
+        ):
+            return self._curl_post_json(endpoint, payload)
         last_error: Exception | None = None
         for attempt in range(attempts):
             try:
@@ -316,6 +329,121 @@ class MiniMaxTTSAdapter:
         raise last_error or RuntimeError(
             "MiniMax TTS request ended without a response"
         )
+
+    def _curl_post_json(
+        self,
+        endpoint: str,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        curl = shutil.which("curl.exe")
+        if not curl:
+            raise MiniMaxTTSTransientError("MiniMax TTS curl.exe is unavailable")
+        timeout = max(1, int(self.settings.minimax_tts_timeout_seconds))
+        status_marker = "__MINIMAX_TTS_HTTP_STATUS__:"
+        config_lines = [
+            "silent",
+            "show-error",
+            'request = "POST"',
+            f'url = "{endpoint}"',
+            f'connect-timeout = "{max(1, min(timeout, 30))}"',
+            f'max-time = "{timeout}"',
+            f'retry = "{max(0, self.settings.minimax_max_transient_attempts - 1)}"',
+            "retry-all-errors",
+            'retry-delay = "2"',
+            f'retry-max-time = "{max(1, min(timeout, 120))}"',
+            'header = "Content-Type: application/json"',
+            (
+                'header = "Authorization: Bearer '
+                f'{self.settings.minimax_api_key}"'
+            ),
+            f'write-out = "\\n{status_marker}%{{http_code}}"',
+        ]
+        if self.settings.network_https_proxy:
+            config_lines.append(
+                f'proxy = "{self.settings.network_https_proxy}"'
+            )
+        config_path = ""
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                prefix="minimax-tts-curl-",
+                suffix=".conf",
+                delete=False,
+            ) as handle:
+                handle.write("\n".join(config_lines))
+                config_path = handle.name
+            creationflags = (
+                subprocess.CREATE_NO_WINDOW
+                if sys.platform == "win32"
+                and hasattr(subprocess, "CREATE_NO_WINDOW")
+                else 0
+            )
+            result = subprocess.run(
+                [curl, "--config", config_path, "--data-binary", "@-"],
+                input=json.dumps(dict(payload), ensure_ascii=False),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout + 10,
+                creationflags=creationflags,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise MiniMaxTTSTransientError(
+                "MiniMax TTS curl transport failed: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
+        finally:
+            if config_path:
+                try:
+                    os.unlink(config_path)
+                except OSError:
+                    pass
+        if result.returncode != 0:
+            raise MiniMaxTTSTransientError(
+                f"MiniMax TTS curl transport exited {result.returncode}: "
+                f"{result.stderr[-500:]}"
+            )
+        marker_index = result.stdout.rfind(status_marker)
+        if marker_index < 0:
+            raise MiniMaxTTSTransientError(
+                "MiniMax TTS curl transport returned no HTTP status"
+            )
+        raw_body = result.stdout[:marker_index].rstrip()
+        try:
+            status_code = int(
+                result.stdout[marker_index + len(status_marker) :].strip()
+            )
+        except ValueError as exc:
+            raise MiniMaxTTSTransientError(
+                "MiniMax TTS curl transport returned an invalid HTTP status"
+            ) from exc
+        try:
+            body = json.loads(raw_body)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                "MiniMax TTS returned non-JSON content"
+            ) from exc
+        if not 200 <= status_code < 300:
+            error_type = (
+                MiniMaxTTSTransientError
+                if status_code == 429 or status_code >= 500
+                else RuntimeError
+            )
+            raise error_type(
+                f"MiniMax TTS HTTP {status_code}: request rejected"
+            )
+        base_resp = body.get("base_resp") or {}
+        if int(base_resp.get("status_code") or 0) != 0:
+            message = str(base_resp.get("status_msg") or "provider error")
+            error_type = (
+                MiniMaxTTSTransientError
+                if "rate limit" in message.casefold()
+                else RuntimeError
+            )
+            raise error_type(f"MiniMax TTS provider error: {message}")
+        return body
 
     @staticmethod
     def _retry_after_seconds(

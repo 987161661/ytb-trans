@@ -17,6 +17,7 @@ from transfer_hub.dubbing import (
 from transfer_hub.dubbing.pipeline import (
     DubbingPipelineV2,
     ProviderSynthesisError,
+    _StartRateLimiter,
 )
 from transfer_hub.dubbing.core import DubbingScriptBuilder, DubbingTimingError
 
@@ -149,6 +150,17 @@ class FakeAssembler:
         return {"ok": True, "output": str(output)}
 
 
+def test_unmetered_local_rate_limiter_never_sleeps(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "transfer_hub.dubbing.pipeline.time.sleep",
+        lambda _seconds: pytest.fail(
+            "local provider must not inherit the cloud RPM delay"
+        ),
+    )
+
+    _StartRateLimiter(None).acquire()
+
+
 def _subtitle(path: Path, values: list[tuple[int, int, str]]) -> None:
     blocks = []
     for index, (start_ms, end_ms, text) in enumerate(values, start=1):
@@ -218,6 +230,60 @@ def test_pipeline_excludes_audited_music_and_orphan_tail_cues_from_tts(
     assert {
         item["mode"] for item in script["cue_reconciliations"]
     } >= {"non_speech_event", "orphan_tail_caption"}
+
+
+def test_pipeline_excludes_an_enclosed_credit_without_local_speech(
+    tmp_path: Path,
+) -> None:
+    settings = _settings(tmp_path)
+    subtitle = tmp_path / "target.srt"
+    _subtitle(
+        subtitle,
+        [
+            (0, 500, "完整讲话。"),
+            (4000, 4500, "（字幕由 Anonymous 制作并校时）"),
+        ],
+    )
+    source = tmp_path / "speech.wav"
+    video = tmp_path / "video.mp4"
+    _write_wav(source, 25.0)
+    video.write_bytes(b"video")
+    analysis = SourceAudioAnalysis(
+        model_versions={"diarization": "sortformer"},
+        turns=(SourceTurn("speaker_a", 0, 500),),
+    )
+    provider = FakeProvider("minimax-speech-2.8")
+    workdir = tmp_path / "localization"
+    pipeline = DubbingPipelineV2(
+        settings,
+        primary_provider=provider,
+        fallback_provider=FakeProvider("indextts2"),
+        analyzer=FakeAnalyzer(analysis),
+        assembler=FakeAssembler(),
+    )
+
+    receipt = pipeline.run(
+        subtitle,
+        video,
+        source,
+        workdir,
+        background_audio=None,
+        creator_id="creator",
+    )
+
+    assert provider.calls == ["完整讲话。"]
+    assert receipt["spoken_cue_count"] == 1
+    assert receipt["excluded_cue_modes"] == {
+        "no_local_speech_annotation": 1,
+    }
+    script = json.loads(
+        (workdir / "dubbing_script.json").read_text(encoding="utf-8")
+    )
+    assert any(
+        item["cue_id"] == 2
+        and item["mode"] == "no_local_speech_annotation"
+        for item in script["cue_reconciliations"]
+    )
 
 
 def test_pipeline_preserves_analyzed_vocals_outside_localized_dialogue(
@@ -371,7 +437,7 @@ def test_midrun_primary_failure_requires_a_new_whole_video_fallback_run(
     )
 
 
-def test_transient_primary_preflight_does_not_route_to_fallback(
+def test_transient_primary_preflight_routes_whole_video_to_fallback(
     tmp_path: Path,
 ) -> None:
     class TransientPreflightProvider(FakeProvider):
@@ -409,25 +475,24 @@ def test_transient_primary_preflight_does_not_route_to_fallback(
         assembler=FakeAssembler(),
     )
 
-    with pytest.raises(
-        ProviderSynthesisError,
-        match="preflight is temporarily unavailable",
-    ):
-        pipeline.run(
-            subtitle,
-            video,
-            source,
-            workdir,
-            background_audio=background,
-            creator_id="creator-1",
-        )
+    result = pipeline.run(
+        subtitle,
+        video,
+        source,
+        workdir,
+        background_audio=background,
+        creator_id="creator-1",
+    )
 
-    assert fallback.calls == []
-    interrupted = json.loads(
+    assert fallback.calls == ["主提供方应在网络恢复后重试。"]
+    assert result["provider"] == "indextts2"
+    assert result["fallback_from"] == "minimax-speech-2.8"
+    receipt = json.loads(
         (workdir / "dubbing_run_receipt.json").read_text(encoding="utf-8")
     )
-    assert interrupted["fallback_required"] is False
-    assert interrupted["retryable"] is True
+    assert receipt["ok"] is True
+    assert receipt["runs"][0]["status"] == "unavailable"
+    assert receipt["runs"][1]["provider"] == "indextts2"
 
 
 @pytest.mark.parametrize(
@@ -480,7 +545,7 @@ def test_fallback_resume_rejects_stale_semantic_segmentation(
         pipeline._load_resume_script(workdir, cues)
 
 
-def test_transient_primary_network_failure_retries_primary_before_fallback(
+def test_transient_primary_network_failure_routes_next_run_to_fallback(
     tmp_path: Path,
 ) -> None:
     pipeline = DubbingPipelineV2(
@@ -499,10 +564,13 @@ def test_transient_primary_network_failure_retries_primary_before_fallback(
     workdir.mkdir()
     (workdir / "dubbing_run_receipt.json").write_text(
         json.dumps(
-            {
-                "status": "interrupted",
-                "protocol": PROTOCOL,
-                "fallback_required": True,
+                {
+                    "status": "interrupted",
+                    "protocol": PROTOCOL,
+                    "spoken_text_protocol": (
+                        "master-script-spoken-text-v1"
+                    ),
+                    "fallback_required": True,
                 "provider": "minimax-speech-2.8",
                 "runs": [
                     {
@@ -516,7 +584,87 @@ def test_transient_primary_network_failure_retries_primary_before_fallback(
         encoding="utf-8",
     )
 
-    assert pipeline._fallback_resume_receipt(workdir) is None
+    assert pipeline._fallback_resume_receipt(workdir) is not None
+
+
+def test_transient_primary_retry_reuses_frozen_script_for_whole_video_fallback(
+    tmp_path: Path,
+) -> None:
+    class NetworkFlapProvider(FakeProvider):
+        def synthesize_request(self, request, output):
+            self.calls.append(request.spoken_text)
+            if len(self.calls) == 1:
+                raise RuntimeError(
+                    "MiniMax TTS network error: ConnectError"
+                )
+            _write_wav(output, 0.5)
+            return SynthesisResult(
+                output=output,
+                duration_ms=500,
+                provider=self.provider_name,
+                model=self.model_name,
+                receipt={"ok": True, "text": request.spoken_text},
+            )
+
+    class CountingPlanner:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def plan(self, script, _workdir):
+            self.calls += 1
+            return script
+
+    settings = _settings(tmp_path)
+    subtitle = tmp_path / "target.srt"
+    _subtitle(subtitle, [(0, 2000, "网络恢复后继续同一份冻结脚本。")])
+    source = tmp_path / "speech.wav"
+    video = tmp_path / "video.mp4"
+    _write_wav(source, 2.0)
+    video.write_bytes(b"video")
+    provider = NetworkFlapProvider("minimax-speech-2.8")
+    planner = CountingPlanner()
+    workdir = tmp_path / "localization"
+    pipeline = DubbingPipelineV2(
+        settings,
+        primary_provider=provider,
+        fallback_provider=FakeProvider("indextts2"),
+        analyzer=FakeAnalyzer(
+            SourceAudioAnalysis(
+                model_versions={"diarization": "sortformer"},
+                turns=(SourceTurn("speaker_a", 0, 2000),),
+            )
+        ),
+        assembler=FakeAssembler(),
+        spoken_text_planner=planner,
+    )
+
+    with pytest.raises(ProviderSynthesisError, match="network error"):
+        pipeline.run(
+            subtitle,
+            video,
+            source,
+            workdir,
+            background_audio=None,
+            creator_id="creator",
+        )
+
+    result = pipeline.run(
+        subtitle,
+        video,
+        source,
+        workdir,
+        background_audio=None,
+        creator_id="creator",
+    )
+
+    assert planner.calls == 1
+    assert provider.calls == ["网络恢复后继续同一份冻结脚本。"]
+    assert pipeline.fallback_provider.calls == [
+        "网络恢复后继续同一份冻结脚本。"
+    ]
+    assert result["provider"] == "indextts2"
+    assert result["fallback_from"] == "minimax-speech-2.8"
+    assert result["frozen_script_resumed"] is True
 
 
 def test_local_validation_503_retries_primary_instead_of_routing_fallback(
@@ -832,6 +980,119 @@ def test_timing_recalibration_uses_fresh_measured_pass_until_schedulable(
     ]
     assert [item["recalibration_pass"] for item in timing_runs] == [1, 2]
     assert timing_runs[-1]["speed_multiplier"] == pytest.approx(1.21)
+
+
+def test_recalibration_validation_failure_routes_next_run_to_fallback(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    class FailOnlyRecalibratedValidation(FakeAnalyzer):
+        def __init__(self, analysis):
+            super().__init__(analysis)
+            self.validation_calls = 0
+
+        def validate_speech(self, _audio_path, expected_text):
+            self.validation_calls += 1
+            transcript = (
+                ""
+                if self.validation_calls == 2
+                else expected_text
+            )
+            return {
+                "transcript": transcript,
+                "words": (
+                    [
+                        {
+                            "text": transcript,
+                            "start_ms": 0,
+                            "end_ms": 400,
+                        }
+                    ]
+                    if transcript
+                    else []
+                ),
+                "audio_duration_ms": 500,
+                "clipped": False,
+                "long_silence_ms": 0,
+            }
+
+    settings = _settings(tmp_path)
+    subtitle = tmp_path / "target.srt"
+    _subtitle(subtitle, [(0, 3000, "嗨。")])
+    source = tmp_path / "speech.wav"
+    background = tmp_path / "background.wav"
+    video = tmp_path / "video.mp4"
+    _write_wav(source, 3.0)
+    _write_wav(background, 5.0)
+    video.write_bytes(b"video")
+    primary = FakeProvider("minimax-speech-2.8")
+    fallback = FakeProvider("indextts2")
+    analyzer = FailOnlyRecalibratedValidation(
+        SourceAudioAnalysis(
+            model_versions={"diarization": "sortformer"},
+            turns=(SourceTurn("speaker_a", 0, 3000),),
+        )
+    )
+    pipeline = DubbingPipelineV2(
+        settings,
+        primary_provider=primary,
+        fallback_provider=fallback,
+        analyzer=analyzer,
+        assembler=FakeAssembler(),
+    )
+    real_scheduler = pipeline.scheduler
+
+    class FailFirstSchedule:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def schedule(self, *args, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise DubbingTimingError("force measured recalibration")
+            return real_scheduler.schedule(*args, **kwargs)
+
+    pipeline.scheduler = FailFirstSchedule()  # type: ignore[assignment]
+    monkeypatch.setattr(
+        pipeline,
+        "_timing_speed_multiplier",
+        lambda *_args, **_kwargs: 1.1,
+    )
+    workdir = tmp_path / "localization"
+
+    with pytest.raises(ProviderSynthesisError, match="validation"):
+        pipeline.run(
+            subtitle,
+            video,
+            source,
+            workdir,
+            background_audio=background,
+            creator_id="creator-1",
+        )
+
+    interrupted = json.loads(
+        (workdir / "dubbing_run_receipt.json").read_text(encoding="utf-8")
+    )
+    assert interrupted["fallback_required"] is True
+    assert interrupted["retryable"] is False
+    assert interrupted["runs"][0]["first_error"].startswith(
+        "DubbingValidationError:"
+    )
+
+    result = pipeline.run(
+        subtitle,
+        video,
+        source,
+        workdir,
+        background_audio=background,
+        creator_id="creator-1",
+    )
+
+    assert primary.calls == ["嗨。", "嗨。"]
+    assert fallback.calls == ["嗨。"]
+    assert result["provider"] == "indextts2"
+    assert result["fallback_from"] == "minimax-speech-2.8"
+    assert result["frozen_script_resumed"] is True
 
 
 def test_model_reviewer_accepts_semantically_equivalent_asr_text(

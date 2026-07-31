@@ -7,12 +7,20 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
+from .minimax import repair_unescaped_json_string_quotes
+
 
 VisionTransport = Callable[[Path, str, float], str]
 
 
 class MiniMaxVisionError(RuntimeError):
     pass
+
+
+class MiniMaxVisionTransientError(MiniMaxVisionError):
+    def __init__(self, message: str, *, retry_after_seconds: int = 60):
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
 
 
 class MiniMaxVisionClient:
@@ -26,6 +34,7 @@ class MiniMaxVisionClient:
         command: str = "uvx",
         package: str = "minimax-coding-plan-mcp",
         timeout_seconds: float = 120,
+        https_proxy: str = "",
         transport: VisionTransport | None = None,
     ):
         self.api_key = api_key.strip()
@@ -33,6 +42,7 @@ class MiniMaxVisionClient:
         self.command = command
         self.package = package
         self.timeout_seconds = timeout_seconds
+        self.https_proxy = https_proxy.strip()
         self.transport = transport or self._mcp_transport
 
     def localize_cover(
@@ -44,12 +54,24 @@ class MiniMaxVisionClient:
     ) -> dict[str, Any]:
         prompt = self._analysis_prompt(candidate, additional_instruction)
         raw = self.understand_image(reference, prompt)
+        return self.parse_cover_plan(raw)
+
+    def parse_cover_plan(self, raw: str) -> dict[str, Any]:
         try:
             parsed = self._parse_json(raw)
             response_format = "json"
         except MiniMaxVisionError:
-            parsed = self._fallback_plan(raw)
-            response_format = "minimax_text"
+            repaired = repair_unescaped_json_string_quotes(raw)
+            if repaired != raw:
+                try:
+                    parsed = self._parse_json(repaired)
+                    response_format = "repaired_json"
+                except MiniMaxVisionError:
+                    parsed = self._fallback_plan(raw)
+                    response_format = "minimax_text"
+            else:
+                parsed = self._fallback_plan(raw)
+                response_format = "minimax_text"
         detected = parsed.get("detected_text")
         seedream_prompt = parsed.get("seedream_prompt")
         if not isinstance(detected, list):
@@ -107,6 +129,7 @@ class MiniMaxVisionClient:
             "region": self.region,
             "command": self.command,
             "package": self.package,
+            "https_proxy_configured": bool(self.https_proxy),
         }
 
     @staticmethod
@@ -163,6 +186,11 @@ class MiniMaxVisionClient:
     def _fallback_plan(value: str) -> dict[str, Any]:
         content = value.strip()
         lowered = content.casefold()
+        if MiniMaxVisionClient._is_transient_upstream_error(lowered):
+            raise MiniMaxVisionTransientError(
+                "MiniMax image analysis encountered a transient upstream "
+                "transport failure"
+            )
         if len(content) < 80:
             raise MiniMaxVisionError(
                 "MiniMax image analysis returned content too short to use safely"
@@ -197,6 +225,27 @@ class MiniMaxVisionClient:
         )
         return {"detected_text": [], "seedream_prompt": prompt}
 
+    @staticmethod
+    def _is_transient_upstream_error(value: str) -> bool:
+        lowered = value.casefold()
+        return any(
+            marker in lowered
+            for marker in (
+                "failed to perform vlm analysis",
+                "request failed:",
+                "max retries exceeded",
+                "sslerror",
+                "ssleoferror",
+                "connectionerror",
+                "connection reset",
+                "connection aborted",
+                "timed out",
+                "timeout",
+                "temporary failure",
+                "service unavailable",
+            )
+        )
+
     def _mcp_transport(self, image: Path, prompt: str, timeout: float) -> str:
         host = (
             "https://api.minimaxi.com"
@@ -212,6 +261,15 @@ class MiniMaxVisionClient:
                 "MINIMAX_API_RESOURCE_MODE": "local",
             }
         )
+        if self.https_proxy:
+            env.update(
+                {
+                    "HTTPS_PROXY": self.https_proxy,
+                    "HTTP_PROXY": self.https_proxy,
+                    "https_proxy": self.https_proxy,
+                    "http_proxy": self.https_proxy,
+                }
+            )
         messages = [
             {
                 "jsonrpc": "2.0",
@@ -278,7 +336,7 @@ class MiniMaxVisionClient:
         except subprocess.TimeoutExpired as exc:
             process.kill()
             process.communicate()
-            raise MiniMaxVisionError(
+            raise MiniMaxVisionTransientError(
                 f"MiniMax image analysis timed out after {timeout:g}s"
             ) from exc
         response: dict[str, Any] | None = None
@@ -291,17 +349,34 @@ class MiniMaxVisionClient:
                 response = message
         if response is None:
             detail = stderr.strip()[-1000:]
+            if self._is_transient_upstream_error(detail):
+                raise MiniMaxVisionTransientError(
+                    "MiniMax vision MCP encountered a transient upstream "
+                    "transport failure"
+                )
             raise MiniMaxVisionError(
                 f"MiniMax vision MCP returned no tool result: {detail}"
             )
         if response.get("error"):
+            detail = str(response["error"])
+            if self._is_transient_upstream_error(detail):
+                raise MiniMaxVisionTransientError(
+                    "MiniMax understand_image encountered a transient "
+                    "upstream transport failure"
+                )
             raise MiniMaxVisionError(
-                f"MiniMax understand_image failed: {response['error']}"
+                f"MiniMax understand_image failed: {detail}"
             )
         result = response.get("result") or {}
         if result.get("isError"):
+            detail = str(result.get("content"))
+            if self._is_transient_upstream_error(detail):
+                raise MiniMaxVisionTransientError(
+                    "MiniMax understand_image encountered a transient "
+                    "upstream transport failure"
+                )
             raise MiniMaxVisionError(
-                f"MiniMax understand_image failed: {result.get('content')}"
+                f"MiniMax understand_image failed: {detail}"
             )
         texts = [
             str(item.get("text") or "")

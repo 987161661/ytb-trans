@@ -62,6 +62,44 @@ def _write_srt(path: Path, text: str) -> Path:
     return path
 
 
+def _install_semantic_translation(
+    service: TransferService,
+    review: Callable,
+) -> None:
+    def plan(cues, *, target_locale):
+        service.minimax.last_translation_generation_calls = 1
+        return {
+            "summary": "Full transcript summary.",
+            "terminology": [],
+            "speaker_tone": "Clear science narration.",
+            "style_rules": ["Use natural concise Chinese."],
+            "semantic_sections": [
+                {
+                    "start_id": cues[0]["id"],
+                    "end_id": cues[-1]["id"],
+                    "summary": "Complete fixture section.",
+                }
+            ],
+            "semantic_sentences": [
+                {"start_id": cue["id"], "end_id": cue["id"]}
+                for cue in cues
+            ],
+        }
+
+    def batch(
+        core_cues,
+        *,
+        context_before,
+        context_after,
+        global_plan,
+        target_locale,
+    ):
+        return review(core_cues, target_locale=target_locale)
+
+    service.minimax.plan_subtitle_translation = plan
+    service.minimax.translate_subtitle_batch = batch
+
+
 def test_official_chinese_is_reference_input_to_minimax_full_context_review(
     tmp_path: Path,
 ) -> None:
@@ -86,7 +124,7 @@ def test_official_chinese_is_reference_input_to_minimax_full_context_review(
         )
         return [{"id": 1, "text": "数学非常广泛。"}]
 
-    service.minimax.translate_subtitles_once = review
+    _install_semantic_translation(service, review)
 
     result = service.translate_subtitles_once("candidate-official-zh")
 
@@ -260,19 +298,20 @@ def test_official_chinese_comparison_hash_is_part_of_translation_checkpoint(
         )
         return [{"id": 1, "text": "数学非常广泛。"}]
 
-    service.minimax.translate_subtitles_once = review
+    _install_semantic_translation(service, review)
 
     first = service.translate_subtitles_once("candidate-official-zh")
     _write_srt(official, "數學的範圍十分廣泛。")
     second = service.translate_subtitles_once("candidate-official-zh")
 
-    assert calls == ["Mathematics is broad.", "Mathematics is broad."]
+    assert calls == ["Mathematics is broad."]
     assert first["input_hash"] != second["input_hash"]
     assert (
         first["official_chinese_sha256"]
         != second["official_chinese_sha256"]
     )
     assert second["cache_hit"] is False
+    assert second["batch_cache_hits"] == 1
 
 
 def _translation_fixture(
@@ -297,7 +336,7 @@ def _translation_fixture(
         )
         return [{"id": 1, "text": "数学非常广泛。"}]
 
-    service.minimax.translate_subtitles_once = review
+    _install_semantic_translation(service, review)
     return (
         service.settings.work_dir
         / "candidate-official-zh"
@@ -334,23 +373,25 @@ def test_translation_cache_rejects_receipts_outside_current_policy(
 
     second = service.translate_subtitles_once("candidate-official-zh")
 
-    assert calls == ["zh_cn", "zh_cn"]
+    assert calls == ["zh_cn"]
     assert second["cache_hit"] is False
+    assert second["batch_cache_hits"] == 1
 
 
 def test_translation_cache_rejects_tampered_translated_srt(
     tmp_path: Path,
 ) -> None:
     service = _approved_service(tmp_path)
-    workdir, calls = _translation_fixture(service, tmp_path)
+    _, calls = _translation_fixture(service, tmp_path)
     first = service.translate_subtitles_once("candidate-official-zh")
     translated = Path(first["translated_subtitle"])
     _write_srt(translated, "结构合法但已被篡改。")
 
     second = service.translate_subtitles_once("candidate-official-zh")
 
-    assert calls == ["zh_cn", "zh_cn"]
+    assert calls == ["zh_cn"]
     assert second["cache_hit"] is False
+    assert second["batch_cache_hits"] == 1
     assert "数学非常广泛。" in translated.read_text(encoding="utf-8")
 
 
@@ -386,7 +427,7 @@ def test_invalid_failed_raw_completion_is_regenerated(
             {"id": 1, "text": "\u6570\u5b66\u975e\u5e38\u5e7f\u6cdb\u3002"}
         ]
 
-    service.minimax.translate_subtitles_once = review
+    _install_semantic_translation(service, review)
 
     with pytest.raises(RuntimeError, match="simulated truncated stream"):
         service.translate_subtitles_once("candidate-official-zh")

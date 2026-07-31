@@ -39,10 +39,15 @@ from .core import (
 from .content import build_source_content_plan
 from .fallback.indextts2 import IndexTTS2Provider
 from .spoken_text import (
+    MASTER_SCRIPT_SPOKEN_TEXT_PROTOCOL,
     IdentitySpokenTextPlanner,
     RejectingSpeechEquivalenceReviewer,
     SpeechEquivalenceReviewer,
     SpokenTextPlanner,
+)
+from .master_script import (
+    load_chinese_master_script,
+    write_chinese_master_script,
 )
 from .subtitles import parse_srt, reconcile_spoken_cues, write_aligned_srt
 from .track import TrackAssembler
@@ -73,12 +78,14 @@ class _ValidatedSegment:
 
 
 class _StartRateLimiter:
-    def __init__(self, rpm: int) -> None:
-        self.interval = 60.0 / max(rpm, 1)
+    def __init__(self, rpm: int | None) -> None:
+        self.interval = 0.0 if rpm is None else 60.0 / max(rpm, 1)
         self._next_start = 0.0
         self._lock = threading.Lock()
 
     def acquire(self) -> None:
+        if self.interval == 0.0:
+            return
         with self._lock:
             now = time.monotonic()
             delay = max(self._next_start - now, 0.0)
@@ -149,8 +156,19 @@ class DubbingPipelineV2:
         )
         if not source_cues:
             raise ValueError(f"no usable subtitle cues in {subtitle_path}")
+        master_script_path = workdir / "chinese_master_script.json"
+        if master_script_path.is_file():
+            master_cues = load_chinese_master_script(master_script_path)
+            if master_cues != source_cues:
+                raise ValueError(
+                    "target subtitle differs from the frozen Chinese master "
+                    "script"
+                )
+        else:
+            write_chinese_master_script(source_cues, master_script_path)
         video_duration_ms = self.assembler.video_duration_ms(video_path)
         self._report(stage_callback, "dubbing", "started", protocol=PROTOCOL)
+        interrupted_receipt = self._interrupted_primary_receipt(workdir)
         resume_receipt = self._fallback_resume_receipt(workdir)
         analysis, analysis_cache_hit = self._load_or_analyze_source(
             source_speech_path,
@@ -176,7 +194,7 @@ class DubbingPipelineV2:
             raise ValueError(
                 "subtitle input contains no locally verified spoken cues"
             )
-        if resume_receipt is not None:
+        if interrupted_receipt is not None:
             script = self._load_resume_script(workdir, cues)
         else:
             caster = VoiceCaster(
@@ -243,10 +261,19 @@ class DubbingPipelineV2:
         try:
             if resume_receipt is not None:
                 fallback_from = self.primary_provider.provider_name
+                active_speed_multiplier = (
+                    self._load_timing_speed_plan(
+                        workdir,
+                        script,
+                        self.fallback_provider,
+                    )
+                    or 1.0
+                )
                 segments, provider_run = self._run_fallback(
                     script.utterances,
                     analysis,
                     workdir,
+                    speed_multiplier=active_speed_multiplier,
                 )
                 runs.append(provider_run)
                 provider = self.fallback_provider
@@ -276,12 +303,16 @@ class DubbingPipelineV2:
                     except ProviderSynthesisError as exc:
                         runs.append(dict(exc.run_receipt))
                         retryable = self._is_transient_provider_failure(exc)
+                        fallback_required = (
+                            not retryable
+                            or self._is_primary_transport_failure(exc)
+                        )
                         self._write_interrupted_primary_receipt(
                             workdir,
                             started_at=started_at,
                             analysis_cache_hit=analysis_cache_hit,
                             failed_run=exc.run_receipt,
-                            fallback_required=not retryable,
+                            fallback_required=fallback_required,
                             retryable=retryable,
                         )
                         self._report(
@@ -289,7 +320,7 @@ class DubbingPipelineV2:
                             "dubbing",
                             "failed",
                             provider=self.primary_provider.provider_name,
-                            fallback_required=not retryable,
+                            fallback_required=fallback_required,
                             retryable=retryable,
                         )
                         raise
@@ -304,29 +335,6 @@ class DubbingPipelineV2:
                         "ended_at": self._now(),
                     }
                     runs.append(unavailable_run)
-                    if primary_preflight.get("retryable") is True:
-                        self._write_interrupted_primary_receipt(
-                            workdir,
-                            started_at=started_at,
-                            analysis_cache_hit=analysis_cache_hit,
-                            failed_run=unavailable_run,
-                            fallback_required=False,
-                            retryable=True,
-                        )
-                        self._report(
-                            stage_callback,
-                            "dubbing",
-                            "failed",
-                            provider=self.primary_provider.provider_name,
-                            fallback_required=False,
-                            retryable=True,
-                        )
-                        raise ProviderSynthesisError(
-                            f"{self.primary_provider.provider_name} preflight "
-                            "is temporarily unavailable: "
-                            f"{primary_preflight.get('error') or 'unknown error'}",
-                            unavailable_run,
-                        )
                     fallback_from = self.primary_provider.provider_name
                     segments, provider_run = self._run_fallback(
                         script.utterances,
@@ -381,13 +389,38 @@ class DubbingPipelineV2:
                 provider,
                 timing_speed_multiplier,
             )
-            segments, timing_run = self._run_provider(
-                provider,
-                script.utterances,
-                analysis,
-                workdir,
-                speed_multiplier=timing_speed_multiplier,
-            )
+            try:
+                segments, timing_run = self._run_provider(
+                    provider,
+                    script.utterances,
+                    analysis,
+                    workdir,
+                    speed_multiplier=timing_speed_multiplier,
+                )
+            except ProviderSynthesisError as exc:
+                if provider is self.primary_provider:
+                    retryable = self._is_transient_provider_failure(exc)
+                    fallback_required = (
+                        not retryable
+                        or self._is_primary_transport_failure(exc)
+                    )
+                    self._write_interrupted_primary_receipt(
+                        workdir,
+                        started_at=started_at,
+                        analysis_cache_hit=analysis_cache_hit,
+                        failed_run=exc.run_receipt,
+                        fallback_required=fallback_required,
+                        retryable=retryable,
+                    )
+                    self._report(
+                        stage_callback,
+                        "dubbing",
+                        "failed",
+                        provider=self.primary_provider.provider_name,
+                        fallback_required=fallback_required,
+                        retryable=retryable,
+                    )
+                raise
             timing_run["reason"] = "measured_timeline_recalibration"
             timing_run["speed_multiplier"] = timing_speed_multiplier
             timing_run["recalibration_pass"] = recalibration_pass
@@ -478,11 +511,18 @@ class DubbingPipelineV2:
         final_receipt = {
             "ok": True,
             "protocol": PROTOCOL,
+            "spoken_text_protocol": MASTER_SCRIPT_SPOKEN_TEXT_PROTOCOL,
             "rollout_mode": self.settings.dubbing_rollout_mode,
             "quality_gate_version": self.settings.dubbing_quality_gate_version,
             "provider": provider.provider_name,
             "model": provider.model_name,
             "fallback_from": fallback_from,
+            "frozen_script_resumed": interrupted_receipt is not None,
+            "script_resumed_from_provider_run_id": (
+                self._failed_provider_run_id(interrupted_receipt)
+                if interrupted_receipt is not None
+                else None
+            ),
             "resumed_from_provider_run_id": (
                 self._failed_provider_run_id(resume_receipt)
                 if resume_receipt is not None
@@ -561,6 +601,7 @@ class DubbingPipelineV2:
                     workdir / "source_content_plan.json"
                 ),
                 "speaker_cast": str(workdir / "speaker_cast.json"),
+                "chinese_master_script": str(master_script_path),
                 "dubbing_script": str(workdir / "dubbing_script.json"),
                 "dubbing_validation": str(
                     workdir / "dubbing_validation.json"
@@ -664,6 +705,20 @@ class DubbingPipelineV2:
         self,
         workdir: Path,
     ) -> dict[str, Any] | None:
+        payload = self._interrupted_primary_receipt(workdir)
+        if payload is None:
+            return None
+        if (
+            payload.get("fallback_required") is True
+            or self._is_primary_transport_failure(payload)
+        ):
+            return payload
+        return None
+
+    def _interrupted_primary_receipt(
+        self,
+        workdir: Path,
+    ) -> dict[str, Any] | None:
         path = workdir / "dubbing_run_receipt.json"
         if not path.is_file():
             return None
@@ -671,32 +726,11 @@ class DubbingPipelineV2:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        runs = payload.get("runs") or []
-        last_error = (
-            str(runs[-1].get("first_error") or "").casefold()
-            if runs and isinstance(runs[-1], Mapping)
-            else ""
-        )
-        transient_primary_markers = (
-            "network error",
-            "connecterror",
-            "timeout",
-            "unexpected_eof",
-            "connection reset",
-            "429 too many requests",
-            "502 bad gateway",
-            "503 service unavailable",
-            "504 gateway timeout",
-        )
-        if any(
-            marker in last_error
-            for marker in transient_primary_markers
-        ):
-            return None
         if (
             payload.get("protocol") == PROTOCOL
+            and payload.get("spoken_text_protocol")
+            == MASTER_SCRIPT_SPOKEN_TEXT_PROTOCOL
             and payload.get("status") == "interrupted"
-            and payload.get("fallback_required") is True
             and payload.get("provider")
             == self.primary_provider.provider_name
         ):
@@ -751,6 +785,7 @@ class DubbingPipelineV2:
             "ok": False,
             "status": "interrupted",
             "protocol": PROTOCOL,
+            "spoken_text_protocol": MASTER_SCRIPT_SPOKEN_TEXT_PROTOCOL,
             "rollout_mode": self.settings.dubbing_rollout_mode,
             "quality_gate_version": self.settings.dubbing_quality_gate_version,
             "provider": self.primary_provider.provider_name,
@@ -812,11 +847,38 @@ class DubbingPipelineV2:
             )
         )
 
+    @staticmethod
+    def _is_primary_transport_failure(
+        value: BaseException | Mapping[str, Any],
+    ) -> bool:
+        if isinstance(value, Mapping):
+            runs = value.get("runs") or ()
+            detail = " ".join(
+                str(run.get("first_error") or "")
+                for run in runs
+                if isinstance(run, Mapping)
+            ).casefold()
+        else:
+            detail = str(value).casefold()
+            if isinstance(value, ProviderSynthesisError):
+                detail += " " + str(
+                    value.run_receipt.get("first_error") or ""
+                ).casefold()
+        return (
+            "minimax tts network error" in detail
+            or "minimax tts curl transport" in detail
+            or "minimax tts provider error: rate limit" in detail
+            or re.search(r"minimax tts http (?:429|5\d\d)", detail)
+            is not None
+        )
+
     def _run_fallback(
         self,
         utterances: Sequence[DubbingUtterance],
         analysis: SourceAudioAnalysis,
         workdir: Path,
+        *,
+        speed_multiplier: float = 1.0,
     ) -> tuple[list[_ValidatedSegment], dict[str, Any]]:
         local_refs = tuple(
             dict.fromkeys(item.local_voice_ref for item in utterances)
@@ -837,6 +899,7 @@ class DubbingPipelineV2:
             utterances,
             analysis,
             workdir,
+            speed_multiplier=speed_multiplier,
         )
 
     def _run_provider(
@@ -860,7 +923,11 @@ class DubbingPipelineV2:
             "quality_gate_version": self.settings.dubbing_quality_gate_version,
             "speed_multiplier": speed_multiplier,
         }
-        limiter = _StartRateLimiter(self.settings.dubbing_tts_rpm)
+        limiter = _StartRateLimiter(
+            None
+            if getattr(provider, "unmetered_local_provider", False)
+            else self.settings.dubbing_tts_rpm
+        )
         indexed_results: dict[int, list[_ValidatedSegment]] = {}
         first_error: Exception | None = None
         with ThreadPoolExecutor(
@@ -902,8 +969,6 @@ class DubbingPipelineV2:
                     "completed_utterances": len(indexed_results),
                 }
             )
-            if isinstance(first_error, DubbingValidationError):
-                raise first_error
             raise ProviderSynthesisError(
                 f"{provider.provider_name} synthesis failed: {first_error}",
                 run_receipt,
@@ -1048,6 +1113,11 @@ class DubbingPipelineV2:
                 "protocol": PROTOCOL,
                 "provider": provider.provider_name,
                 "model": provider.model_name,
+                "synthesis_revision": getattr(
+                    provider,
+                    "synthesis_revision",
+                    "",
+                ),
                 "voice_id": request.voice_id,
                 "local_voice_ref": request.local_voice_ref,
                 "local_voice_sha256": self._local_voice_sha256(
@@ -1403,6 +1473,11 @@ class DubbingPipelineV2:
                 "quality_gate_version": script.quality_gate_version,
                 "provider": provider.provider_name,
                 "model": provider.model_name,
+                "synthesis_revision": getattr(
+                    provider,
+                    "synthesis_revision",
+                    "",
+                ),
                 "utterances": [
                     {
                         "id": item.utterance_id,

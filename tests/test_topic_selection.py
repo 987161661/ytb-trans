@@ -2,18 +2,21 @@ from __future__ import annotations
 
 import tempfile
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 from transfer_hub.adapters.pi_topic_editor import (
+    PiTopicEditorClient,
+    PiTopicEditorTransientError,
     validate_topic_editor_response,
 )
 from transfer_hub.config import Settings
 from transfer_hub.models import Candidate, LicenseStatus
 from transfer_hub.selection import (
     SCORING_VERSION,
+    SUBJECTIVE_AGENT_VERSION,
     WEIGHTS,
     combine_score,
     duration_score,
@@ -79,6 +82,7 @@ class FakeTopicEditor:
             scores.append(
                 {
                     "candidate_id": candidate_id,
+                    "content_lifecycle": "evergreen",
                     "audience_breadth": 50 + position,
                     "timeliness": 20,
                     "topic": 40 + position,
@@ -89,7 +93,7 @@ class FakeTopicEditor:
                 }
             )
         return {
-            "protocol": "pi-minimax-topic-editor-v1",
+            "protocol": SUBJECTIVE_AGENT_VERSION,
             "model": "fake/minimax",
             "scores": scores,
             "audit_events": [{"event": "fixture"}],
@@ -164,11 +168,125 @@ def test_objective_contract_and_negative_subjective_scores() -> None:
     assert set(combined["components"]) == set(WEIGHTS)
 
 
+def test_missing_publish_date_is_not_invented_as_thirty_days_old() -> None:
+    objective = objective_score(
+        {
+            "duration_seconds": 600,
+            "views": 166_000,
+            "metadata": {"creator_subscriber_count": 1_830_000},
+        },
+        None,
+        {"status": "clear"},
+    )
+
+    performance = objective["features"]["youtube_performance"]
+
+    assert performance["published_at_known"] is False
+    assert performance["age_days"] is None
+    assert performance["views_per_day"] is None
+
+
+@pytest.mark.parametrize("age_days", [61, 108, 290])
+def test_fast_iteration_content_older_than_sixty_days_has_negative_timeliness(
+    age_days: int,
+) -> None:
+    objective = objective_score(
+        {
+            "duration_seconds": 468,
+            "views": 258_191,
+            "likes": 12_393,
+            "comments": 958,
+            "published_at": (
+                datetime.now(timezone.utc) - timedelta(days=age_days)
+            ).isoformat(),
+            "metadata": {"creator_subscriber_count": 1_830_000},
+        },
+        None,
+        {"status": "clear"},
+    )
+
+    combined = combine_score(
+        objective,
+        {
+            "candidate_id": "veo-3",
+            "content_lifecycle": "fast_iteration",
+            "audience_breadth": 72,
+            "timeliness": 70,
+            "topic": 80,
+            "political_or_current_affairs": False,
+        },
+    )
+
+    assert combined["components"]["timeliness"] < 0
+    assert combined["timeliness_policy"]["source_score"] == 70
+    assert combined["timeliness_policy"]["age_days"] == pytest.approx(
+        age_days, abs=0.1
+    )
+
+
+def test_evergreen_content_is_not_penalized_only_because_it_is_old() -> None:
+    objective = objective_score(
+        {
+            "duration_seconds": 600,
+            "views": 1_000_000,
+            "published_at": (
+                datetime.now(timezone.utc) - timedelta(days=2_000)
+            ).isoformat(),
+        },
+        None,
+        {"status": "clear"},
+    )
+
+    combined = combine_score(
+        objective,
+        {
+            "candidate_id": "evergreen-math",
+            "content_lifecycle": "evergreen",
+            "audience_breadth": 60,
+            "timeliness": 50,
+            "topic": 75,
+            "political_or_current_affairs": False,
+        },
+    )
+
+    assert combined["components"]["timeliness"] == 50
+    assert combined["hard_block"] is False
+
+
+def test_fast_iteration_content_requires_a_real_publish_date() -> None:
+    objective = objective_score(
+        {
+            "duration_seconds": 600,
+            "views": 166_000,
+        },
+        None,
+        {"status": "clear"},
+    )
+
+    combined = combine_score(
+        objective,
+        {
+            "candidate_id": "unknown-date-ai",
+            "content_lifecycle": "fast_iteration",
+            "audience_breadth": 70,
+            "timeliness": 80,
+            "topic": 80,
+            "political_or_current_affairs": False,
+        },
+    )
+
+    assert combined["hard_block"] is True
+    assert "time_sensitive_content_missing_publish_date" in combined[
+        "block_reasons"
+    ]
+
+
 def test_pi_response_enforces_full_coverage_and_politics_floor() -> None:
     ids = [f"candidate-{index}" for index in range(20)]
     scores = [
         {
             "candidate_id": candidate_id,
+            "content_lifecycle": "fast_iteration",
             "audience_breadth": 10,
             "timeliness": 20,
             "topic": 30,
@@ -181,7 +299,7 @@ def test_pi_response_enforces_full_coverage_and_politics_floor() -> None:
     ]
     result = validate_topic_editor_response(
         {
-            "protocol": "pi-minimax-topic-editor-v1",
+            "protocol": SUBJECTIVE_AGENT_VERSION,
             "model": "fake",
             "scores": scores,
         },
@@ -191,11 +309,56 @@ def test_pi_response_enforces_full_coverage_and_politics_floor() -> None:
     with pytest.raises(ValueError, match="coverage mismatch"):
         validate_topic_editor_response(
             {
-                "protocol": "pi-minimax-topic-editor-v1",
+                "protocol": SUBJECTIVE_AGENT_VERSION,
                 "scores": scores[:-1],
             },
             ids,
         )
+    invalid_lifecycle = [dict(item) for item in scores]
+    invalid_lifecycle[1]["content_lifecycle"] = "whatever_is_popular"
+    with pytest.raises(ValueError, match="content_lifecycle"):
+        validate_topic_editor_response(
+            {
+                "protocol": SUBJECTIVE_AGENT_VERSION,
+                "scores": invalid_lifecycle,
+            },
+            ids,
+        )
+
+
+def test_pi_connection_failure_is_deferred_without_consuming_job_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = tmp_path / "topic-editor.mjs"
+    script.write_text("// fixture", encoding="utf-8")
+
+    class FailedProcess:
+        returncode = 1
+        stdout = ""
+        stderr = (
+            "Error: Pi agent ended without scores: Connection error.\n"
+            "    at run (topic-editor.mjs:349:11)"
+        )
+
+    monkeypatch.setattr(
+        "transfer_hub.adapters.pi_topic_editor.subprocess.run",
+        lambda *_args, **_kwargs: FailedProcess(),
+    )
+    client = PiTopicEditorClient(
+        api_key="fixture-secret",
+        region="cn",
+        model="MiniMax-M3",
+        node_command="node",
+        script=script,
+        timeout_seconds=60,
+    )
+
+    with pytest.raises(PiTopicEditorTransientError) as raised:
+        client.score_batch(
+            [{"candidate_id": f"candidate-{index}"} for index in range(20)]
+        )
+
+    assert raised.value.retry_after_seconds == 60
 
 
 def test_exact_ten_by_two_batch_scores_and_reuses_candidate_pool() -> None:
@@ -240,6 +403,78 @@ def test_exact_ten_by_two_batch_scores_and_reuses_candidate_pool() -> None:
         assert any(
             item["cache_reused"] for item in second["payload"]["ranking"]
         )
+        refreshed_cached = [
+            item
+            for item in service.store.list_selection_scores(
+                scoring_version=SCORING_VERSION
+            )
+            if item["payload"].get("cache_reused")
+        ]
+        assert refreshed_cached
+        assert all(
+            item["payload"]["batch_id"] == second["id"]
+            and item["payload"]["timeliness_policy"]["version"]
+            == "content-lifecycle-v1"
+            for item in refreshed_cached
+        )
+
+
+def test_campaign_selection_resumes_frozen_batch_after_transient_model_failure(
+    tmp_path: Path,
+) -> None:
+    service = TransferService(configured(tmp_path))
+    service.initialize()
+    add_creators(service)
+
+    class CountingDiscovery(FakeDiscovery):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def discover_creator(self, creator, *, include_archive=False):
+            self.calls += 1
+            return super().discover_creator(
+                creator, include_archive=include_archive
+            )
+
+    class FlakyTopicEditor(FakeTopicEditor):
+        def score_batch(self, candidates, *, cached_scores=None):
+            if not self.calls:
+                self.calls.append(
+                    {
+                        "candidate_ids": [
+                            item["candidate_id"] for item in candidates
+                        ],
+                        "cached_ids": sorted(cached_scores or {}),
+                    }
+                )
+                raise PiTopicEditorTransientError("connection unavailable")
+            return super().score_batch(
+                candidates, cached_scores=cached_scores
+            )
+
+    discovery = CountingDiscovery()
+    editor = FlakyTopicEditor()
+    service.discovery = discovery
+    service.topic_editor = editor
+    service.check_candidate_duplicate = lambda candidate_id: {
+        "entity_type": "candidate",
+        "entity_id": candidate_id,
+        "status": "clear",
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    with pytest.raises(PiTopicEditorTransientError):
+        service.create_topic_selection_batch(
+            seed="campaign-1:round:1", resume=True
+        )
+    resumed = service.create_topic_selection_batch(
+        seed="campaign-1:round:1", resume=True
+    )
+
+    assert resumed["status"] == "ready_for_production"
+    assert discovery.calls == 10
+    assert len(service.store.list_selection_batches()) == 1
+    assert editor.calls[0]["candidate_ids"] == editor.calls[1]["candidate_ids"]
 
 
 def test_highest_unauthorized_topic_waits_instead_of_bypassing_rights() -> None:

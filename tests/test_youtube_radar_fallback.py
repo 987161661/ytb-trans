@@ -82,6 +82,7 @@ def test_creator_ytdlp_fallback_derives_thumbnail_when_flat_entry_omits_it(
                 "id": "video-id",
                 "url": "https://www.youtube.com/watch?v=video-id",
                 "title": "Fixture",
+                "upload_date": "20260414",
             }
         ]
     }
@@ -100,6 +101,7 @@ def test_creator_ytdlp_fallback_derives_thumbnail_when_flat_entry_omits_it(
     assert candidates[0].thumbnail_url == (
         "https://i.ytimg.com/vi/video-id/hqdefault.jpg"
     )
+    assert candidates[0].published_at == "2026-04-14T00:00:00+00:00"
 
 
 def test_followed_creator_preserves_verified_video_native_localization():
@@ -135,6 +137,7 @@ def test_followed_creator_preserves_verified_video_native_localization():
             "statistics": {"viewCount": "537417", "likeCount": "24296"},
         }
     ]
+    discovery._channel_statistics = lambda _channel_id: {}
 
     candidates = discovery.discover_creator(creator)
 

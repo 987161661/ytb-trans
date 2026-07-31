@@ -16,18 +16,18 @@ from typing import Any, Callable, Iterator
 from ..config import Settings
 
 
-BILIBILI_TITLE_PREFIX = "【中译】"
+BILIBILI_LEGACY_TITLE_PREFIX = "【中译】"
 BILIBILI_TITLE_MAX_CHARS = 80
+BILIBILI_COPYRIGHT_ORIGINAL = 1
 
 
 def format_bilibili_title(title: str) -> str:
     body = str(title).strip()
-    while body.startswith(BILIBILI_TITLE_PREFIX):
-        body = body[len(BILIBILI_TITLE_PREFIX) :].lstrip()
+    while body.startswith(BILIBILI_LEGACY_TITLE_PREFIX):
+        body = body[len(BILIBILI_LEGACY_TITLE_PREFIX) :].lstrip()
     if not body:
         raise ValueError("Bilibili title body is required")
-    available = BILIBILI_TITLE_MAX_CHARS - len(BILIBILI_TITLE_PREFIX)
-    return f"{BILIBILI_TITLE_PREFIX}{body[:available]}"
+    return body[:BILIBILI_TITLE_MAX_CHARS]
 
 
 class _RemotePublicationFound(Exception):
@@ -50,8 +50,14 @@ class BilibiliRateLimitError(RuntimeError):
         self.retry_after_seconds = retry_after_seconds
 
 
+class BilibiliTransportError(RuntimeError):
+    def __init__(self, message: str, *, retry_after_seconds: int = 60):
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
+
+
 class SocialAutoUploadAdapter:
-    """Production boundary around biliup with explicit repost attribution."""
+    """Production boundary for localized original-work submissions."""
 
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -150,7 +156,7 @@ class SocialAutoUploadAdapter:
             "publish_enabled": self.settings.publish_enabled,
             "tid": self.settings.bilibili_tid,
             "tags": self.settings.tags,
-            "copyright": 2,
+            "copyright": BILIBILI_COPYRIGHT_ORIGINAL,
             "upload_line": self.settings.bilibili_upload_line,
             "upload_limit": self.settings.bilibili_upload_limit,
             "submit_mode": self.settings.bilibili_submit_mode,
@@ -203,9 +209,7 @@ class SocialAutoUploadAdapter:
             "upload",
             str(video.resolve()),
             "--copyright",
-            "2",
-            "--source",
-            source_url,
+            str(BILIBILI_COPYRIGHT_ORIGINAL),
             "--title",
             title[:80],
             "--desc",
@@ -259,7 +263,7 @@ class SocialAutoUploadAdapter:
                 "dry_run": True,
                 "command": safe_command,
                 "publisher": "biliup",
-                "copyright": "repost",
+                "copyright": "original",
                 "source": source_url,
             }
         with self._publication_transport() as transport_proxy:
@@ -283,7 +287,7 @@ class SocialAutoUploadAdapter:
                     retry_after_seconds=cooldown,
                 )
             try:
-                result, output, attempts = self._run_upload(
+                _, output, attempts = self._run_upload(
                     command,
                     reconcile_before_retry=lambda: self._reconcile_after_attempt(
                         title, source_url
@@ -330,6 +334,8 @@ class SocialAutoUploadAdapter:
                 "command": safe_command,
                 "transport_attempts": attempts,
                 "reconciled": False,
+                "copyright": "original",
+                "source": source_url,
             }
 
     @contextmanager
@@ -482,6 +488,8 @@ class SocialAutoUploadAdapter:
             "publication_state": archive.get("state"),
             "publication_state_desc": archive.get("state_desc", ""),
             "published_at_epoch": archive.get("ptime") or archive.get("ctime"),
+            "copyright": "original",
+            "source": source_url,
         }
 
     def _run_upload(
@@ -535,6 +543,11 @@ class SocialAutoUploadAdapter:
                         )
                 time.sleep(delays[attempt - 1])
                 continue
+            if self._is_transient_transport_error(output):
+                raise BilibiliTransportError(
+                    "Bilibili transport remained unavailable after bounded "
+                    f"retries: {output[-2000:]}"
+                )
             raise RuntimeError(f"Bilibili upload failed: {output[-2000:]}")
         raise AssertionError("unreachable")
 
@@ -676,7 +689,9 @@ class SocialAutoUploadAdapter:
         if not description.strip():
             raise ValueError("Bilibili description is required")
         if not re.match(r"^https?://(?:www\.)?(?:youtube\.com|youtu\.be)/", source_url):
-            raise ValueError("a valid YouTube source URL is required for repost attribution")
+            raise ValueError(
+                "a valid YouTube source URL is required for source attribution"
+            )
 
     @staticmethod
     def _schedule_timestamp(value: str) -> int:

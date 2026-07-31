@@ -39,7 +39,6 @@ STAGE_MAP = {
     "merge_video": "render",
     "done": "done",
 }
-TERMINAL_FAILURES = {"failed", "cancelled"}
 ACTIVE_STATES = {"queued", "running", "paused"}
 ALLOWED_ARTIFACTS = {
     "final_video": ("youdub_final.mp4", True),

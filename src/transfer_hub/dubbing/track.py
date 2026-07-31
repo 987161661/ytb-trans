@@ -292,7 +292,7 @@ class TrackAssembler:
         tempo: float,
     ) -> None:
         if not self.settings.dubbing_post_tempo_min <= tempo <= self.settings.dubbing_post_tempo_max:
-            raise ValueError("post tempo is outside the configured 0.97x-1.03x range")
+            raise ValueError("post tempo is outside the configured range")
         filters = [f"aresample={self.SAMPLE_RATE}"]
         if abs(tempo - 1.0) >= 0.0001:
             filters.append(f"atempo={tempo:.5f}")

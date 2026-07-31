@@ -8,11 +8,15 @@ from io import BytesIO
 from pathlib import Path
 
 import httpx
+import pytest
 from PIL import Image
 
 from transfer_hub.adapters.comfyui_cover import ComfyUICoverClient
 from transfer_hub.adapters.minimax import MiniMaxClient, MiniMaxTransientError
-from transfer_hub.adapters.minimax_vision import MiniMaxVisionClient
+from transfer_hub.adapters.minimax_vision import (
+    MiniMaxVisionClient,
+    MiniMaxVisionTransientError,
+)
 from transfer_hub.adapters import minimax_vision
 from transfer_hub.adapters.seedream import (
     DEFAULT_MODEL,
@@ -28,7 +32,7 @@ from transfer_hub.cover_typography import (
     validate_typography_plan,
 )
 from transfer_hub.models import Candidate, LicenseStatus
-from transfer_hub.preprocess import CoverRenderer
+from transfer_hub.preprocess import CoverReferenceTransientError, CoverRenderer
 from transfer_hub.service import TransferService
 
 
@@ -370,6 +374,114 @@ def test_cover_reference_download_uses_configured_https_proxy(
     }
 
 
+def test_cover_reference_download_falls_back_to_windows_curl(
+    tmp_path: Path, monkeypatch
+) -> None:
+    image = BytesIO()
+    Image.new("RGB", (1280, 720), (20, 40, 80)).save(image, format="JPEG")
+    observed = {}
+    renderer = CoverRenderer(
+        1920,
+        1080,
+        "brand",
+        "#00A1D6",
+        "http://127.0.0.1:7890",
+    )
+    monkeypatch.setattr(
+        renderer,
+        "_open",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            OSError("SSL unexpected EOF")
+        ),
+    )
+    monkeypatch.setattr(
+        "transfer_hub.preprocess.sys.platform",
+        "win32",
+    )
+    monkeypatch.setattr(
+        "transfer_hub.preprocess.shutil.which",
+        lambda name: "curl.exe",
+    )
+
+    def run(command, **_kwargs):
+        observed["command"] = command
+        return type(
+            "Result",
+            (),
+            {"returncode": 0, "stdout": image.getvalue(), "stderr": b""},
+        )()
+
+    monkeypatch.setattr("transfer_hub.preprocess.subprocess.run", run)
+
+    output = renderer.download_reference(
+        "https://img.example/cover.jpg",
+        tmp_path / "cover.jpg",
+    )
+
+    assert output.is_file()
+    assert "--retry-all-errors" in observed["command"]
+    assert "http://127.0.0.1:7890" in observed["command"]
+
+
+def test_cover_reference_network_failure_is_deferred_not_permanent(
+    tmp_path: Path, monkeypatch
+) -> None:
+    renderer = CoverRenderer(1920, 1080, "brand", "#00A1D6")
+    monkeypatch.setattr(
+        renderer,
+        "_download_bytes",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            OSError("SSL unexpected EOF")
+        ),
+    )
+
+    with pytest.raises(CoverReferenceTransientError) as caught:
+        renderer.download_reference(
+            "https://img.example/cover.jpg",
+            tmp_path / "cover.jpg",
+        )
+
+    assert caught.value.retry_after_seconds == 60
+
+
+def test_minimax_vision_repairs_unescaped_quotes_without_losing_detected_text(
+    tmp_path: Path,
+) -> None:
+    reference = tmp_path / "reference.jpg"
+    Image.new("RGB", (1280, 720), (20, 40, 80)).save(
+        reference, format="JPEG"
+    )
+    raw = (
+        '{"detected_text":[{"source":"Can You Evolve to FLY?",'
+        '"chinese":"人类能进化出飞行能力吗？"}],'
+        '"seedream_prompt":"只将英文"Can You Evolve to FLY?"替换为'
+        '"人类能进化出飞行能力吗？"，保持人物、背景、构图、配色、'
+        '光影、字体大小、描边、阴影和排版不变，不增加其他内容。"}'
+    )
+    client = MiniMaxVisionClient(
+        api_key="configured-secret",
+        region="cn",
+        transport=lambda *_args: raw,
+    )
+
+    result = client.localize_cover(
+        reference,
+        {
+            "title": "Could Humans Evolve Flight?",
+            "topic": "biology",
+            "creator_name": "Creator",
+        },
+    )
+
+    assert result["response_format"] == "repaired_json"
+    assert result["detected_text"] == [
+        {
+            "source": "Can You Evolve to FLY?",
+            "chinese": "人类能进化出飞行能力吗？",
+        }
+    ]
+
+
 def test_network_https_proxy_loads_from_config(tmp_path: Path) -> None:
     config_path = tmp_path / "config.toml"
     config_path.write_text(
@@ -500,6 +612,57 @@ def test_minimax_mcp_uses_official_image_source_argument(
     ]
     assert arguments["image_source"] == str(reference.resolve())
     assert "image_url" not in arguments
+
+
+def test_minimax_mcp_passes_configured_proxy_to_child_environment(
+    tmp_path: Path, monkeypatch
+) -> None:
+    reference = tmp_path / "origin.jpg"
+    Image.new("RGB", (1280, 720), (10, 30, 60)).save(reference)
+    captured = {}
+
+    class FakeProcess:
+        def __init__(self, *args, **kwargs):
+            captured["env"] = kwargs["env"]
+
+        def communicate(self, wire, timeout):
+            result = {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {
+                    "content": [{"type": "text", "text": '{"ok":true}'}],
+                    "isError": False,
+                },
+            }
+            return json.dumps(result) + "\n", ""
+
+    monkeypatch.setattr(minimax_vision.subprocess, "Popen", FakeProcess)
+    client = MiniMaxVisionClient(
+        api_key="key",
+        region="cn",
+        https_proxy="http://127.0.0.1:7890",
+    )
+
+    assert client._mcp_transport(reference, "analyze", 30) == '{"ok":true}'
+    assert captured["env"]["HTTPS_PROXY"] == "http://127.0.0.1:7890"
+    assert captured["env"]["HTTP_PROXY"] == "http://127.0.0.1:7890"
+    assert captured["env"]["https_proxy"] == "http://127.0.0.1:7890"
+    assert captured["env"]["http_proxy"] == "http://127.0.0.1:7890"
+
+
+def test_minimax_vision_classifies_official_vlm_tls_failure_as_transient() -> None:
+    raw = (
+        "Failed to perform VLM analysis: Request failed: "
+        "HTTPSConnectionPool(host='api.minimaxi.com', port=443): "
+        "Max retries exceeded with url: /v1/coding_plan/vlm "
+        "(Caused by SSLError(SSLEOFError(8, "
+        "'EOF occurred in violation of protocol (_ssl.c:1017)')))"
+    )
+
+    with pytest.raises(MiniMaxVisionTransientError) as caught:
+        MiniMaxVisionClient(api_key="key", region="cn").parse_cover_plan(raw)
+
+    assert caught.value.retry_after_seconds == 60
 
 
 def test_minimax_vision_accepts_detailed_chinese_text_plan(
@@ -806,6 +969,93 @@ def test_primary_title_and_comfyui_workflow_are_deterministic() -> None:
     assert workflow["16"]["inputs"]["width"] == 1280
     assert workflow["16"]["inputs"]["height"] == 720
     assert workflow["19"]["class_type"] == "SaveImage"
+
+
+def test_primary_title_returns_none_when_detected_text_does_not_change() -> None:
+    assert (
+        primary_title_replacement(
+            {
+                "detected_text": [
+                    {"source": "2025", "chinese": "2025"},
+                    {"source": "2026", "chinese": "2026"},
+                ]
+            }
+        )
+        is None
+    )
+
+
+def test_generate_cover_preserves_source_when_no_text_needs_localization(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        root=tmp_path,
+        database=tmp_path / "data.db",
+        work_dir=tmp_path / "work",
+        model_path=tmp_path / "model.json",
+        minimax_api_key="minimax-test-key",
+        cover_ai_enabled=True,
+        cover_typography_enabled=True,
+    )
+    service = TransferService(settings)
+    service.initialize()
+    item = Candidate(
+        id="candidate-no-cover-text-change",
+        source_id="source-no-cover-text-change",
+        source_url="https://youtube.example/watch?v=no-cover-text-change",
+        creator_id="creator",
+        creator_name="Science Creator",
+        title="The humans are not real",
+        topic="technology",
+        published_at=datetime.now(timezone.utc).isoformat(),
+        license_status=LicenseStatus.AUTHORIZED,
+        authorization_ref="contract://cover",
+    )
+    service.ingest(item)
+    reference = tmp_path / "reference.png"
+    Image.new("RGB", (480, 360), (21, 42, 63)).save(reference)
+    vision_calls = 0
+    clean_calls = 0
+
+    def vision_transport(_image, _prompt, _timeout):
+        nonlocal vision_calls
+        vision_calls += 1
+        return json.dumps(
+            {
+                "detected_text": [
+                    {"source": "2025", "chinese": "2025"},
+                    {"source": "2026", "chinese": "2026"},
+                ],
+                "seedream_prompt": (
+                    "保留原封面的全部人物、年份标签、构图、颜色和视觉元素，"
+                    "不添加或删除任何内容。"
+                ),
+            },
+            ensure_ascii=False,
+        )
+
+    def clean_plate(*_args, **_kwargs):
+        nonlocal clean_calls
+        clean_calls += 1
+        raise AssertionError("clean plate generation must be skipped")
+
+    service.minimax_vision.transport = vision_transport
+    service.comfyui_cover.generate_clean_plate = clean_plate
+
+    first = service.generate_cover(item.id, reference_image=str(reference))
+    second = service.generate_cover(item.id, reference_image=str(reference))
+
+    assert first["provider"] == "source-cover-preserved"
+    assert first["protocol"] == "source-cover-no-text-change-v1"
+    assert first["localization_required"] is False
+    assert first["reason"] == "no_translatable_text"
+    assert first["primary_replacement"] is None
+    assert first["image"] == {"width": 1280, "height": 960}
+    assert second["cached"] is True
+    assert vision_calls == 1
+    assert clean_calls == 0
+    with Image.open(first["cover"]) as generated:
+        assert generated.getpixel((0, 0)) == (21, 42, 63)
 
 
 def test_generate_cover_uses_minimax_selected_local_typography_and_caches(

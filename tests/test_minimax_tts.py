@@ -11,6 +11,7 @@ import pytest
 
 from transfer_hub.adapters import minimax
 from transfer_hub.adapters.minimax import MiniMaxClient
+from transfer_hub.adapters import minimax_tts
 from transfer_hub.adapters.minimax_tts import MiniMaxTTSAdapter, tts_endpoint_for
 from transfer_hub.config import Settings
 
@@ -83,6 +84,7 @@ def test_minimax_stream_uses_configured_https_proxy(
             return Response()
 
     monkeypatch.setattr(minimax.httpx, "Client", Client)
+    monkeypatch.setattr(minimax.sys, "platform", "linux")
     client = MiniMaxClient(
         api_key="configured-secret",
         region="cn",
@@ -133,6 +135,7 @@ def test_minimax_empty_stream_is_classified_as_transient(
             return Response()
 
     monkeypatch.setattr(minimax.httpx, "Client", Client)
+    monkeypatch.setattr(minimax.sys, "platform", "linux")
     client = MiniMaxClient(api_key="configured-secret", region="cn")
 
     with pytest.raises(
@@ -145,6 +148,90 @@ def test_minimax_empty_stream_is_classified_as_transient(
             {"model": "MiniMax-M3", "stream": True},
             30,
         )
+
+
+def test_minimax_stream_falls_back_to_windows_curl_after_openssl_eof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Client:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        @staticmethod
+        def stream(*_args, **_kwargs):
+            raise httpx.ConnectError(
+                "[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred"
+            )
+
+    monkeypatch.setattr(minimax.httpx, "Client", Client)
+    monkeypatch.setattr(minimax.sys, "platform", "win32")
+    monkeypatch.setattr(minimax.shutil, "which", lambda name: "curl.exe")
+    client = MiniMaxClient(api_key="configured-secret", region="cn")
+    observed = {}
+
+    def curl_transport(endpoint, headers, payload, timeout):
+        observed.update(
+            endpoint=endpoint,
+            headers=headers,
+            payload=payload,
+            timeout=timeout,
+        )
+        return {
+            "choices": [{"message": {"content": "OK"}}],
+            "base_resp": {"status_code": 0},
+        }
+
+    monkeypatch.setattr(client, "_curl_stream_transport", curl_transport)
+
+    result = client._complete(
+        [{"role": "user", "content": "OK"}],
+        max_completion_tokens=256,
+        temperature=0.01,
+        stream=True,
+        max_attempts=1,
+    )
+
+    assert result == "OK"
+    assert observed["endpoint"] == client.stream_endpoint
+    assert observed["payload"]["stream"] is True
+
+
+def test_minimax_windows_stream_prefers_curl_before_httpx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(minimax.sys, "platform", "win32")
+    monkeypatch.setattr(minimax.shutil, "which", lambda name: "curl.exe")
+
+    class Client:
+        def __init__(self, **_kwargs):
+            raise AssertionError("Windows stream must not start with OpenSSL")
+
+    monkeypatch.setattr(minimax.httpx, "Client", Client)
+    client = MiniMaxClient(api_key="configured-secret", region="cn")
+    monkeypatch.setattr(
+        client,
+        "_curl_stream_transport",
+        lambda *_args: {
+            "choices": [{"message": {"content": "OK"}}],
+            "base_resp": {"status_code": 0},
+        },
+    )
+
+    result = client._complete(
+        [{"role": "user", "content": "OK"}],
+        max_completion_tokens=256,
+        temperature=0.01,
+        stream=True,
+        max_attempts=1,
+    )
+
+    assert result == "OK"
 
 
 def test_minimax_tts_client_uses_configured_https_proxy(
@@ -167,6 +254,75 @@ def test_minimax_tts_client_uses_configured_https_proxy(
     MiniMaxTTSAdapter(settings)
 
     assert observed["proxy"] == "http://127.0.0.1:7890"
+
+
+def test_minimax_tts_windows_prefers_curl_before_httpx(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = _settings(tmp_path)
+    adapter = MiniMaxTTSAdapter(settings)
+    observed: dict = {}
+    monkeypatch.setattr(minimax_tts.sys, "platform", "win32")
+    monkeypatch.setattr(
+        minimax_tts.shutil,
+        "which",
+        lambda name: "C:/Windows/System32/curl.exe",
+    )
+
+    def curl_post(endpoint, payload):
+        observed.update(endpoint=endpoint, payload=payload)
+        return {
+            "system_voice": [{"voice_id": settings.minimax_tts_voice_id}],
+            "base_resp": {"status_code": 0},
+        }
+
+    monkeypatch.setattr(adapter, "_curl_post_json", curl_post)
+
+    def httpx_post(*_args, **_kwargs):
+        raise AssertionError("Windows production TTS must not start with OpenSSL")
+
+    monkeypatch.setattr(adapter.client, "post", httpx_post)
+
+    assert adapter.available_system_voices() == (
+        settings.minimax_tts_voice_id,
+    )
+    assert observed["endpoint"] == adapter.voice_endpoint
+    assert observed["payload"] == {"voice_type": "system"}
+
+
+def test_minimax_tts_injected_client_remains_authoritative_on_windows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(minimax_tts.sys, "platform", "win32")
+    monkeypatch.setattr(
+        minimax_tts.shutil,
+        "which",
+        lambda name: "C:/Windows/System32/curl.exe",
+    )
+    client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(
+                200,
+                json={
+                    "system_voice": [{"voice_id": "male-qn-qingse"}],
+                    "base_resp": {"status_code": 0},
+                },
+            )
+        )
+    )
+    adapter = MiniMaxTTSAdapter(_settings(tmp_path), client=client)
+
+    monkeypatch.setattr(
+        adapter,
+        "_curl_post_json",
+        lambda *_args: (_ for _ in ()).throw(
+            AssertionError("injected test client must remain authoritative")
+        ),
+    )
+
+    assert adapter.available_system_voices() == ("male-qn-qingse",)
 
 
 def test_synthesize_uses_token_plan_key_and_writes_valid_wav(
@@ -263,6 +419,34 @@ def test_krillin_prepares_full_context_subtitle_for_dubbing(
         encoding="utf-8"
     ).endswith("自然中文。\n")
     assert (workdir / "bilingual_srt.srt").exists()
+    master = json.loads(
+        (workdir / "chinese_master_script.json").read_text(encoding="utf-8")
+    )
+    assert master["semantic_rewrite_allowed"] is False
+    assert master["cues"][0]["text"] in (
+        workdir / "target_language_srt.srt"
+    ).read_text(encoding="utf-8")
+
+
+def test_production_uses_frozen_master_text_instead_of_model_rewriting(
+    tmp_path: Path,
+) -> None:
+    from transfer_hub.dubbing.spoken_text import (
+        IdentitySpokenTextPlanner,
+        MiniMaxSpokenTextPlanner,
+    )
+    from transfer_hub.service import TransferService
+
+    service = TransferService(_settings(tmp_path))
+
+    assert isinstance(
+        service.krillin.dubbing_v2.spoken_text_planner,
+        IdentitySpokenTextPlanner,
+    )
+    assert isinstance(
+        service.krillin.voxcpm_dubbing.spoken_text_planner,
+        MiniMaxSpokenTextPlanner,
+    )
 
 
 def test_native_localization_deterministically_selects_prepared_subtitle(

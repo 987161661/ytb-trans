@@ -409,7 +409,7 @@ def enqueue_localize(
             "profile": body.profile,
         },
         idempotency_key=(
-            f"localize:v5:{candidate_id}:{candidate.get('source_id')}:"
+            f"localize:v6:{candidate_id}:{candidate.get('source_id')}:"
             f"{body.execute}:{selected_engine}:"
             f"{body.profile or 'default'}"
         ),

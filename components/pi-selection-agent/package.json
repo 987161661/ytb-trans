@@ -8,7 +8,8 @@
   },
   "scripts": {
     "check": "node --check index.mjs",
-    "self-test": "node index.mjs --self-test"
+    "self-test": "node index.mjs --self-test",
+    "transport-self-test": "node curl-fetch.mjs --self-test"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "0.82.1",

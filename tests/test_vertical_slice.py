@@ -9,10 +9,14 @@ from pathlib import Path
 
 from transfer_hub.config import Settings
 from transfer_hub.adapters.minimax import CandidateIntelligence
-from transfer_hub.dubbing.spoken_text import SPOKEN_TEXT_PROTOCOL
+from transfer_hub.dubbing.master_script import write_chinese_master_script
+from transfer_hub.dubbing.spoken_text import (
+    MASTER_SCRIPT_SPOKEN_TEXT_PROTOCOL,
+)
+from transfer_hub.dubbing.contracts import SubtitleCue
 from transfer_hub.models import Candidate, LicenseStatus
 from transfer_hub.pipeline_monitor import pipeline_snapshot
-from transfer_hub.service import TransferService
+from transfer_hub.service import SourceNotLocalizableError, TransferService
 
 
 def settings(root: Path, min_samples: int = 3) -> Settings:
@@ -100,12 +104,13 @@ def add_valid_dubbing_v2_evidence(
         },
         "spoken_text_plan": {
             "ok": True,
-            "protocol": SPOKEN_TEXT_PROTOCOL,
-            "model": "MiniMax-M3",
-            "input_hash": "plan-hash",
+            "protocol": MASTER_SCRIPT_SPOKEN_TEXT_PROTOCOL,
             "utterance_count": 1,
-            "model_decision": True,
-            "reviewed_by_model": True,
+            "semantic_rewrite": False,
+            "reviewed_by_model": False,
+            "model_calls": 0,
+            "source_text_hash": "same",
+            "output_text_hash": "same",
             "utterances": [
                 {
                     "id": "utt-00001",
@@ -117,6 +122,8 @@ def add_valid_dubbing_v2_evidence(
             "protocol": "speaker-aware-elastic-dubbing-v2",
             "quality_gate_version": "speech-integrity-gate-v2.3",
             "all_passed": True,
+            "semantic_continuity_passed": True,
+            "semantic_continuity_violations": [],
             "segments": [
                 {
                     "utterance_id": "utt-00001",
@@ -172,6 +179,16 @@ def add_valid_dubbing_v2_evidence(
         candidate_id,
         "dubbing_subtitle",
         dubbed_subtitle,
+    )
+    master_script = root / f"{candidate_id}-chinese-master-script.json"
+    write_chinese_master_script(
+        [SubtitleCue(1, 0, 1_000, text)],
+        master_script,
+    )
+    service.store.save_artifact(
+        candidate_id,
+        "chinese_master_script",
+        master_script,
     )
     for kind, payload in payloads.items():
         path = root / f"{candidate_id}-{kind}.json"
@@ -269,7 +286,7 @@ class VerticalSliceTest(unittest.TestCase):
             self.assertTrue(publish["dry_run"])
             self.assertIn("bilibili", publish["command"])
 
-    def test_executed_publish_uses_chinese_title_and_requires_bvid(self) -> None:
+    def test_executed_publish_uses_source_title_and_requires_bvid(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             configured = settings(Path(temp))
             configured = Settings(
@@ -308,7 +325,10 @@ class VerticalSliceTest(unittest.TestCase):
 
             result = service.publish("candidate-9", execute=True)
 
-            self.assertEqual(observed["title"], "【中译】中文生产标题")
+            self.assertEqual(
+                observed["title"],
+                "Why the universe behaves this way 9",
+            )
             self.assertEqual(result["bvid"], "BV1ab411c7DE")
             stored = service.store.get_candidate("candidate-9")
             self.assertEqual(stored["state"], "published")
@@ -805,6 +825,49 @@ class VerticalSliceTest(unittest.TestCase):
             self.assertTrue(result["localization"]["cached"])
             self.assertTrue(result["quality_gate"]["cached"])
 
+    def test_production_resumes_localization_when_only_cover_is_incomplete(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            service = TransferService(settings(Path(temp)))
+            service.initialize()
+            service.ingest(candidate(27))
+            service.store.update_candidate("candidate-27", state="approved")
+            for kind, content in {
+                "minimax_contextual_subtitle": b"subtitle",
+                "background_audio": b"background",
+                "tts_audio": b"speech",
+                "final_video": b"video",
+            }.items():
+                path = Path(temp) / f"{kind}.bin"
+                path.write_bytes(content)
+                service.store.save_artifact("candidate-27", kind, path)
+            add_valid_dubbing_v2_evidence(
+                service,
+                "candidate-27",
+                Path(temp),
+            )
+
+            def should_not_rerun(*_args, **_kwargs):
+                raise AssertionError("completed localization must be resumed")
+
+            service.localize = should_not_rerun
+            service.enrich_candidate = lambda *_args, **_kwargs: {
+                "chinese_title": "cached title"
+            }
+            service.prepare = lambda *_args, **_kwargs: {"cover": "prepared"}
+            service.quality_gate = lambda *_args, **_kwargs: {"ok": True}
+
+            result = service.run_production(
+                "candidate-27", execute_publish=False
+            )
+
+            self.assertTrue(result["localization"]["cached"])
+            self.assertEqual(
+                result["localization"]["cache_reason"],
+                "validated localization artifacts matched",
+            )
+
     def test_quality_gate_accepts_same_provider_timing_recalibration(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -1019,8 +1082,10 @@ class VerticalSliceTest(unittest.TestCase):
                 allow_unattended_dedupe(service, item.id)
 
             selection_batches = []
+            selection_seeds = []
 
             def selection_batch(**_kwargs):
+                selection_seeds.append(_kwargs.get("seed"))
                 available = [
                     service.store.get_candidate(candidate_id)
                     for candidate_id in ("candidate-26", "candidate-27")
@@ -1079,8 +1144,115 @@ class VerticalSliceTest(unittest.TestCase):
             self.assertEqual(result["published_count"], 2)
             self.assertEqual(len(set(selected)), 2)
             self.assertEqual(len(selection_batches), 2)
+            self.assertEqual(
+                selection_seeds,
+                [
+                    "production-campaign-selection-v1:campaign-test:round:1",
+                    "production-campaign-selection-v1:campaign-test:round:2",
+                ],
+            )
             self.assertEqual(resumed["published_count"], 2)
             self.assertTrue(resumed["resumed"])
+
+    def test_campaign_rejects_no_dialogue_source_and_replaces_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            configured = Settings(
+                **{
+                    **settings(Path(temp)).__dict__,
+                    "unattended_mode": True,
+                    "publish_enabled": True,
+                }
+            )
+            service = TransferService(configured)
+            service.initialize()
+            creator = service.add_creator(
+                "Authorized Creator",
+                "https://www.youtube.com/@authorized/videos",
+                "UC-authorized",
+                ["science"],
+                "authorized",
+                "contract://creator",
+            )
+            for index in (26, 27):
+                item = candidate(index)
+                item.creator_id = creator["id"]
+                item.creator_name = creator["name"]
+                service.ingest(item)
+                allow_unattended_dedupe(service, item.id)
+
+            selection_seeds = []
+
+            def selection_batch(**_kwargs):
+                selection_seeds.append(_kwargs.get("seed"))
+                available = [
+                    service.store.get_candidate(candidate_id)
+                    for candidate_id in ("candidate-26", "candidate-27")
+                    if service.store.get_candidate(candidate_id)["state"]
+                    not in {"published", "rejected"}
+                ]
+                current = available[0]
+                return {
+                    "id": f"batch-{current['id']}",
+                    "status": "ready_for_production",
+                    "selected_candidate_id": current["id"],
+                    "payload": {
+                        "ranking": [
+                            {
+                                "candidate_id": current["id"],
+                                "total_score": 75,
+                            }
+                        ]
+                    },
+                }
+
+            service.create_topic_selection_batch = selection_batch
+            attempted = []
+
+            def production(candidate_id, **_kwargs):
+                attempted.append(candidate_id)
+                if candidate_id == "candidate-26":
+                    raise SourceNotLocalizableError("no dialogue")
+                bvid = "BV1234567890"
+                current = service.store.get_candidate(candidate_id)
+                metadata = dict(current.get("metadata") or {})
+                metadata["bilibili_bvid"] = bvid
+                service.store.update_candidate(
+                    candidate_id,
+                    state="published",
+                    metadata=metadata,
+                )
+                return {
+                    "candidate_id": candidate_id,
+                    "published": True,
+                    "publication": {"bvid": bvid},
+                }
+
+            service.run_production = production
+
+            result = service.run_production_campaign(
+                "campaign-no-dialogue",
+                target_count=1,
+            )
+
+            rejected = service.store.get_candidate("candidate-26")
+            assert attempted == ["candidate-26", "candidate-27"]
+            assert selection_seeds == [
+                (
+                    "production-campaign-selection-v1:"
+                    "campaign-no-dialogue:round:1"
+                ),
+                (
+                    "production-campaign-selection-v1:"
+                    "campaign-no-dialogue:round:1:attempt:2"
+                ),
+            ]
+            assert rejected["state"] == "rejected"
+            assert (
+                rejected["metadata"]["production_campaign"]["status"]
+                == "rejected_not_localizable"
+            )
+            assert result["published_count"] == 1
+            assert result["publications"][0]["candidate_id"] == "candidate-27"
 
     def test_subtitle_and_audio_separation_run_in_parallel(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

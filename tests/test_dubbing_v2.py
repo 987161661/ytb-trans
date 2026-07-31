@@ -28,7 +28,30 @@ from transfer_hub.dubbing import (
 )
 from transfer_hub.dubbing.analysis import LocalAudioAnalysisClient
 from transfer_hub.dubbing.fallback.indextts2 import IndexTTS2Provider
-from transfer_hub.dubbing.subtitles import _rolling_text_chunks
+from transfer_hub.dubbing.subtitles import (
+    _rolling_text_chunks,
+    is_non_speech_caption,
+)
+from transfer_hub.dubbing.contracts import DubbingUtterance
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("[music]", True),
+        (">> [music]", True),
+        ("＞＞【音乐】", True),
+        ("[applause]", True),
+        (">> Hello there.", False),
+        ("[This sentence is spoken aloud.]", False),
+        ("Music changes how we feel.", False),
+    ],
+)
+def test_non_speech_caption_classification_is_structural(
+    text: str,
+    expected: bool,
+) -> None:
+    assert is_non_speech_caption(text) is expected
 
 
 def _turn(
@@ -97,11 +120,11 @@ utterance_max_chars = 999
         "speech-integrity-gate-v2.3"
     )
     assert settings.dubbing_post_tempo_min == 0.97
-    assert settings.dubbing_post_tempo_max == 1.25
+    assert settings.dubbing_post_tempo_max == 1.5
     assert settings.dubbing_asr_max_cer == 0.02
     assert settings.dubbing_tail_margin_ms == 80
-    assert settings.dubbing_tts_concurrency == 2
-    assert settings.dubbing_tts_rpm == 8
+    assert settings.dubbing_tts_concurrency == 4
+    assert settings.dubbing_tts_rpm == 30
     assert settings.dubbing_utterance_min_seconds == 4.0
     assert settings.dubbing_utterance_max_seconds == 12.0
     assert settings.dubbing_utterance_max_chars == 80
@@ -293,6 +316,87 @@ def test_boundary_intrusion_wins_over_an_incidental_punctuation_split() -> None:
     assert script.cue_reconciliations[0].mode == "boundary_intrusion"
 
 
+def test_script_aligns_a_short_crossing_turn_to_the_next_subtitle_cue() -> None:
+    script = DubbingScriptBuilder().build(
+        [
+            SubtitleCue(
+                48,
+                212_120,
+                218_400,
+                "这意味着它会把你细胞里的水吸走，让你脱水。"
+                "对，就是这样，祝你今天愉快。",
+            ),
+            SubtitleCue(
+                49,
+                218_400,
+                222_640,
+                "平衡梯度的过程叫扩散，会自动发生，但是——",
+            ),
+        ],
+        SourceAudioAnalysis(
+            model_versions={},
+            turns=(
+                _turn("speaker_2", 202_960, 217_840),
+                _turn("speaker_1", 217_920, 449_120),
+            ),
+        ),
+        {
+            "speaker_1": {
+                "role": "host",
+                "cloud_voice_id": "voice-a",
+                "local_voice_ref": "a.wav",
+            },
+            "speaker_2": {
+                "role": "guest_1",
+                "cloud_voice_id": "voice-b",
+                "local_voice_ref": "b.wav",
+            },
+        },
+    )
+
+    assert script.cue_reconciliations[0].mode == (
+        "subtitle_boundary_alignment"
+    )
+    assert script.cue_reconciliations[0].selected_speaker_id == "speaker_2"
+    assert script.utterances[0].speaker_id == "speaker_2"
+    assert script.utterances[0].spoken_text.endswith("祝你今天愉快。")
+
+
+def test_punctuation_partition_never_leaves_a_speaker_without_text() -> None:
+    builder = DubbingScriptBuilder(max_subtitle_boundary_drift_ms=0)
+    text = "第一段，第二段。第三段，第四段，第五段。"
+    script = builder.build(
+        [SubtitleCue(1, 0, 6_200, text)],
+        SourceAudioAnalysis(
+            model_versions={},
+            turns=(
+                _turn("speaker_a", 0, 5_720),
+                _turn("speaker_b", 5_720, 6_200),
+            ),
+        ),
+        {
+            "speaker_a": {
+                "role": "host",
+                "cloud_voice_id": "voice-a",
+                "local_voice_ref": "a.wav",
+            },
+            "speaker_b": {
+                "role": "guest_1",
+                "cloud_voice_id": "voice-b",
+                "local_voice_ref": "b.wav",
+            },
+        },
+    )
+
+    assert script.utterances[0].speaker_id == "speaker_a"
+    assert script.utterances[-1].speaker_id == "speaker_b"
+    assert {
+        item.speaker_id for item in script.utterances
+    } == {"speaker_a", "speaker_b"}
+    assert all(item.spoken_text for item in script.utterances)
+    assert "".join(item.spoken_text for item in script.utterances) == text
+
+
 def test_script_reconciles_a_near_even_transition_from_local_context() -> None:
     script = DubbingScriptBuilder().build(
         [
@@ -388,6 +492,64 @@ def test_reconciliation_absorbs_repeated_micro_turn_label_jitter() -> None:
     assert len(script.utterances) == 1
     assert script.utterances[0].speaker_id == "speaker_b"
     assert script.cue_reconciliations[0].mode == "dominant_overlap"
+
+
+def test_reconciliation_does_not_count_silence_between_same_speaker_turns() -> None:
+    cast = {
+        "speaker_a": {
+            "role": "host",
+            "cloud_voice_id": "voice-a",
+            "local_voice_ref": "a.wav",
+        },
+        "speaker_b": {
+            "role": "guest_1",
+            "cloud_voice_id": "voice-b",
+            "local_voice_ref": "b.wav",
+        },
+    }
+    script = DubbingScriptBuilder().build(
+        [SubtitleCue(1, 0, 2_640, "Still the same narrator.")],
+        SourceAudioAnalysis(
+            model_versions={},
+            turns=(
+                _turn("speaker_a", 140, 540),
+                _turn("speaker_b", 620, 700),
+                _turn("speaker_b", 940, 1_020),
+                _turn("speaker_a", 1_020, 1_420),
+                _turn("speaker_a", 1_500, 1_580),
+                _turn("speaker_b", 1_660, 1_820),
+            ),
+        ),
+        cast,
+    )
+
+    assert len(script.utterances) == 1
+    assert script.utterances[0].speaker_id == "speaker_a"
+    assert script.cue_reconciliations[0].mode == "dominant_overlap"
+
+
+def test_same_speaker_silence_is_not_a_voice_change() -> None:
+    script = DubbingScriptBuilder().build(
+        [SubtitleCue(1, 0, 3_000, "One continuous sentence.")],
+        SourceAudioAnalysis(
+            model_versions={},
+            turns=(
+                _turn("speaker_a", 0, 1_000),
+                _turn("speaker_a", 1_200, 3_000),
+            ),
+        ),
+        {
+            "speaker_a": {
+                "role": "host",
+                "cloud_voice_id": "voice-a",
+                "local_voice_ref": "a.wav",
+            },
+        },
+    )
+
+    assert len(script.utterances) == 1
+    assert script.utterances[0].spoken_text == "One continuous sentence."
+    assert script.utterances[0].speaker_id == "speaker_a"
 
 
 def test_script_preserves_repeated_speaker_order_within_one_cue() -> None:
@@ -1099,6 +1261,56 @@ def test_scheduler_allows_same_speaker_to_cross_a_cut_within_three_seconds() -> 
     assert scheduled[1].drift_ms == 700
 
 
+def test_scheduler_caps_same_sentence_continuation_pauses() -> None:
+    def utterance(
+        item_id: str,
+        text: str,
+        start_ms: int,
+        end_ms: int,
+        *,
+        continues_previous: bool = False,
+    ) -> DubbingUtterance:
+        return DubbingUtterance(
+            utterance_id=item_id,
+            cue_ids=(int(item_id[-1]),),
+            speaker_id="voxcpm-reference-channel",
+            role="",
+            spoken_text=text,
+            subtitle_text=text,
+            original_start_ms=start_ms,
+            original_end_ms=end_ms,
+            elastic_start_ms=start_ms,
+            elastic_end_ms=end_ms,
+            emotion="",
+            speech_rate=1.0,
+            energy=0.0,
+            relative_pitch=0.0,
+            pause_ms=0,
+            cloud_voice_id="",
+            local_voice_ref="",
+            continues_previous=continues_previous,
+        )
+
+    scheduled = DubbingScheduler(max_drift_ms=3_000).schedule(
+        [
+            utterance("sentence-1", "你吞下去，等它", 0, 4_000),
+            utterance(
+                "sentence-2",
+                "到了胃里。",
+                5_000,
+                8_000,
+                continues_previous=True,
+            ),
+        ],
+        [3_000, 2_000],
+        video_duration_ms=10_000,
+    )
+
+    assert scheduled[0].end_ms == 3_000
+    assert scheduled[1].start_ms == 3_350
+    assert scheduled[1].start_ms - scheduled[0].end_ms <= 350
+
+
 def test_scheduler_reclaims_prior_same_speaker_drift_for_a_later_line() -> None:
     script = DubbingScriptBuilder(max_utterance_ms=6000).build(
         [
@@ -1344,6 +1556,42 @@ def test_validator_protects_quoted_chinese_proper_nouns_beyond_cer() -> None:
     assert "protected_terms" in result.failures
 
 
+def test_validator_does_not_treat_single_quoted_han_as_a_proper_noun() -> None:
+    validator = SpeechValidator(max_cer=0.02, tail_margin_ms=80)
+
+    result = validator.validate(
+        "小数点可以到处「漂」。",
+        {
+            "transcript": "小数点可以到处飘。",
+            "words": [{"text": "飘", "start_ms": 0, "end_ms": 900}],
+            "audio_duration_ms": 1000,
+            "clipped": False,
+            "long_silence_ms": 0,
+        },
+    )
+
+    assert "漂" not in result.protected_terms
+    assert "漂" not in result.missing_protected_terms
+
+
+def test_validator_protects_ascii_inside_composite_quote_not_its_punctuation() -> None:
+    validator = SpeechValidator(max_cer=0.02, tail_margin_ms=80)
+
+    result = validator.validate(
+        "末尾用一个「空字符（NUL）」标记结束。",
+        {
+            "transcript": "末尾用一个空字符 NUL 标记结束。",
+            "words": [{"text": "结束", "start_ms": 0, "end_ms": 900}],
+            "audio_duration_ms": 1000,
+            "clipped": False,
+            "long_silence_ms": 0,
+        },
+    )
+
+    assert result.protected_terms == ("NUL",)
+    assert result.missing_protected_terms == ()
+
+
 def test_minimax_is_a_provider_not_an_index_adapter(tmp_path: Path) -> None:
     del tmp_path
     assert MiniMaxTTSAdapter.__bases__ == (object,)
@@ -1558,3 +1806,158 @@ def test_index_fallback_uses_only_the_synthetic_role_reference(
     assert observed["emotion"] == "sad"
     assert "source_audio" not in observed
     assert result.provider == "indextts2"
+
+
+def test_index_fallback_applies_requested_speed_with_post_tempo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reference = tmp_path / "host.wav"
+    reference.write_bytes(_wav_bytes())
+    (tmp_path / "manifest.json").write_text(
+        json.dumps(
+            {
+                "source_audio_used": False,
+                "contains_real_person_embedding": False,
+                "voices": {
+                    "host": {
+                        "path": str(reference.resolve()),
+                        "sha256": hashlib.sha256(
+                            reference.read_bytes()
+                        ).hexdigest(),
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    synthesis_calls = 0
+
+    def transport(_request: httpx.Request) -> httpx.Response:
+        nonlocal synthesis_calls
+        synthesis_calls += 1
+        return httpx.Response(200, content=_wav_bytes(0.1))
+
+    provider = IndexTTS2Provider(
+        _settings(tmp_path),
+        client=httpx.Client(
+            base_url="http://127.0.0.1:8080",
+            transport=httpx.MockTransport(transport),
+        ),
+    )
+    observed: dict = {}
+
+    def apply_post_tempo(path: Path, speed: float) -> None:
+        observed.update(path=path, speed=speed)
+        path.write_bytes(_wav_bytes(0.05))
+
+    monkeypatch.setattr(
+        provider,
+        "_apply_post_tempo",
+        apply_post_tempo,
+        raising=False,
+    )
+    output = tmp_path / "fallback-fast.wav"
+
+    result = provider.synthesize_request(
+        SynthesisRequest(
+            utterance_id="utt-fast",
+            spoken_text="统一加速后仍需重新校验。",
+            voice_id="unused-cloud-voice",
+            speed=1.2,
+            pitch=0,
+            volume=1.0,
+            emotion="neutral",
+            local_voice_ref=str(reference),
+        ),
+        output,
+    )
+
+    assert observed == {"path": output, "speed": 1.2}
+    assert result.duration_ms == 120
+    assert result.receipt["requested_speed"] == 1.2
+    assert result.receipt["applied_speed"] == 1.2
+    assert result.receipt["synthesis_revision"] == (
+        "indextts2-post-tempo-v1"
+    )
+    second = provider.synthesize_request(
+        SynthesisRequest(
+            utterance_id="utt-fast-retry",
+            spoken_text="统一加速后仍需重新校验。",
+            voice_id="unused-cloud-voice",
+            speed=1.1,
+            pitch=0,
+            volume=1.0,
+            emotion="neutral",
+            local_voice_ref=str(reference),
+        ),
+        tmp_path / "fallback-fast-retry.wav",
+    )
+
+    assert synthesis_calls == 1
+    assert result.receipt["raw_cache_hit"] is False
+    assert second.receipt["raw_cache_hit"] is True
+
+
+def test_index_fallback_recovers_only_validated_legacy_natural_audio(
+    tmp_path: Path,
+) -> None:
+    provider = IndexTTS2Provider(
+        _settings(tmp_path),
+        client=httpx.Client(
+            base_url="http://127.0.0.1:8080",
+            transport=httpx.MockTransport(
+                lambda _request: pytest.fail(
+                    "validated legacy audio must avoid a model request"
+                )
+            ),
+        ),
+    )
+    provider_dir = tmp_path / "dubbing_segments" / "indextts2"
+    provider_dir.mkdir(parents=True)
+    reference = tmp_path / "host.wav"
+    reference.write_bytes(_wav_bytes())
+    legacy_audio = provider_dir / "utt-00001-legacy.wav"
+    legacy_audio.write_bytes(_wav_bytes())
+    (provider_dir / "utt-00001-legacy.json").write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "provider": "indextts2",
+                "model": provider.model_name,
+                "utterance": {
+                    "utterance_id": "utt-00001",
+                    "spoken_text": "已验证的自然速度语音。",
+                    "local_voice_ref": str(reference),
+                    "emotion": "neutral",
+                },
+                "synthesis": {
+                    "output": str(legacy_audio),
+                    "applied_speed": 1.0,
+                    "source_audio_uploaded": False,
+                    "synthetic_reference_verified": True,
+                },
+                "validation": {"passed": True},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    request = SynthesisRequest(
+        utterance_id="utt-00001",
+        spoken_text="已验证的自然速度语音。",
+        voice_id="unused",
+        speed=1.1,
+        pitch=0,
+        volume=1.0,
+        emotion="neutral",
+        local_voice_ref=str(reference),
+    )
+
+    recovered = provider._recover_legacy_natural_audio(
+        provider_dir,
+        request,
+        reference.resolve(),
+    )
+
+    assert recovered == legacy_audio

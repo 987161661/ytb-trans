@@ -25,7 +25,7 @@ TEXTURE_TYPES = {"none", "chalk", "speckle"}
 
 def primary_title_replacement(
     localization_plan: dict[str, Any],
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     changed: list[dict[str, str]] = []
     for item in localization_plan.get("detected_text") or []:
         if not isinstance(item, dict):
@@ -35,9 +35,7 @@ def primary_title_replacement(
         if source and chinese and source.casefold() != chinese.casefold():
             changed.append({"source": source, "chinese": chinese})
     if not changed:
-        raise ValueError(
-            "local typography cover requires a detected source title replacement"
-        )
+        return None
     selected = max(changed, key=lambda item: (len(item["source"]), len(item["chinese"])))
     return {
         **selected,

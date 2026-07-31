@@ -180,7 +180,7 @@ class TaskHardeningTest(unittest.TestCase):
         with TemporaryDirectory() as directory:
             store = self.make_store(directory)
             TaskQueue(store).enqueue("monitor.once", {}, idempotency_key="ready")
-            running = TaskQueue(store).enqueue(
+            TaskQueue(store).enqueue(
                 "monitor.once", {}, idempotency_key="running"
             )
             now = datetime.now(timezone.utc)

@@ -11,8 +11,8 @@ TransferHubCompositionRoot
         |
 PluginRegistry + application use cases
         |
-ContentSource / DuplicateDetector / CandidateScorer / EditorialReviewer
-ContentIntelligence / CoverProducer / VideoLocalizationEngine
+ContentSource / DuplicateDetector / ContentIntelligence
+CoverProducer / VideoLocalizationEngine
 Publisher / MetricsCollector / PerformanceModel
 ```
 

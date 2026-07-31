@@ -230,7 +230,7 @@ const pipelineStageDescriptions = {
   screen: "执行 B 站去重与 12 小时表现预测",
   preprocess: "正片渲染后通读完整原字幕，生成面向 B 站点击的最终中文标题",
   cover: "理解原始封面并生成中文封面",
-  description: "生成中文简介、标签与转载来源声明",
+  description: "生成中文简介、标签与原作来源声明",
   approval: "在制作前核验授权与去重结果",
   subtitle: "获取字幕并执行全文上下文翻译",
   separation: "下载原视频并分离人声与背景音轨",

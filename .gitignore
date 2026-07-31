@@ -2,6 +2,7 @@
 .venv-*/
 .hf-home/
 .test-tmp/
+tmp/
 .git-publish/
 __pycache__/
 *.py[cod]

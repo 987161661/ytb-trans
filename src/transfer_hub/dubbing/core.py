@@ -36,10 +36,6 @@ class DubbingScriptBuilder:
         r".*?[，、。！？；：,.!?;:](?:[”’」』）)]*)|.+$",
         re.DOTALL,
     )
-    _SENTENCE_FRAGMENT = re.compile(
-        r".*?[。！？!?](?:[”’」』）)]*)|.+$",
-        re.DOTALL,
-    )
     _SENTENCE_END = re.compile(r"[。！？!?](?:[”’」』）)]*)\s*$")
     _SAFE_TTS_BOUNDARY = re.compile(
         r"[，、。！？；：,.!?;:](?:[”’」』）)]*)\s*$"
@@ -60,6 +56,7 @@ class DubbingScriptBuilder:
         max_join_gap_ms: int = 800,
         max_speaker_gap_ms: int = 3_000,
         max_boundary_intrusion_ms: int = 200,
+        max_subtitle_boundary_drift_ms: int = 750,
         dominant_speaker_ratio: float = 0.60,
     ) -> None:
         self.min_utterance_ms = min(
@@ -73,6 +70,10 @@ class DubbingScriptBuilder:
         self.max_boundary_intrusion_ms = min(
             max(int(max_boundary_intrusion_ms), 0),
             200,
+        )
+        self.max_subtitle_boundary_drift_ms = max(
+            int(max_subtitle_boundary_drift_ms),
+            0,
         )
         self.dominant_speaker_ratio = min(
             max(float(dominant_speaker_ratio), 0.60),
@@ -100,7 +101,7 @@ class DubbingScriptBuilder:
             raise ValueError("dubbing script requires at least one subtitle cue")
 
         prepared: list[
-            tuple[SubtitleCue, SubtitleCue, list[SourceTurn], bool]
+            tuple[SubtitleCue, SubtitleCue, list[SourceTurn], bool, bool]
         ] = []
         for position, cue in enumerate(ordered_cues):
             ownership_end_ms = cue.end_ms
@@ -116,6 +117,13 @@ class DubbingScriptBuilder:
                 ownership_cue,
                 analysis.turns,
             )
+            cue_turns, boundary_aligned = (
+                self._align_speaker_changes_to_subtitle_boundary(
+                    ownership_cue,
+                    cue_turns,
+                    analysis.turns,
+                )
+            )
             used_nearest = False
             if not cue_turns:
                 nearest = self._nearest_turn_for_cue(
@@ -129,7 +137,13 @@ class DubbingScriptBuilder:
                 cue_turns = [nearest]
                 used_nearest = True
             prepared.append(
-                (cue, ownership_cue, cue_turns, used_nearest)
+                (
+                    cue,
+                    ownership_cue,
+                    cue_turns,
+                    used_nearest,
+                    boundary_aligned,
+                )
             )
 
         fragments: list[tuple[SubtitleCue, str, SourceTurn]] = []
@@ -140,6 +154,7 @@ class DubbingScriptBuilder:
             ownership_cue,
             cue_turns,
             used_nearest,
+            boundary_aligned,
         ) in enumerate(prepared):
             coverage = self._speaker_coverage(cue_turns)
             selected_speaker_id = ""
@@ -150,13 +165,23 @@ class DubbingScriptBuilder:
                 selected_speaker_id = cue_turns[0].speaker_id
                 confidence = 0.5
             elif len(coverage) == 1:
-                resolved_turns = cue_turns
-                mode = (
-                    "rolling_overlap_trim"
-                    if ownership_cue.end_ms < cue.end_ms
-                    else "direct"
-                )
                 selected_speaker_id = cue_turns[0].speaker_id
+                resolved_turns = [
+                    self._aggregate_speaker_turn(
+                        ownership_cue,
+                        cue_turns,
+                        selected_speaker_id,
+                    )
+                ]
+                mode = (
+                    "subtitle_boundary_alignment"
+                    if boundary_aligned
+                    else (
+                        "rolling_overlap_trim"
+                        if ownership_cue.end_ms < cue.end_ms
+                        else "direct"
+                    )
+                )
             elif self._minor_speaker_coverage_ms(coverage) <= (
                 self.max_boundary_intrusion_ms
             ):
@@ -536,7 +561,11 @@ class DubbingScriptBuilder:
         for turn in clipped:
             if turn.end_ms <= turn.start_ms:
                 continue
-            if selected and selected[-1].speaker_id == turn.speaker_id:
+            if (
+                selected
+                and selected[-1].speaker_id == turn.speaker_id
+                and turn.start_ms <= selected[-1].end_ms
+            ):
                 previous = selected[-1]
                 previous_weight = max(previous.duration_ms, 1)
                 current_weight = max(turn.duration_ms, 1)
@@ -571,6 +600,56 @@ class DubbingScriptBuilder:
             else:
                 selected.append(turn)
         return selected
+
+    def _align_speaker_changes_to_subtitle_boundary(
+        self,
+        cue: SubtitleCue,
+        cue_turns: Sequence[SourceTurn],
+        source_turns: Sequence[SourceTurn],
+    ) -> tuple[list[SourceTurn], bool]:
+        """Snap small diarization/subtitle boundary drift to the cue edge.
+
+        A speaker turn which only clips the edge of a subtitle cue, but
+        continues on the far side of that cue boundary, belongs to the
+        adjacent subtitle cue. Keeping the clipped sliver would falsely turn
+        one subtitle block into multi-speaker dialogue.
+        """
+        aligned = list(cue_turns)
+        changed = False
+        if len(aligned) < 2 or self.max_subtitle_boundary_drift_ms <= 0:
+            return aligned, changed
+
+        leading = aligned[0]
+        if (
+            leading.speaker_id != aligned[1].speaker_id
+            and leading.duration_ms <= self.max_subtitle_boundary_drift_ms
+            and any(
+                turn.speaker_id == leading.speaker_id
+                and turn.start_ms < cue.start_ms
+                and turn.end_ms == leading.end_ms
+                for turn in source_turns
+            )
+        ):
+            aligned.pop(0)
+            changed = True
+
+        if len(aligned) >= 2:
+            trailing = aligned[-1]
+            if (
+                trailing.speaker_id != aligned[-2].speaker_id
+                and trailing.duration_ms
+                <= self.max_subtitle_boundary_drift_ms
+                and any(
+                    turn.speaker_id == trailing.speaker_id
+                    and turn.start_ms == trailing.start_ms
+                    and turn.end_ms > cue.end_ms
+                    for turn in source_turns
+                )
+            ):
+                aligned.pop()
+                changed = True
+
+        return aligned, changed
 
     @staticmethod
     def _speaker_coverage(
@@ -790,27 +869,82 @@ class DubbingScriptBuilder:
             )
         if len(fragments) == len(turns):
             return fragments
-        weights = [max(turn.duration_ms, 1) for turn in turns]
-        targets = [sum(weights[: index + 1]) / sum(weights) for index in range(len(weights))]
-        result = ["" for _ in turns]
-        total_chars = max(sum(len(fragment) for fragment in fragments), 1)
-        consumed = 0
-        speaker_index = 0
-        for fragment in fragments:
-            result[speaker_index] += fragment
-            consumed += len(fragment)
-            while (
-                speaker_index < len(turns) - 1
-                and consumed / total_chars >= targets[speaker_index]
-            ):
-                speaker_index += 1
-        if any(not value for value in result):
-            raise ValueError(
-                "speaker change cannot be represented at a punctuation boundary"
-            )
+        result = self._allocate_punctuation_fragments(fragments, turns)
         if "".join(result) != text:
             raise AssertionError("punctuation split changed subtitle text")
         return result
+
+    @staticmethod
+    def _allocate_punctuation_fragments(
+        fragments: Sequence[str],
+        turns: Sequence[SourceTurn],
+    ) -> list[str]:
+        """Partition ordered fragments without ever starving a speaker turn."""
+        fragment_count = len(fragments)
+        turn_count = len(turns)
+        if fragment_count < turn_count:
+            raise ValueError(
+                "speaker change cannot be represented at a punctuation boundary"
+            )
+
+        cumulative_chars = [0]
+        for fragment in fragments:
+            cumulative_chars.append(cumulative_chars[-1] + len(fragment))
+        cumulative_duration = [0]
+        for turn in turns:
+            cumulative_duration.append(
+                cumulative_duration[-1] + max(turn.duration_ms, 1)
+            )
+        total_chars = max(cumulative_chars[-1], 1)
+        total_duration = max(cumulative_duration[-1], 1)
+
+        states: dict[tuple[int, int], tuple[float, tuple[int, ...]]] = {
+            (0, 0): (0.0, ())
+        }
+        for group_count in range(1, turn_count):
+            for fragment_end in range(
+                group_count,
+                fragment_count - (turn_count - group_count) + 1,
+            ):
+                best: tuple[float, tuple[int, ...]] | None = None
+                boundary_cost = abs(
+                    cumulative_chars[fragment_end] / total_chars
+                    - cumulative_duration[group_count] / total_duration
+                )
+                for previous_end in range(group_count - 1, fragment_end):
+                    previous = states.get(
+                        (group_count - 1, previous_end)
+                    )
+                    if previous is None:
+                        continue
+                    candidate = (
+                        previous[0] + boundary_cost,
+                        previous[1] + (fragment_end,),
+                    )
+                    if best is None or candidate < best:
+                        best = candidate
+                if best is not None:
+                    states[(group_count, fragment_end)] = best
+
+        if turn_count == 1:
+            boundaries: tuple[int, ...] = ()
+        else:
+            candidates = [
+                value
+                for (groups, _), value in states.items()
+                if groups == turn_count - 1
+            ]
+            if not candidates:
+                raise ValueError(
+                    "speaker change cannot be represented at a punctuation "
+                    "boundary"
+                )
+            boundaries = min(candidates)[1]
+        offsets = (0, *boundaries, fragment_count)
+        return [
+            "".join(fragments[offsets[index] : offsets[index + 1]])
+            for index in range(turn_count)
+        ]
 
     def _punctuated_fragments(self, text: str) -> list[str]:
         return [
@@ -1176,12 +1310,17 @@ class DubbingScheduler:
         max_drift_ms: int = 3000,
         tempo_min: float = 0.97,
         tempo_max: float = 1.03,
+        max_continuation_gap_ms: int = 350,
     ) -> None:
         if not 0 < tempo_min <= 1.0 <= tempo_max:
             raise ValueError("tempo range must contain 1.0")
         self.max_drift_ms = max_drift_ms
         self.tempo_min = tempo_min
         self.tempo_max = tempo_max
+        self.max_continuation_gap_ms = max(
+            int(max_continuation_gap_ms),
+            0,
+        )
 
     def schedule(
         self,
@@ -1189,9 +1328,17 @@ class DubbingScheduler:
         audio_durations_ms: Sequence[int],
         *,
         video_duration_ms: int,
+        continuation_gap_limits_ms: Sequence[int] | None = None,
     ) -> list[ScheduledUtterance]:
         if len(utterances) != len(audio_durations_ms):
             raise ValueError("every utterance must have one measured audio duration")
+        if (
+            continuation_gap_limits_ms is not None
+            and len(continuation_gap_limits_ms) != len(utterances)
+        ):
+            raise ValueError(
+                "every utterance must have one continuation gap limit"
+            )
         scheduled: list[ScheduledUtterance] = []
         for index, (utterance, duration_ms) in enumerate(
             zip(utterances, audio_durations_ms, strict=True)
@@ -1201,6 +1348,10 @@ class DubbingScheduler:
             start_ms = utterance.original_start_ms
             if scheduled:
                 previous = scheduled[-1]
+                same_speaker_continuation = (
+                    previous.utterance.speaker_id == utterance.speaker_id
+                    and utterance.continues_previous
+                )
                 original_overlap = (
                     utterance.original_start_ms
                     < previous.utterance.original_end_ms
@@ -1210,7 +1361,21 @@ class DubbingScheduler:
                     and utterance.source_overlap
                     and previous.utterance.source_overlap
                 )
-                if previous.end_ms > start_ms and not overlap_allowed:
+                if same_speaker_continuation:
+                    continuation_gap_ms = self.max_continuation_gap_ms
+                    if continuation_gap_limits_ms is not None:
+                        continuation_gap_ms = max(
+                            int(continuation_gap_limits_ms[index]),
+                            0,
+                        )
+                    start_ms = max(
+                        previous.end_ms,
+                        min(
+                            utterance.original_start_ms,
+                            previous.end_ms + continuation_gap_ms,
+                        ),
+                    )
+                elif previous.end_ms > start_ms and not overlap_allowed:
                     if previous.utterance.speaker_id != utterance.speaker_id:
                         raise DubbingTimingError(
                             f"{previous.utterance.utterance_id} crosses a "
@@ -1253,6 +1418,19 @@ class DubbingScheduler:
             available_ms = hard_end_ms - start_ms
             tempo = 1.0
             adjusted_duration_ms = int(duration_ms)
+            if (
+                utterance.continues_previous
+                and self.tempo_min < 1.0
+                and start_ms < utterance.original_start_ms
+                and adjusted_duration_ms < available_ms
+            ):
+                slowed_duration_ms = min(
+                    round(duration_ms / self.tempo_min),
+                    available_ms,
+                )
+                if slowed_duration_ms > adjusted_duration_ms:
+                    adjusted_duration_ms = slowed_duration_ms
+                    tempo = duration_ms / slowed_duration_ms
             if adjusted_duration_ms > available_ms:
                 required_tempo = (
                     adjusted_duration_ms / available_ms
@@ -1458,7 +1636,7 @@ class SpeechValidator:
         r"[A-Za-z]+(?:[-_.][A-Za-z0-9]+)*|\d+(?:[.:/-]\d+)*(?:%)?"
     )
     _QUOTED_PROTECTED = re.compile(
-        r"[“「『《](?P<term>[^”」』》\r\n]{1,32})[”」』》]"
+        r"[“「『《](?P<term>[^”」』》\r\n]{2,32})[”」』》]"
     )
 
     def __init__(
@@ -1488,7 +1666,10 @@ class SpeechValidator:
                         for match in self._QUOTED_PROTECTED.finditer(
                             expected_text
                         )
-                        if match.group("term").strip()
+                        if re.fullmatch(
+                            r"[\u3400-\u9fff·]{2,32}",
+                            match.group("term").strip(),
+                        )
                     ),
                 )
             )

@@ -447,6 +447,77 @@ def test_qwen_asr_receives_its_canonical_chinese_language_name(
     assert words == []
 
 
+def test_qwen_asr_timeout_releases_the_managed_server(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gateway = load_gateway()
+    released = []
+    monkeypatch.setattr(gateway, "_ensure_asr_server", lambda: None)
+    monkeypatch.setattr(
+        gateway,
+        "_http_json",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(TimeoutError()),
+    )
+    monkeypatch.setattr(
+        gateway,
+        "_release_asr_server",
+        lambda: released.append(True),
+    )
+
+    with pytest.raises(TimeoutError):
+        gateway._run_asr(
+            tmp_path / "speech.wav",
+            tmp_path,
+            language="zh",
+        )
+
+    assert released == [True]
+
+
+def test_offline_asr_aligns_transcript_when_cli_omits_word_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gateway = load_gateway()
+    audio = tmp_path / "chunk.wav"
+    audio.write_bytes(b"wav")
+
+    def fake_run(command):
+        text_path = Path(command[command.index("--text-out") + 1])
+        text_path.write_text("black hole", encoding="utf-8")
+
+    monkeypatch.setattr(gateway, "_run", fake_run)
+    monkeypatch.setattr(
+        gateway,
+        "_run_alignment",
+        lambda path, *, expected_text, language: [
+            {
+                "text": expected_text,
+                "start_ms": 0,
+                "end_ms": 500,
+                "confidence": 0.0,
+            }
+        ],
+    )
+
+    transcript, words = gateway._run_asr_offline(
+        audio,
+        tmp_path,
+        language="en",
+    )
+
+    assert transcript == "black hole"
+    assert words == [
+        {
+            "text": "black hole",
+            "start_ms": 0,
+            "end_ms": 500,
+            "confidence": 0.0,
+        }
+    ]
+
+
 def test_forced_aligner_receives_expected_text_and_returns_words(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
