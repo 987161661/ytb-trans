@@ -39,7 +39,12 @@
         </div>
         <div class="header-actions">
           <button class="button ghost" id="refresh-button">刷新观测</button>
-          <button class="button primary" data-action="worker">执行下一任务</button>
+          <button
+            class="button primary"
+            id="pipeline-start-button"
+            data-action="pipeline-start"
+            title="连续运行选题、翻译、配音、渲染、质检和发布循环，目标产出 10 条视频"
+          >启动产出循环</button>
         </div>
       </header>
 
@@ -327,6 +332,6 @@
   </aside>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="/assets/app.js?v=22" defer></script>
+  <script src="/assets/app.js?v=23" defer></script>
 </body>
 </html>

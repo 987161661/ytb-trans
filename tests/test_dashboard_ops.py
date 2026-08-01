@@ -27,6 +27,18 @@ class DashboardOpsContractTest(unittest.TestCase):
         self.assertIn('/cancel`', javascript)
         self.assertIn('optionalRequest("/readiness")', javascript)
 
+    def test_overview_button_starts_the_complete_production_pipeline(self) -> None:
+        html = (STATIC / "index.html").read_text(encoding="utf-8")
+        javascript = (STATIC / "app.js").read_text(encoding="utf-8")
+
+        self.assertIn('id="pipeline-start-button"', html)
+        self.assertIn('data-action="pipeline-start"', html)
+        self.assertIn("启动产出循环", html)
+        self.assertIn('request("/jobs/production-campaigns"', javascript)
+        self.assertIn("JSON.stringify({ target_count: 10 })", javascript)
+        self.assertIn("产出循环运行中", javascript)
+        self.assertNotIn('if (action === "worker")', javascript)
+
     def test_dynamic_content_is_escaped_and_external_urls_are_restricted(self) -> None:
         javascript = (STATIC / "app.js").read_text(encoding="utf-8")
 

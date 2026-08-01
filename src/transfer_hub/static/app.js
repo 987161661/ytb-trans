@@ -130,6 +130,15 @@ function render() {
   const accuracy = status.prediction_accuracy || {};
   const running = byStatus.running ?? jobs.filter(j => j.status === "running").length;
   const dead = byStatus.dead ?? jobs.filter(j => j.status === "dead").length;
+  const activeCampaign = jobs.find(job => job.kind === "production.campaign" && ["queued", "running"].includes(job.status));
+  const pipelineStart = $("#pipeline-start-button");
+  if (pipelineStart) {
+    pipelineStart.disabled = Boolean(activeCampaign);
+    pipelineStart.textContent = activeCampaign ? "产出循环运行中" : "启动产出循环";
+    pipelineStart.title = activeCampaign
+      ? `生产活动 #${shortId(activeCampaign.id)} 正在${activeCampaign.status === "running" ? "执行" : "排队"}`
+      : "连续运行选题、翻译、配音、渲染、质检和发布循环，目标产出 10 条视频";
+  }
   const queuedCandidates = candidates.filter(isCandidateQueued);
   const prepared = queuedCandidates.filter(c => ["prepared", "approved"].includes(c.state)).length;
   $("#metrics").innerHTML = [
@@ -983,6 +992,23 @@ async function act(url, body = null, success = "操作完成") {
   }
 }
 
+async function startFullPipeline() {
+  if (state.busy) return;
+  state.busy = true;
+  try {
+    const result = await request("/jobs/production-campaigns", {
+      method: "POST",
+      body: JSON.stringify({ target_count: 10 }),
+    });
+    toast(result.already_active ? "产出循环已经在运行" : "产出循环已启动，目标产出 10 条视频");
+    await refresh();
+  } catch (error) {
+    toast(`流水线启动失败：${error.message}`, true);
+  } finally {
+    state.busy = false;
+  }
+}
+
 $("#refresh-button").addEventListener("click", refresh);
 $("#alert-retry").addEventListener("click", refresh);
 $("#drawer-close").addEventListener("click", closeDrawer);
@@ -1028,7 +1054,7 @@ document.addEventListener("keydown", event => {
 });
 document.addEventListener("click", event => {
   const action = event.target.closest("[data-action]")?.dataset.action;
-  if (action === "worker") act("/jobs/run-once");
+  if (action === "pipeline-start") startFullPipeline();
   if (action === "discover") act("/jobs/discover-followed");
   if (action === "dedupe") act("/jobs/dedupe");
   const addCreatorIndex = event.target.closest("[data-add-creator-index]")?.dataset.addCreatorIndex;

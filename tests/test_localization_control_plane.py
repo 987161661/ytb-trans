@@ -82,3 +82,85 @@ def test_api_localization_job_freezes_engine_and_profile(monkeypatch) -> None:
     assert captured["options"]["idempotency_key"].endswith(
         ":native:native-production"
     )
+
+
+def test_full_pipeline_start_enqueues_one_high_priority_campaign(
+    monkeypatch,
+) -> None:
+    class FakeStore:
+        @staticmethod
+        def list_jobs(limit=100):
+            assert limit == 500
+            return []
+
+    class FakeService:
+        store = FakeStore()
+
+    captured: dict = {}
+
+    class FakeQueue:
+        @staticmethod
+        def enqueue(kind: str, payload: dict, **options) -> dict:
+            captured.update(
+                {"kind": kind, "payload": payload, "options": options}
+            )
+            return {
+                "id": "campaign-job-1",
+                "kind": kind,
+                "status": "queued",
+            }
+
+    class FakeWorker:
+        @staticmethod
+        def run_once():
+            return {"claimed": True}
+
+    monkeypatch.setattr(api, "service", lambda: FakeService())
+    monkeypatch.setattr(api, "task_queue", lambda: FakeQueue())
+    monkeypatch.setattr(api, "worker", lambda: FakeWorker())
+    background = BackgroundTasks()
+
+    result = api.enqueue_production_campaign(
+        api.ProductionCampaignInput(target_count=10), background
+    )
+
+    assert result["status"] == "queued"
+    assert result["already_active"] is False
+    assert result["campaign_id"].startswith("bilibili-")
+    assert captured["kind"] == "production.campaign"
+    assert captured["payload"]["target_count"] == 10
+    assert captured["options"]["priority"] == 100
+    assert len(background.tasks) == 1
+
+
+def test_full_pipeline_start_reuses_active_campaign(monkeypatch) -> None:
+    active = {
+        "id": "campaign-job-active",
+        "kind": "production.campaign",
+        "status": "running",
+        "payload": {"campaign_id": "existing-campaign"},
+    }
+
+    class FakeStore:
+        @staticmethod
+        def list_jobs(limit=100):
+            assert limit == 500
+            return [active]
+
+    class FakeService:
+        store = FakeStore()
+
+    class UnexpectedQueue:
+        @staticmethod
+        def enqueue(*_args, **_kwargs):
+            raise AssertionError("an active campaign must be reused")
+
+    monkeypatch.setattr(api, "service", lambda: FakeService())
+    monkeypatch.setattr(api, "task_queue", lambda: UnexpectedQueue())
+
+    result = api.enqueue_production_campaign(
+        api.ProductionCampaignInput(target_count=10), BackgroundTasks()
+    )
+
+    assert result["id"] == "campaign-job-active"
+    assert result["already_active"] is True

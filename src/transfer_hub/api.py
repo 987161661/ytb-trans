@@ -469,7 +469,20 @@ def enqueue_production_campaign(
     body: ProductionCampaignInput,
     background_tasks: BackgroundTasks,
 ) -> dict:
-    campaign_id = (body.campaign_id or "").strip() or (
+    requested_campaign_id = (body.campaign_id or "").strip()
+    if not requested_campaign_id:
+        active = next(
+            (
+                job
+                for job in service().store.list_jobs(limit=500)
+                if job.get("kind") == "production.campaign"
+                and job.get("status") in {"queued", "running"}
+            ),
+            None,
+        )
+        if active is not None:
+            return {**active, "already_active": True}
+    campaign_id = requested_campaign_id or (
         f"bilibili-{uuid.uuid4().hex[:12]}"
     )
     job = task_queue().enqueue(
@@ -482,12 +495,16 @@ def enqueue_production_campaign(
         idempotency_key=(
             f"production-campaign:v1:{campaign_id}:{body.target_count}"
         ),
-        priority=20,
+        priority=100,
         max_attempts=2,
     )
     if job["status"] == "queued":
         background_tasks.add_task(worker().run_once)
-    return job
+    return {
+        **job,
+        "campaign_id": campaign_id,
+        "already_active": False,
+    }
 
 
 @app.post("/jobs/candidates/{candidate_id}/audio-separation")
