@@ -10,8 +10,8 @@ from typing import Any, Mapping, Protocol, runtime_checkable
 
 
 PROTOCOL = "speaker-aware-elastic-dubbing-v2"
-QUALITY_GATE_VERSION = "speech-integrity-gate-v2.3"
-SEMANTIC_SEGMENTATION_VERSION = "semantic-segmentation-v8"
+QUALITY_GATE_VERSION = "speech-integrity-gate-v3.0"
+SEMANTIC_SEGMENTATION_VERSION = "semantic-segmentation-v9-model-boundaries"
 SOURCE_CONTENT_PLAN_VERSION = "source-content-plan-v1"
 
 

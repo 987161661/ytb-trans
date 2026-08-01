@@ -37,7 +37,6 @@ def _settings(tmp_path: Path) -> Settings:
         minimax_api_key="configured-secret",
         minimax_tts_model="speech-2.8-hd",
         minimax_tts_voice_id="male-qn-qingse",
-        tts_provider="minimax-tts",
     )
 
 

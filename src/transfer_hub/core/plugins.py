@@ -10,6 +10,8 @@ class Capability(StrEnum):
     DUPLICATE_DETECTOR = "duplicate_detector"
     CONTENT_INTELLIGENCE = "content_intelligence"
     COVER_PRODUCER = "cover_producer"
+    SUBTITLE_TRANSLATOR = "subtitle_translator"
+    AUDIO_SEPARATOR = "audio_separator"
     VIDEO_LOCALIZATION = "video_localization"
     PUBLISHER = "publisher"
     METRICS_COLLECTOR = "metrics_collector"

@@ -16,6 +16,7 @@ from transfer_hub.dubbing.spoken_text import (
 from transfer_hub.dubbing.contracts import SubtitleCue
 from transfer_hub.models import Candidate, LicenseStatus
 from transfer_hub.pipeline_monitor import pipeline_snapshot
+from transfer_hub.plugins.publishing import BilibiliPublisherPlugin
 from transfer_hub.service import SourceNotLocalizableError, TransferService
 
 
@@ -90,7 +91,7 @@ def add_valid_dubbing_v2_evidence(
         },
         "dubbing_script": {
             "protocol": "speaker-aware-elastic-dubbing-v2",
-            "quality_gate_version": "speech-integrity-gate-v2.3",
+            "quality_gate_version": "speech-integrity-gate-v3.0",
             "utterances": [
                 {
                     "utterance_id": "utt-00001",
@@ -120,7 +121,7 @@ def add_valid_dubbing_v2_evidence(
         },
         "dubbing_validation": {
             "protocol": "speaker-aware-elastic-dubbing-v2",
-            "quality_gate_version": "speech-integrity-gate-v2.3",
+            "quality_gate_version": "speech-integrity-gate-v3.0",
             "all_passed": True,
             "semantic_continuity_passed": True,
             "semantic_continuity_violations": [],
@@ -141,7 +142,7 @@ def add_valid_dubbing_v2_evidence(
         "dubbing_run_receipt": {
             "ok": True,
             "protocol": "speaker-aware-elastic-dubbing-v2",
-            "quality_gate_version": "speech-integrity-gate-v2.3",
+            "quality_gate_version": "speech-integrity-gate-v3.0",
             "provider": "minimax-speech-2.8",
             "text_conserved": True,
             "spoken_text_plan_applied": True,
@@ -272,6 +273,10 @@ class VerticalSliceTest(unittest.TestCase):
             service.initialize()
             prediction = service.ingest(candidate(1))
             self.assertTrue(prediction["is_baseline"])
+            service.store.update_candidate(
+                "candidate-1",
+                metadata={"intelligence": {"chinese_title": "中文测试标题"}},
+            )
             prepared = service.prepare("candidate-1", "一段经授权的科学知识介绍。")
             self.assertTrue(Path(prepared["cover"]).exists())
             approved = service.approve("candidate-1")
@@ -286,7 +291,7 @@ class VerticalSliceTest(unittest.TestCase):
             self.assertTrue(publish["dry_run"])
             self.assertIn("bilibili", publish["command"])
 
-    def test_executed_publish_uses_source_title_and_requires_bvid(self) -> None:
+    def test_executed_publish_uses_localized_title_and_requires_bvid(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             configured = settings(Path(temp))
             configured = Settings(
@@ -321,13 +326,24 @@ class VerticalSliceTest(unittest.TestCase):
                     "command": ["bilibili"],
                 }
 
-            service.publisher.publish = publish
+            plugin = BilibiliPublisherPlugin(
+                publish,
+                readiness=lambda: {
+                    "available": True,
+                    "session_ready": True,
+                },
+                execution_enabled=lambda: True,
+            )
 
-            result = service.publish("candidate-9", execute=True)
+            result = service.publish(
+                "candidate-9",
+                execute=True,
+                publisher=plugin,
+            )
 
             self.assertEqual(
                 observed["title"],
-                "Why the universe behaves this way 9",
+                "中文生产标题",
             )
             self.assertEqual(result["bvid"], "BV1ab411c7DE")
             stored = service.store.get_candidate("candidate-9")
@@ -343,7 +359,11 @@ class VerticalSliceTest(unittest.TestCase):
             service = TransferService(configured)
             service.initialize()
             service.ingest(candidate(10))
-            service.store.update_candidate("candidate-10", state="approved")
+            service.store.update_candidate(
+                "candidate-10",
+                state="approved",
+                metadata={"intelligence": {"chinese_title": "中文测试标题"}},
+            )
             final_video = Path(temp) / "final.mp4"
             cover = Path(temp) / "cover.jpg"
             description = Path(temp) / "description.txt"
@@ -719,7 +739,9 @@ class VerticalSliceTest(unittest.TestCase):
     def test_localization_route_distinguishes_official_subtitles_from_automatic_captions(
         self,
     ) -> None:
-        service = TransferService(settings(Path("native-detection-test")))
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        service = TransferService(settings(Path(temp.name)))
         captions = {
             "zh-Hans": [{"ext": "srt", "name": "Chinese (Simplified)"}]
         }

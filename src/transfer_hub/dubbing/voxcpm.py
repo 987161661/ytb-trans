@@ -24,6 +24,7 @@ from .contracts import (
     QUALITY_GATE_VERSION,
     SEMANTIC_SEGMENTATION_VERSION,
     ScheduledUtterance,
+    SourceAudioAnalysis,
     SpeechValidation,
     SubtitleCue,
     SynthesisResult,
@@ -33,6 +34,11 @@ from .core import DubbingScheduler, DubbingTimingError, SpeechValidator
 from .master_script import (
     load_chinese_master_script,
     load_chinese_master_semantic_sentences,
+)
+from .semantic_speech import (
+    SEMANTIC_SPEECH_PLAN_PROTOCOL,
+    SemanticSpeechPlanner,
+    build_reference_sentences_from_model_boundaries,
 )
 from .spoken_text import (
     IdentitySpokenTextPlanner,
@@ -46,8 +52,8 @@ from .wav import append_silence
 
 
 VOXCPM_REFERENCE_PROTOCOL = "voxcpm-reference-aligned-v2"
-VOXCPM_GENERATION_POLICY = "semantic-continuity-v4-acoustic-budget"
-VOXCPM_VALIDATION_PROTOCOL = "voxcpm-speech-validation-v7"
+VOXCPM_GENERATION_POLICY = "model-semantic-units-v5-atomic"
+VOXCPM_VALIDATION_PROTOCOL = "voxcpm-speech-validation-v8-model-units"
 VOXCPM_MEDIA_BOUNDARY_POLICY = "exclude-cues-ending-after-media-v1"
 _SENTENCE_END = re.compile(r"[。！？!?]\s*$")
 _SOURCE_TURN_START = re.compile(r"^\s*>>")
@@ -422,11 +428,14 @@ def continuation_gap_limits_from_validations(
     validations: Sequence[SpeechValidation],
     *,
     max_acoustic_gap_ms: int = 1_500,
+    minimum_tempo: float = 1.0,
 ) -> list[int]:
     if len(sentences) != len(validations):
         raise ValueError(
             "continuation gap budget inputs have different lengths"
         )
+    if not 0 < minimum_tempo <= 1.0:
+        raise ValueError("minimum_tempo must be in (0, 1]")
     limits = [0]
     for index in range(1, len(validations)):
         if not sentences[index].continues_previous:
@@ -440,8 +449,11 @@ def continuation_gap_limits_from_validations(
         limits.append(
             max(
                 max_acoustic_gap_ms
-                - int(validations[index - 1].tail_margin_ms)
-                - leading_ms,
+                - round(
+                    int(validations[index - 1].tail_margin_ms)
+                    / minimum_tempo
+                )
+                - round(leading_ms / minimum_tempo),
                 0,
             )
         )
@@ -557,6 +569,71 @@ def choose_reference_indices(
             )
         )
     return selected
+
+
+def replace_low_quality_references_same_speaker(
+    *,
+    durations_ms: Sequence[int],
+    rms_levels: Sequence[float],
+    speaker_ids: Sequence[str],
+    selected: list[int],
+    min_reference_ms: int,
+    reference_rms_threshold: float,
+) -> int:
+    """Repoint low-quality references at a same-speaker high-quality sample.
+
+    A reference whose RMS (or duration) is below the quality threshold is not
+    merely rejected: it is replaced with the best available sample from the
+    *same* diarized speaker, preserving timbre while restoring audio quality.
+    When the speaker is unknown or has no alternative sample the previous
+    selection is kept unchanged.  Returns the number of repointed references.
+    """
+
+    if not (
+        len(durations_ms)
+        == len(rms_levels)
+        == len(speaker_ids)
+        == len(selected)
+    ):
+        raise ValueError("reference replacement inputs must have equal length")
+    replacement_count = 0
+    for index in range(len(selected)):
+        if (
+            rms_levels[index] >= reference_rms_threshold
+            and durations_ms[index] >= min_reference_ms
+        ):
+            continue
+        speaker_id = speaker_ids[index]
+        if not speaker_id:
+            continue
+        candidates = [
+            candidate
+            for candidate in range(len(selected))
+            if candidate != index
+            and speaker_ids[candidate] == speaker_id
+            and rms_levels[candidate] >= reference_rms_threshold
+            and durations_ms[candidate] >= min_reference_ms
+        ]
+        if not candidates:
+            candidates = [
+                candidate
+                for candidate in range(len(selected))
+                if candidate != index
+                and speaker_ids[candidate] == speaker_id
+            ]
+        if not candidates:
+            continue
+        best = max(
+            candidates,
+            key=lambda candidate: (
+                rms_levels[candidate],
+                -abs(candidate - index),
+            ),
+        )
+        if selected[index] != best:
+            selected[index] = best
+            replacement_count += 1
+    return replacement_count
 
 
 class VoxCPMServiceClient:
@@ -708,6 +785,7 @@ class VoxCPMReferencePipeline:
         client: VoxCPMServiceClient | object | None = None,
         analyzer: LocalAudioAnalysisClient | object | None = None,
         assembler: TrackAssembler | object | None = None,
+        semantic_speech_planner: SemanticSpeechPlanner | None = None,
         spoken_text_planner: SpokenTextPlanner | None = None,
         speech_equivalence_reviewer: SpeechEquivalenceReviewer | None = None,
     ) -> None:
@@ -718,6 +796,7 @@ class VoxCPMReferencePipeline:
             timeout_seconds=settings.dubbing_analysis_timeout_seconds,
         )
         self.assembler = assembler or TrackAssembler(settings)
+        self.semantic_speech_planner = semantic_speech_planner
         self.spoken_text_planner = (
             spoken_text_planner or IdentitySpokenTextPlanner()
         )
@@ -746,6 +825,7 @@ class VoxCPMReferencePipeline:
         background_audio: Path | None,
         creator_id: str = "",
         stage_callback=None,
+        voice_only: bool = False,
     ) -> dict[str, object]:
         del creator_id
         started = time.monotonic()
@@ -771,16 +851,52 @@ class VoxCPMReferencePipeline:
                 media_duration_ms=video_duration_ms,
             )
         )
-        semantic_sentences = clip_semantic_sentence_map(
-            semantic_sentences,
-            [cue.index for cue in master],
-            [cue.index for cue in master_in_media],
-        )
-        sentences, excluded = build_reference_sentences(
-            source_in_media,
-            master_in_media,
-            semantic_sentences=semantic_sentences,
-        )
+        semantic_plan_path = workdir / "semantic_speech_plan.json"
+        if self.semantic_speech_planner is not None:
+            excluded = {}
+            speech_source: list[SubtitleCue] = []
+            speech_master: list[SubtitleCue] = []
+            for source_cue, master_cue in zip(
+                source_in_media,
+                master_in_media,
+                strict=True,
+            ):
+                if (
+                    is_non_speech_caption(master_cue.text)
+                    or is_non_speech_caption(source_cue.text)
+                ):
+                    excluded[master_cue.index] = "non_speech_event"
+                    continue
+                if _CREDIT_ANNOTATION.fullmatch(master_cue.text) or (
+                    _CREDIT_ANNOTATION.fullmatch(source_cue.text)
+                ):
+                    excluded[master_cue.index] = "non_dialogue_credit"
+                    continue
+                speech_source.append(source_cue)
+                speech_master.append(master_cue)
+            semantic_plan = self.semantic_speech_planner.plan(
+                speech_source,
+                speech_master,
+                workdir,
+            )
+            sentences = build_reference_sentences_from_model_boundaries(
+                speech_source,
+                speech_master,
+                semantic_plan.get("end_token_ids") or (),
+            )
+            semantic_source = SEMANTIC_SPEECH_PLAN_PROTOCOL
+        else:
+            semantic_sentences = clip_semantic_sentence_map(
+                semantic_sentences,
+                [cue.index for cue in master],
+                [cue.index for cue in master_in_media],
+            )
+            sentences, excluded = build_reference_sentences(
+                source_in_media,
+                master_in_media,
+                semantic_sentences=semantic_sentences,
+            )
+            semantic_source = "chinese-master-script-v2-semantic-map"
         excluded = {**excluded, **media_excluded}
         pronunciation_script = DubbingScript(
             protocol=PROTOCOL,
@@ -868,6 +984,11 @@ class VoxCPMReferencePipeline:
                 "source_speech": _sha256(source_speech_path),
                 "video": _sha256(video_path),
                 "pronunciation_plan": _sha256(pronunciation_plan_path),
+                "semantic_speech_plan": (
+                    _sha256(semantic_plan_path)
+                    if semantic_plan_path.is_file()
+                    else ""
+                ),
                 "background": (
                     _sha256(background_audio)
                     if background_audio and background_audio.is_file()
@@ -876,10 +997,22 @@ class VoxCPMReferencePipeline:
                 "cfg": self.settings.voxcpm_cfg_value,
                 "steps": self.settings.voxcpm_inference_timesteps,
                 "generation_policy": VOXCPM_GENERATION_POLICY,
+                "speaker_fallback": (
+                    self.settings.voxcpm_speaker_reference_fallback
+                ),
+                "reference_rms_threshold": (
+                    self.settings.voxcpm_reference_rms_threshold
+                ),
+                "voice_only": voice_only,
             }
         )
         receipt_path = workdir / "dubbing_run_receipt.json"
-        cached = self._cached_run(receipt_path, run_hash, workdir)
+        cached = self._cached_run(
+            receipt_path,
+            run_hash,
+            workdir,
+            voice_only=voice_only,
+        )
         if cached is not None:
             self._report(
                 stage_callback, "dubbing", "succeeded", cached=True
@@ -931,34 +1064,90 @@ class VoxCPMReferencePipeline:
         ]
         if not eligible_references:
             eligible_references = sorted(set(selected))
+        speaker_analysis: SourceAudioAnalysis | None = None
+        speaker_ids: list[str] = []
+        speaker_replacement_count = 0
+        if self.settings.voxcpm_speaker_reference_fallback:
+            speaker_analysis = self._speaker_analysis(
+                source_speech_path,
+                workdir,
+            )
+        if speaker_analysis is not None:
+            speaker_ids = [
+                self._speaker_for_span(
+                    speaker_analysis,
+                    sentence.start_ms,
+                    sentence.end_ms,
+                )
+                for sentence in sentences
+            ]
+            speaker_replacement_count = (
+                replace_low_quality_references_same_speaker(
+                    durations_ms=durations,
+                    rms_levels=rms_levels,
+                    speaker_ids=speaker_ids,
+                    selected=selected,
+                    min_reference_ms=(
+                        self.settings.voxcpm_min_reference_ms
+                    ),
+                    reference_rms_threshold=(
+                        self.settings.voxcpm_reference_rms_threshold
+                    ),
+                )
+            )
         plan_entries = []
         for index, sentence in enumerate(sentences):
             reference_index = selected[index]
-            plan_entries.append(
-                {
-                    **sentence.to_dict(),
-                    "reference_sentence_id": (
-                        sentences[reference_index].sentence_id
-                    ),
-                    "reference_path": str(reference_paths[reference_index]),
-                    "reference_duration_ms": durations[reference_index],
-                    "reference_rms": rms_levels[reference_index],
-                    "reference_fallback": reference_index != index,
-                }
-            )
+            entry = {
+                **sentence.to_dict(),
+                "reference_sentence_id": (
+                    sentences[reference_index].sentence_id
+                ),
+                "reference_path": str(reference_paths[reference_index]),
+                "reference_duration_ms": durations[reference_index],
+                "reference_rms": rms_levels[reference_index],
+                "reference_fallback": reference_index != index,
+                "reference_fallback_reason": (
+                    "low_reference_rms_same_speaker"
+                    if selected[index] != index
+                    and (
+                        rms_levels[index]
+                        < self.settings.voxcpm_reference_rms_threshold
+                        or durations[index]
+                        < self.settings.voxcpm_min_reference_ms
+                    )
+                    else "below_reference_quality_gate"
+                    if selected[index] != index
+                    else ""
+                ),
+            }
+            if speaker_ids:
+                entry["speaker_id"] = speaker_ids[index]
+            plan_entries.append(entry)
         plan = {
             "ok": True,
             "protocol": VOXCPM_REFERENCE_PROTOCOL,
             "run_input_hash": run_hash,
-            "semantic_source": "chinese-master-script-v2-semantic-map",
+            "semantic_source": semantic_source,
+            "semantic_speech_plan": (
+                str(semantic_plan_path) if semantic_plan_path.is_file() else ""
+            ),
             "media_boundary_policy": VOXCPM_MEDIA_BOUNDARY_POLICY,
             "pronunciation_plan": str(pronunciation_plan_path),
             "pronunciation_plan_sha256": _sha256(pronunciation_plan_path),
-            "speaker_recognition": False,
+            "semantic_speech_plan_sha256": (
+                _sha256(semantic_plan_path)
+                if semantic_plan_path.is_file()
+                else ""
+            ),
+            "speaker_recognition": speaker_analysis is not None,
             "person_ids": False,
             "emotion_recognition": False,
             "system_voice_assignment": False,
             "source_audio_uploaded": False,
+            "speaker_reference_replacement_count": (
+                speaker_replacement_count
+            ),
             "excluded_cues": {
                 str(key): value for key, value in excluded.items()
             },
@@ -1123,6 +1312,13 @@ class VoxCPMReferencePipeline:
                                     continuation_gap_limits_from_validations(
                                         prefix_sentences,
                                         prefix_validations,
+                                        minimum_tempo=(
+                                            self.scheduler.tempo_min
+                                        ),
+                                        max_acoustic_gap_ms=(
+                                            self.settings
+                                            .voxcpm_max_continuation_gap_ms
+                                        ),
                                     )
                                 ),
                             )
@@ -1140,6 +1336,10 @@ class VoxCPMReferencePipeline:
                                     prefix_sentences,
                                     prefix_scheduled,
                                     prefix_validations,
+                                    max_acoustic_gap_ms=(
+                                        self.settings
+                                        .voxcpm_max_continuation_gap_ms
+                                    ),
                                 )
                             )
                             if acoustic_violations:
@@ -1235,6 +1435,10 @@ class VoxCPMReferencePipeline:
             continuation_gap_limits_from_validations(
                 sentences,
                 validations,
+                minimum_tempo=self.scheduler.tempo_min,
+                max_acoustic_gap_ms=(
+                    self.settings.voxcpm_max_continuation_gap_ms
+                ),
             )
         )
         scheduled = self.scheduler.schedule(
@@ -1284,13 +1488,23 @@ class VoxCPMReferencePipeline:
         subtitle_output = workdir / "dubbing_subtitle.srt"
         write_aligned_srt(subtitle_output, scheduled, validations)
         video_output = workdir / "video_with_tts.mp4"
-        mix = self.assembler.mux(
-            video_path,
-            voice_path,
-            background_audio,
-            video_output,
-            video_duration_ms=video_duration_ms,
-        )
+        if voice_only:
+            mix = {
+                "ok": True,
+                "skipped": True,
+                "reason": "voice_only_regression",
+                "duration_ms": video_duration_ms,
+                "target_duration_ms": video_duration_ms,
+                "duration_error_ms": 0,
+            }
+        else:
+            mix = self.assembler.mux(
+                video_path,
+                voice_path,
+                background_audio,
+                video_output,
+                video_duration_ms=video_duration_ms,
+            )
         validation_payload = {
             "ok": True,
             "protocol": VOXCPM_REFERENCE_PROTOCOL,
@@ -1330,11 +1544,22 @@ class VoxCPMReferencePipeline:
             "pronunciation_plan_applied": True,
             "pronunciation_plan": str(pronunciation_plan_path),
             "pronunciation_plan_sha256": _sha256(pronunciation_plan_path),
-            "speaker_recognition": False,
+            "semantic_speech_plan": (
+                str(semantic_plan_path) if semantic_plan_path.is_file() else ""
+            ),
+            "semantic_speech_plan_sha256": (
+                _sha256(semantic_plan_path)
+                if semantic_plan_path.is_file()
+                else ""
+            ),
+            "speaker_recognition": speaker_analysis is not None,
             "person_ids": False,
             "emotion_recognition": False,
             "system_voice_assignment": False,
             "source_audio_uploaded": False,
+            "speaker_reference_replacement_count": (
+                speaker_replacement_count
+            ),
             "reference_fallback_count": sum(
                 int(bool(item.get("reference_fallback")))
                 for item in plan_entries
@@ -1375,12 +1600,13 @@ class VoxCPMReferencePipeline:
             ),
             "excluded_cue_count": len(excluded),
             "video_duration_ms": video_duration_ms,
+            "voice_only": voice_only,
             "assembly": assembly,
             "mix": mix,
             "elapsed_seconds": round(elapsed, 3),
             "outputs": {
                 "tts_audio": str(voice_path),
-                "dubbed_video": str(video_output),
+                "dubbed_video": "" if voice_only else str(video_output),
                 "dubbing_subtitle": str(subtitle_output),
                 "plan": str(workdir / "voxcpm_sentence_plan.json"),
                 "validation": str(workdir / "voxcpm_validation.json"),
@@ -1389,6 +1615,72 @@ class VoxCPMReferencePipeline:
         _write_json(receipt_path, receipt)
         self._report(stage_callback, "dubbing", "succeeded", cached=False)
         return receipt
+
+    def _speaker_analysis(
+        self,
+        source_speech_path: Path,
+        workdir: Path,
+    ) -> SourceAudioAnalysis | None:
+        """Return cached or fresh diarization turns; None when unavailable.
+
+        Speaker recognition is best-effort: any failure (service offline,
+        unknown speaker labels, cache corruption) falls back to the previous
+        reference behaviour instead of failing the dubbing run.
+        """
+
+        cache_path = workdir / "source_speaker_diarization.json"
+        source_sha256 = _sha256(source_speech_path)
+        if cache_path.is_file():
+            try:
+                cached = json.loads(
+                    cache_path.read_text(encoding="utf-8")
+                )
+                if cached.get("audio_sha256") == source_sha256:
+                    return SourceAudioAnalysis.from_dict(cached)
+            except (OSError, TypeError, ValueError):
+                pass
+        diarize = getattr(self.analyzer, "diarize", None)
+        if diarize is None:
+            return None
+        try:
+            analysis = diarize(source_speech_path)
+        except Exception:
+            return None
+        try:
+            payload = analysis.to_dict() if hasattr(analysis, "to_dict") else None
+            if payload is not None:
+                cache_path.write_text(
+                    json.dumps(
+                        {**payload, "audio_sha256": source_sha256},
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+        except (OSError, TypeError, ValueError):
+            pass
+        return analysis
+
+    @staticmethod
+    def _speaker_for_span(
+        analysis: SourceAudioAnalysis | None,
+        start_ms: int,
+        end_ms: int,
+    ) -> str:
+        """Pick the speaker whose diarization turn overlaps the span most."""
+
+        if analysis is None:
+            return ""
+        best_id = ""
+        best_overlap = 0
+        for turn in analysis.turns:
+            overlap = min(end_ms, turn.end_ms) - max(
+                start_ms,
+                turn.start_ms,
+            )
+            if overlap > best_overlap:
+                best_overlap = overlap
+                best_id = turn.speaker_id
+        return best_id
 
     def _extract_reference(
         self,
@@ -1588,6 +1880,8 @@ class VoxCPMReferencePipeline:
         receipt_path: Path,
         run_hash: str,
         workdir: Path,
+        *,
+        voice_only: bool = False,
     ) -> dict[str, object] | None:
         if not receipt_path.is_file():
             return None
@@ -1595,17 +1889,23 @@ class VoxCPMReferencePipeline:
             receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return None
-        required = (
+        required = [
             workdir / "voxcpm_sentence_plan.json",
             workdir / "voxcpm_validation.json",
             workdir / "dubbing_subtitle.srt",
             workdir / "tts_final_audio.wav",
-            workdir / "video_with_tts.mp4",
-        )
+        ]
+        if not voice_only:
+            required.append(workdir / "video_with_tts.mp4")
         if (
             receipt.get("ok") is True
             and receipt.get("protocol") == VOXCPM_REFERENCE_PROTOCOL
             and receipt.get("run_input_hash") == run_hash
+            and (
+                not (workdir / "semantic_speech_plan.json").is_file()
+                or receipt.get("semantic_speech_plan_sha256")
+                == _sha256(workdir / "semantic_speech_plan.json")
+            )
             and all(path.is_file() for path in required)
         ):
             return {**receipt, "cached": True}

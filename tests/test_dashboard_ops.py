@@ -46,6 +46,30 @@ class DashboardOpsContractTest(unittest.TestCase):
         self.assertIn(".subscriber-signal", stylesheet)
         self.assertIn(".authorization-chip.unauthorized", stylesheet)
 
+    def test_video_radar_is_a_shuffled_unfollowed_creator_discovery_surface(self) -> None:
+        html = (STATIC / "index.html").read_text(encoding="utf-8")
+        javascript = (STATIC / "app.js").read_text(encoding="utf-8")
+        stylesheet = (STATIC / "app.css").read_text(encoding="utf-8")
+
+        self.assertIn('id="radar-shuffle"', html)
+        self.assertIn('id="include-followed" type="checkbox">', html)
+        self.assertIn("function radarDiscoveryCandidates", javascript)
+        self.assertIn("state.radarShuffleSeed", javascript)
+        self.assertIn("data-radar-queue", javascript)
+        self.assertIn("data-radar-follow", javascript)
+        self.assertIn("metadata.radar_title_translation", javascript)
+        service_source = (
+            ROOT / "src" / "transfer_hub" / "service.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("youtube_radar_only", service_source)
+        self.assertIn("hasPublishedDate", javascript)
+        self.assertIn("发布日期：", javascript)
+        self.assertIn("/follow-and-authorize`", javascript)
+        self.assertIn("/queue`", javascript)
+        self.assertIn("grid-template-columns: repeat(4", stylesheet)
+        self.assertIn("aspect-ratio: 16 / 9", stylesheet)
+        self.assertIn("flex: 0 0 auto", stylesheet)
+
     def test_dashboard_modules_are_routed_as_single_view_pages(self) -> None:
         html = (STATIC / "index.html").read_text(encoding="utf-8")
         javascript = (STATIC / "app.js").read_text(encoding="utf-8")

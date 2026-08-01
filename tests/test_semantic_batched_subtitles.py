@@ -14,6 +14,7 @@ from transfer_hub.dubbing.contracts import SubtitleCue
 from transfer_hub.dubbing.subtitles import format_srt, parse_srt
 from transfer_hub.subtitle_translation import (
     adjacent_translation_overlap_violations,
+    build_deterministic_semantic_plan,
     validate_global_plan,
 )
 
@@ -41,6 +42,22 @@ def test_adjacent_translation_overlap_allows_source_repetition() -> None:
             [
                 {"id": 1, "text": "发生了什么？"},
                 {"id": 2, "text": "发生了什么？"},
+            ],
+        )
+        == []
+    )
+
+
+def test_adjacent_overlap_allows_repetition_split_by_a_connector() -> None:
+    assert (
+        adjacent_translation_overlap_violations(
+            [
+                {"id": 269, "text": "all the way into the millions and"},
+                {"id": 270, "text": "millions of dollars, which is why"},
+            ],
+            [
+                {"id": 269, "text": "一直到现在都有数百万美元。"},
+                {"id": 270, "text": "数百万美元，这就是为什么。"},
             ],
         )
         == []
@@ -90,6 +107,78 @@ def _write_cues(path: Path, count: int) -> Path:
         )
     path.write_text("\n\n".join(blocks) + "\n", encoding="utf-8")
     return path
+
+
+def test_deterministic_semantic_plan_uses_known_and_adjudicated_boundaries() -> None:
+    cues = [
+        {"id": 1, "text": "This starts"},
+        {"id": 2, "text": "and finishes."},
+        {"id": 3, "text": "A new thought without punctuation"},
+        {"id": 4, "text": "Another sentence starts here"},
+        {"id": 5, "text": "and ends here."},
+    ]
+
+    plan = build_deterministic_semantic_plan(
+        cues,
+        summary="A short example.",
+        terminology=[],
+        speaker_tone="Conversational.",
+        style_rules=["Natural Chinese."],
+        adjudicated_sentence_starts={4},
+    )
+
+    assert plan["semantic_sentences"] == [
+        {"start_id": 1, "end_id": 2},
+        {"start_id": 3, "end_id": 3},
+        {"start_id": 4, "end_id": 5},
+    ]
+    assert plan["semantic_sections"] == [
+        {"start_id": 1, "end_id": 5, "summary": "A short example."}
+    ]
+    assert validate_global_plan(
+        plan,
+        [1, 2, 3, 4, 5],
+        require_semantic_sentences=True,
+    ) == plan
+
+
+def test_deterministic_semantic_plan_caps_unpunctuated_sentences_and_sections() -> None:
+    cues = [
+        {"id": cue_id, "text": f"fragment {cue_id}"}
+        for cue_id in range(1, 101)
+    ]
+
+    plan = build_deterministic_semantic_plan(
+        cues,
+        summary="Long transcript.",
+        terminology=[],
+        speaker_tone="Explanatory.",
+        style_rules=["Be concise."],
+    )
+
+    assert max(
+        item["end_id"] - item["start_id"] + 1
+        for item in plan["semantic_sentences"]
+    ) <= 12
+    assert max(
+        item["end_id"] - item["start_id"] + 1
+        for item in plan["semantic_sections"]
+    ) <= 48
+    assert plan["semantic_sections"][0]["start_id"] == 1
+    assert plan["semantic_sections"][-1]["end_id"] == 100
+
+    compact_plan = build_deterministic_semantic_plan(
+        cues,
+        summary="Long transcript.",
+        terminology=[],
+        speaker_tone="Explanatory.",
+        style_rules=["Be concise."],
+        max_section_cues=32,
+    )
+    assert max(
+        item["end_id"] - item["start_id"] + 1
+        for item in compact_plan["semantic_sections"]
+    ) <= 32
 
 
 def test_global_plan_normalizes_numeric_string_section_boundaries() -> None:
@@ -375,6 +464,7 @@ def test_long_translation_resumes_failed_semantic_batch_and_preserves_238_ids(
 
     plan_calls = []
     batch_calls = []
+    whole_calls = []
     failed_once = False
     plan = {
         "summary": "A complete biology explainer.",
@@ -433,9 +523,11 @@ def test_long_translation_resumes_failed_semantic_batch_and_preserves_238_ids(
 
     service.minimax.plan_subtitle_translation = plan_translation
     service.minimax.translate_subtitle_batch = translate_batch
-    service.minimax.translate_subtitles_once = lambda *_args, **_kwargs: (
-        pytest.fail("a truncated whole response must not be resent as one request")
-    )
+    def whole_transcript(*_args, **_kwargs):
+        whole_calls.append(1)
+        raise RuntimeError("whole transcript contract failure")
+
+    service.minimax.translate_subtitles_once = whole_transcript
 
     with pytest.raises(RuntimeError, match="batch 2 contract failure"):
         service.translate_subtitles_once("candidate-batched")
@@ -445,6 +537,7 @@ def test_long_translation_resumes_failed_semantic_batch_and_preserves_238_ids(
 
     result = service.translate_subtitles_once("candidate-batched")
 
+    assert len(whole_calls) == 2
     assert len(plan_calls) == 1
     assert len(plan_calls[0][0]) == 238
     starts = [call["core_ids"][0] for call in batch_calls]

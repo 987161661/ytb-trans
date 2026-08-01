@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>译界观测台</title>
-  <link rel="stylesheet" href="/assets/app.css?v=19">
+  <link rel="stylesheet" href="/assets/app.css?v=20">
 </head>
 <body>
   <div class="shell">
@@ -178,8 +178,8 @@
         <div class="section-head">
           <div>
             <p class="eyebrow">YOUTUBE VIDEO RADAR</p>
-            <h2>YouTube 高价值视频雷达</h2>
-            <p>同时扫描固定关注博主的新视频和指定热门品类，并逐条检查 B 站是否已有同源搬运。</p>
+            <h2>YouTube 新鲜视频雷达</h2>
+            <p>专门探索未关注频道。每次进入都会重新洗牌，看到感兴趣的视频可直接加入制作候选。</p>
           </div>
           <form class="inline-form radar-form" id="youtube-radar-form">
             <label>
@@ -187,13 +187,14 @@
               <input id="youtube-categories" value="biology documentary,physics explainer,mathematics visualization,artificial intelligence">
             </label>
             <div class="radar-switches">
-              <label><input id="include-followed" type="checkbox" checked> 扫描关注博主</label>
+              <label><input id="include-followed" type="checkbox"> 同时刷新关注频道（不在此页展示）</label>
               <label><input id="radar-dedupe" type="checkbox" checked> 自动执行 B 站去重</label>
             </div>
+            <button class="button ghost" id="radar-shuffle" type="button">换一批</button>
             <button class="button primary" type="submit">扫描 YouTube 视频</button>
           </form>
         </div>
-        <div id="radar-status" class="provider-banner">两路视频源：关注博主 + 热门品类。TrendRadar 仅保留为可选灵感组件。</div>
+        <div id="radar-status" class="provider-banner">这里只展示未关注频道；关注来源仍可在后台刷新，但不会占用发现位。</div>
         <div id="radar-grid" class="radar-grid empty-state">等待第一批 YouTube 视频候选。</div>
       </section>
 
@@ -326,6 +327,6 @@
   </aside>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="/assets/app.js?v=20" defer></script>
+  <script src="/assets/app.js?v=22" defer></script>
 </body>
 </html>

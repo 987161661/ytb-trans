@@ -378,6 +378,25 @@ def enqueue_dedupe() -> dict:
     )
 
 
+@app.post("/candidates/{candidate_id}/queue")
+def add_candidate_to_queue(candidate_id: str) -> dict:
+    return _call(
+        service().add_candidate_to_queue,
+        candidate_id,
+        source="youtube_radar",
+    )
+
+
+@app.post("/candidates/{candidate_id}/follow-and-authorize")
+def follow_candidate_creator(candidate_id: str) -> dict:
+    return _call(
+        service().follow_candidate_creator,
+        candidate_id,
+        authorize=True,
+        source="youtube_radar",
+    )
+
+
 @app.post("/jobs/candidates/{candidate_id}/preprocess")
 def enqueue_preprocess(candidate_id: str, body: PreprocessJobInput) -> dict:
     candidate = _call(service().store.get_candidate, candidate_id)

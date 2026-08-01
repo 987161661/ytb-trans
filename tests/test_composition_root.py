@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 from transfer_hub.composition import TransferHubCompositionRoot
 from transfer_hub.config import Settings
@@ -38,6 +39,17 @@ class FakePredictor:
         return {"trained": bool(rows)}
 
 
+class FakeAudioSeparator:
+    @staticmethod
+    def status():
+        return {
+            "enabled": True,
+            "runtime_ready": True,
+            "script_ready": True,
+            "models_ready": True,
+        }
+
+
 class FakeService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -45,6 +57,9 @@ class FakeService:
         self.publisher = FakePublisher()
         self.metrics = FakeMetrics()
         self.predictor = FakePredictor()
+        self.krillin = SimpleNamespace(
+            audio_separator=FakeAudioSeparator()
+        )
         self.initialized = 0
         self.calls: list[tuple[str, object]] = []
 
@@ -58,6 +73,12 @@ class FakeService:
     def discover_topic(self, topic, limit=None):
         self.calls.append(("discover_topic", (topic, limit)))
         return {"candidate_ids": ["candidate-2"]}
+
+    def discover_related_topics(self, topics, limit, **kwargs):
+        self.calls.append(
+            ("discover_related_topics", (topics, limit, kwargs))
+        )
+        return {"candidate_ids": ["candidate-3"]}
 
     def youtube_status(self):
         return {"configured": False}
@@ -77,6 +98,9 @@ class FakeService:
     def enrich_candidate(self, candidate_id):
         return {"candidate_id": candidate_id, "chinese_title": "标题"}
 
+    def generate_radar_title_translations(self, items):
+        return {str(item["id"]): "中文雷达标题" for item in items}
+
     def generate_cover(
         self,
         candidate_id,
@@ -89,6 +113,12 @@ class FakeService:
             "prompt": prompt,
             "reference_image": reference_image,
         }
+
+    def translate_subtitles_once(self, candidate_id):
+        return {"candidate_id": candidate_id, "translated": True}
+
+    def separate_audio(self, candidate_id):
+        return {"candidate_id": candidate_id, "separated": True}
 
 
 class FakeRadar:
@@ -165,6 +195,8 @@ def test_composition_registers_all_builtin_capability_plugins(
         "local.duplicate-detector",
         "minimax.content-intelligence",
         "transfer-hub.cover-producer",
+        "minimax.subtitle-translator",
+        "bs-roformer.audio-separator",
         "bilibili-publisher",
         "bilibili-metrics",
         "engagement-performance-model",
@@ -174,6 +206,12 @@ def test_composition_registers_all_builtin_capability_plugins(
     )
     assert descriptors["bilibili-publisher"].capabilities == (
         Capability.PUBLISHER,
+    )
+    assert descriptors["minimax.subtitle-translator"].capabilities == (
+        Capability.SUBTITLE_TRANSLATOR,
+    )
+    assert descriptors["bs-roformer.audio-separator"].capabilities == (
+        Capability.AUDIO_SEPARATOR,
     )
     youtube = root.registry.resolve(
         Capability.CONTENT_SOURCE,
@@ -185,6 +223,10 @@ def test_composition_registers_all_builtin_capability_plugins(
     assert root.service.calls == [
         ("discover_topic", ("science", 5))
     ]
+    assert root.registry.resolve(
+        Capability.AUDIO_SEPARATOR,
+        plugin_id="bs-roformer.audio-separator",
+    ).preflight({"profile": "production"})["ready"] is True
 
 
 def test_worker_uses_the_composed_service_radar_and_store(
@@ -200,9 +242,9 @@ def test_worker_uses_the_composed_service_radar_and_store(
     second_worker = root.worker(worker_id="worker-test-2")
 
     assert worker.store is root.service.store
-    assert worker.executor.service is root.service
-    assert worker.executor.radar is root.radar
     assert worker.executor is second_worker.executor
+    assert "candidate.subtitle_compare" in worker.executor.registered_kinds
+    assert "candidate.audio_separate" in worker.executor.registered_kinds
     assert worker.worker_id == "worker-test"
     assert worker.lease_seconds == 45
 
@@ -213,6 +255,9 @@ def test_default_composition_builds_the_real_offline_object_graph(
     root = TransferHubCompositionRoot(settings(tmp_path))
 
     assert root.service.store.path == tmp_path / "hub.sqlite"
-    assert len(root.registry.descriptors()) == 9
+    assert len(root.registry.descriptors()) == 11
     assert root.queue.store is root.service.store
-    assert root.worker(worker_id="offline-smoke").executor.service is root.service
+    assert (
+        "candidate.production"
+        in root.worker(worker_id="offline-smoke").executor.registered_kinds
+    )

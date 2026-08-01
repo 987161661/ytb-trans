@@ -96,40 +96,27 @@ transfer-hub prepare <candidate-id>
 `minimax-probe` 与生产使用同一个 `/v1/chat/completions` 适配器，发送一个小型真实
 生成请求，并要求结果满足 `OK` 契约。模型列表成功或仅保存配置不算接入成功。
 
-## MiniMax + Seedream 5.0 Pro 视频封面本地化
+## MiniMax + 本机 ComfyUI 视频封面本地化
 
-封面工作流严格按以下顺序执行：
+AI 封面只有一条生产路径：
 
 1. 下载候选视频的原始缩略图并保存为 `origin_cover.jpg`；
-2. 调用 MiniMax Token Plan 官方 `understand_image` 工具查看原封面，识别图内文字、
-   主体、构图、配色和字体风格，并生成结构化中文本地化方案；
-3. 把原封面和 MiniMax 生成的编辑提示词一起提交给 Seedream 5.0 Pro；
-4. Seedream 输出包含中文文字的完整封面 `cover.png`；
-5. 将 `cover.png` 注册为候选的正式 `cover` 产物，后续视频制作和发布直接使用。
+2. MiniMax Token Plan 官方 `understand_image` 识别图内文字与视觉风格，输出结构化中文化方案；
+3. 本机 ComfyUI/Flux 仅清除待替换的原文，生成 `cover_cleanplate.png`；
+4. MiniMax 根据原封面设计三套中文排版并选择最优方案；
+5. 本地 Pillow 使用已配置的系统中文字体确定性渲染 `cover.png`；
+6. 校验尺寸和文件有效性后，将它注册为候选的正式 `cover` 产物。
 
-这里不会再让 Seedream 只生成背景，也不会由 Pillow 在本地叠加标题。目标是尽量保留
-原封面的视觉设计，只替换和本地化图内文字。
+这条路径不依赖第二套远端图片生成接口。MiniMax 图片理解和排版设计共用 Token Plan
+凭据；图像清底和最终文字渲染都在本机完成。
 
-MiniMax 图片理解使用 Token Plan Key 和官方 `minimax-coding-plan-mcp`；
-Seedream 支持火山方舟中国区和 BytePlus 国际区。中国区使用
-`cn-beijing` + `doubao-seedream-5-0-pro-260628`；国际区使用
-`ap-southeast-1`/`eu-west-1` + `dola-seedream-5-0-pro-260628`。
-
-1. 在 BytePlus ModelArk 控制台启用模型并创建 API Key。
-2. 在启动服务的同一终端注入密钥：
+1. 在启动服务的同一终端注入 MiniMax Key：
 
 ```powershell
 $env:MINIMAX_API_KEY = "你的 MiniMax Token Plan Key"
-$env:ARK_API_KEY = "你的 Key"
 ```
 
-也可以把 Seedream Key 保存到操作系统凭据库，避免每次启动服务都设置环境变量：
-
-```powershell
-transfer-hub seedream-save-key
-```
-
-3. 编辑本地 `config.toml`：
+2. 启动本机 ComfyUI，并编辑本地 `config.toml`：
 
 ```toml
 [cover]
@@ -138,12 +125,14 @@ height = 1080
 brand = "知识译站"
 accent = "#00A1D6"
 ai_enabled = true
-api_key_env = "ARK_API_KEY"
-region = "cn-beijing"
-model = "doubao-seedream-5-0-pro-260628"
-request_size = "2K"
-timeout_seconds = 180
-watermark = false
+
+[cover_typography]
+comfyui_url = "http://127.0.0.1:8188"
+timeout_seconds = 1200
+unet = "flux-2-klein-base-4b.safetensors"
+clip = "qwen_3_4b.safetensors"
+vae = "flux2-vae.safetensors"
+steps = 20
 
 [minimax]
 enabled = true
@@ -156,7 +145,7 @@ vision_package = "minimax-coding-plan-mcp"
 vision_timeout_seconds = 120
 ```
 
-4. 对已入库候选生成或重新生成封面：
+3. 对已入库候选生成或重新生成封面：
 
 ```powershell
 transfer-hub generate-cover <candidate-id>
@@ -179,13 +168,12 @@ Content-Type: application/json
 
 不传 `reference_image` 时，系统使用候选记录中的 `thumbnail_url`；两者都为空时
 直接失败，不允许退化为文生图。最终产物包括 `origin_cover.jpg`、
-`cover_localization_plan.json`、`cover_prompt.final.txt`、`cover.png` 和
-`cover_generation.json`。MiniMax 方案和 Seedream 成图分别缓存；后一个阶段失败时
-不会重复调用前一个阶段。启用 AI 封面但缺少任一 Key、参考图下载失败或生成结果无效
-时，阶段会明确失败并写入运行回执，不会静默退回旧模板。
+`cover_localization_plan.json`、`cover_cleanplate.png`、`cover_typography_plan.json`、
+`cover.png` 和 `cover_generation.json`。视觉分析、清底、排版设计和最终渲染分别按输入
+指纹缓存；后一个阶段失败时不会重复执行已完成且指纹匹配的前置阶段。启用 AI 封面但
+缺少 MiniMax Key、ComfyUI 不可用、参考图下载失败或生成结果无效时，阶段会明确失败并
+写入运行回执，不会静默切换到另一套历史生成器。
 
 官方参考：
 
-- https://docs.byteplus.com/en/docs/ModelArk/1541523
-- https://docs.byteplus.com/api/docs/ModelArk/1824121
 - https://platform.minimaxi.com/docs/guides/token-plan-mcp-guide

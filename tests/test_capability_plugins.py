@@ -39,9 +39,14 @@ def test_youtube_content_source_delegates_existing_discovery_methods() -> None:
         calls.append(("topic", (value, limit)))
         return {"candidate_ids": ["candidate-2"]}
 
+    def related(values, limit, **kwargs):
+        calls.append(("related", (values, limit, kwargs)))
+        return {"candidate_ids": ["candidate-3"]}
+
     plugin = YouTubeContentSource(
         followed,
         topic,
+        related,
         health_check=ready,
         plugin_version="youtube-v1",
     )
@@ -52,9 +57,29 @@ def test_youtube_content_source_delegates_existing_discovery_methods() -> None:
     assert plugin.discover_topic("science", 8) == {
         "candidate_ids": ["candidate-2"]
     }
+    assert plugin.discover_related_topics(
+        ["physics"],
+        10,
+        seed="batch-seed",
+        excluded_source_ids={"video-1"},
+        excluded_channel_ids={"channel-1"},
+    ) == {"candidate_ids": ["candidate-3"]}
     assert calls == [
         ("followed", (4, {"creator-1"})),
         ("topic", ("science", 8)),
+        (
+            "related",
+            (
+                ["physics"],
+                10,
+                {
+                    "seed": "batch-seed",
+                    "max_topic_queries": 4,
+                    "excluded_source_ids": {"video-1"},
+                    "excluded_channel_ids": {"channel-1"},
+                },
+            ),
+        ),
     ]
     assert plugin.descriptor.plugin_id == "youtube.content-source"
     assert plugin.descriptor.plugin_version == "youtube-v1"
@@ -149,12 +174,23 @@ def test_intelligence_and_cover_delegate_existing_service_methods() -> None:
         )
         return {"cover": "cover.jpg"}
 
-    intelligence = MiniMaxContentIntelligence(enrich, health_check=ready)
+    def translate_titles(items):
+        calls.append(("title_translation", list(items)))
+        return {"candidate-1": "中文雷达标题"}
+
+    intelligence = MiniMaxContentIntelligence(
+        enrich,
+        translate_titles=translate_titles,
+        health_check=ready,
+    )
     producer = ExistingCoverProducer(cover, health_check=ready)
 
     assert intelligence.enrich_candidate("candidate-1") == {
         "chinese_title": "中文标题"
     }
+    assert intelligence.translate_titles(
+        [{"id": "candidate-1", "source_title": "Source title"}]
+    ) == {"candidate-1": "中文雷达标题"}
     assert producer.generate_cover(
         "candidate-1",
         prompt="localized",
@@ -162,6 +198,10 @@ def test_intelligence_and_cover_delegate_existing_service_methods() -> None:
     ) == {"cover": "cover.jpg"}
     assert calls == [
         ("intelligence", "candidate-1"),
+        (
+            "title_translation",
+            [{"id": "candidate-1", "source_title": "Source title"}],
+        ),
         (
             "cover",
             ("candidate-1", "localized", "reference.jpg"),
@@ -177,6 +217,7 @@ def test_intelligence_and_cover_delegate_existing_service_methods() -> None:
     "factory",
     [
         lambda health: YouTubeContentSource(
+            lambda *_args, **_kwargs: {},
             lambda *_args, **_kwargs: {},
             lambda *_args, **_kwargs: {},
             health_check=health,

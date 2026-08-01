@@ -354,3 +354,43 @@ def test_voxcpm_source_reference_is_reconciled_to_sparse_master_ids(
     )
     assert [cue.index for cue in reconciled] == [1, 3]
     assert [cue.index for cue in frozen] == [1, 3]
+
+
+def test_voxcpm_reuses_matching_in_media_subtitle_without_ffprobe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    adapter = KrillinAIAdapter(
+        Settings(
+            root=tmp_path,
+            database=tmp_path / "data.db",
+            work_dir=tmp_path / "work",
+            model_path=tmp_path / "model.json",
+            dubbing_protocol=VOXCPM_REFERENCE_PROTOCOL,
+        )
+    )
+    comparison = tmp_path / "candidate" / "subtitle-comparison"
+    comparison.mkdir(parents=True)
+    source = comparison / "english_official.en.srt"
+    prepared = comparison / "english_in_media.en.srt"
+    cues = [
+        SubtitleCue(1, 0, 1_000, "First."),
+        SubtitleCue(2, 1_000, 2_000, "Second."),
+    ]
+    source.write_text(format_srt(cues, preserve_indices=True), encoding="utf-8")
+    prepared.write_text(
+        format_srt(cues, preserve_indices=True), encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        adapter,
+        "ensure_origin_video",
+        lambda *_args, **_kwargs: pytest.fail("matching checkpoint must be reused"),
+    )
+
+    result = adapter.prepare_in_media_source_subtitle(
+        "https://www.youtube.com/watch?v=fixture",
+        comparison,
+        source,
+    )
+
+    assert result == prepared

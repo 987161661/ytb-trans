@@ -19,14 +19,14 @@ B站去重 ─────────────┤                      ├�
 - 有界重试：瞬时错误指数退避，确定性契约错误直接进入死信；
 - 事件日志：排队、开始、租约过期、重试、成功、死信和人工重试均可追溯。
 
-智能预加工 `preprocess-agent-v5-full-source-subtitle` 固定执行：
+智能预加工 `preprocess-agent-v7-single-cover-path` 固定执行：
 
 1. B站视频去重门禁；
 2. 下载并缓存完整原字幕；
 3. MiniMax-M3 通读完整字幕，生成最终中文标题、简介和标签；
 4. 获取原视频封面；
-5. MiniMax `understand_image` 生成保留原风格的中文本地化编辑提示词；
-6. Seedream 5.0 Pro 以原封面为参考，输出包含中文文字的完整封面；
+5. MiniMax `understand_image` 识别原文字并生成保留原风格的中文化方案；
+6. 本机 ComfyUI/Flux 清除原文，MiniMax 设计并选择三套排版之一，本地字体渲染中文；
 7. 保存封面和转载说明，供后续视频制作及发布直接使用；
 8. 保存输入哈希和阶段回执。
 
@@ -66,8 +66,9 @@ components/TrendRadar/output/**/*.db
 生产配置默认 `app.embedded_worker=false`，Web 后台不会在进程内再启动第二个
 Worker。后台与 Worker 必须分别守护；只有单进程开发调试时才临时启用内嵌 Worker。
 
-生产部署应由 Windows 服务、NSSM 或进程管理器分别守护 Web 与 Worker。真实发布仍不进入自动任务，
-必须经过授权状态、授权证明、人工批准和 `publish_enabled` 四重门禁。
+生产部署应由 Windows 服务、NSSM 或进程管理器分别守护 Web 与 Worker。
+`candidate.production` 和 `production.campaign` 会在完整质量门禁通过后自动进入发布；
+授权状态、授权证明、人工批准、当前质量门禁和 `publish_enabled` 仍是硬门禁。
 
 ## 运维检查
 
@@ -95,6 +96,6 @@ Worker 会在长任务执行期间自动续租。任务被取消或租约被其�
 4 位说话人的分离、韵律/事件提取和逐段语音回验；随后以同一份
 `dubbing_script.json` 驱动 MiniMax Speech 2.8 合成、弹性时间轴调度和
 `dubbing_subtitle.srt` 生成。生产路径禁止缩写、裁剪有声帧或混用提供方；
-IndexTTS2 仅能作为整条视频级 fallback。V2 在授权的多角色盲听验收完成前保持
-shadow 模式，不能创建发布任务。具体契约、时间轴门禁和恢复方式见
+IndexTTS2 仅能作为整条视频级 fallback。生产配置可将 V2 设为 `production`；
+示例配置仍默认 `shadow`，切换前必须完成授权素材的多角色盲听验收。具体契约、时间轴门禁和恢复方式见
 [`MINIMAX_TTS.md`](MINIMAX_TTS.md)。

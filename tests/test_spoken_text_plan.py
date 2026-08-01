@@ -17,6 +17,7 @@ from transfer_hub.dubbing.spoken_text import (
     MiniMaxSpeechEquivalenceReviewer,
     MiniMaxSpokenTextPlanner,
     SPOKEN_TEXT_PROTOCOL,
+    _normalize_year_readings,
 )
 
 
@@ -511,3 +512,78 @@ def test_speech_reviewer_asks_minimax_to_recheck_a_rejection() -> None:
     assert result["equivalent"] is True
     assert result["review_passes"] == 2
     assert "previous_assessment" in minimax.prompts[1]
+
+
+def test_year_cardinal_readings_are_normalized_to_digit_readings() -> None:
+    assert (
+        _normalize_year_readings(
+            "一千九百三十九年，奥本海默和斯奈德研究了这一效应。"
+        )
+        == "一九三九年，奥本海默和斯奈德研究了这一效应。"
+    )
+    assert (
+        _normalize_year_readings(
+            "一千九百零九年，爱因斯坦发表了广义相对论。"
+        )
+        == "一九零九年，爱因斯坦发表了广义相对论。"
+    )
+    assert (
+        _normalize_year_readings("一千九百年，普朗克提出了量子假说。")
+        == "一九零零年，普朗克提出了量子假说。"
+    )
+    assert (
+        _normalize_year_readings("1939年，奥本海默研究了这一效应。")
+        == "一九三九年，奥本海默研究了这一效应。"
+    )
+    assert (
+        _normalize_year_readings("一九三九年，奥本海默研究了这一效应。")
+        == "一九三九年，奥本海默研究了这一效应。"
+    )
+    assert (
+        _normalize_year_readings("这发生在两千年前。")
+        == "这发生在两千年前。"
+    )
+
+
+def test_year_reading_rule_is_present_in_pronunciation_prompt() -> None:
+    class _SingleUtteranceMiniMax(FakeMiniMax):
+        def generate_json_candidate(self, **kwargs):
+            self.calls += 1
+            self.requests.append(kwargs)
+            payload = {
+                "utterances": [
+                    {
+                        "id": "utt-00001",
+                        "spoken_text": (
+                            "一千九百三十九年，奥本海默和斯奈德研究了这一效应。"
+                        ),
+                    }
+                ]
+            }
+            return payload, json.dumps(payload, ensure_ascii=False)
+
+    minimax = _SingleUtteranceMiniMax()
+    planner = MiniMaxSpokenTextPlanner(minimax)
+    draft = planner._generate_draft(
+        [
+            {
+                "id": "utt-00001",
+                "subtitle_text": (
+                    "1939年，奥本海默和斯奈德研究了这一效应。"
+                ),
+                "target_duration_ms": 5_000,
+            }
+        ],
+        Path("unused.raw.txt"),
+        context_before=[],
+        context_after=[],
+    )
+
+    assert draft[0]["spoken_text"] == (
+        "一千九百三十九年，奥本海默和斯奈德研究了这一效应。"
+    )
+    prompt = json.loads(minimax.requests[0]["prompt"])
+    assert any(
+        "4 位年份按逐位读法" in str(rule)
+        for rule in prompt["rules"]
+    )

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +16,8 @@ from transfer_hub.adapters.minimax import (
     MiniMaxTransientError,
     constrain_to_available_facts,
     endpoint_for,
+    parse_json_completion,
+    strip_thinking,
     stream_endpoint_for,
 )
 from transfer_hub.config import Settings
@@ -23,6 +27,39 @@ from transfer_hub.subtitle_compare import resegment_empty_translations
 
 
 class MiniMaxAdapterTest(unittest.TestCase):
+    def test_strip_thinking_accepts_json_label_without_opening_fence(self) -> None:
+        content = (
+            "<think>internal reasoning</think>\n\n"
+            'json\n{"boundaries": [{"id": 1, "continues_previous": false}]}\n'
+            "```"
+        )
+
+        cleaned = strip_thinking(content)
+
+        self.assertEqual(
+            json.loads(cleaned),
+            {"boundaries": [{"id": 1, "continues_previous": False}]},
+        )
+
+    def test_json_completion_repairs_one_early_top_level_close(self) -> None:
+        content = (
+            '{"summary":"whole","style_rules":["brief"]},'
+            '"semantic_sections":[{"start_id":1,"end_id":2}]}'
+        )
+
+        self.assertEqual(
+            parse_json_completion(content),
+            {
+                "summary": "whole",
+                "style_rules": ["brief"],
+                "semantic_sections": [{"start_id": 1, "end_id": 2}],
+            },
+        )
+
+    def test_json_completion_rejects_unrelated_trailing_data(self) -> None:
+        with self.assertRaises(json.JSONDecodeError):
+            parse_json_completion('{"summary":"whole"} trailing')
+
     def test_region_endpoint_is_whitelisted(self) -> None:
         self.assertEqual(
             endpoint_for("cn"), "https://api.minimaxi.com/v1/chat/completions"
@@ -68,6 +105,47 @@ class MiniMaxAdapterTest(unittest.TestCase):
             '{"translations":[]}',
         )
 
+    def test_stream_accepts_complete_json_when_finish_reason_is_length(self) -> None:
+        lines = [
+            'data: {"choices":[{"delta":{"content":"<think>done</think>\\n```json\\n{\\"boundaries\\":[]}\\n```"}}]}',
+            'data: {"choices":[{"delta":{},"finish_reason":"length"}]}',
+        ]
+
+        response = MiniMaxClient._stream_response_from_lines(lines)
+
+        self.assertEqual(response["choices"][0]["finish_reason"], "length")
+        self.assertEqual(
+            json.loads(
+                strip_thinking(response["choices"][0]["message"]["content"])
+            ),
+            {"boundaries": []},
+        )
+
+    def test_stream_accepts_fenced_json_after_unclosed_thinking_at_length(self) -> None:
+        lines = [
+            'data: {"choices":[{"delta":{"content":"<think>unfinished reasoning\\n```json\\n{\\"boundaries\\":[]}\\n```"}}]}',
+            'data: {"choices":[{"delta":{},"finish_reason":"length"}]}',
+        ]
+
+        response = MiniMaxClient._stream_response_from_lines(lines)
+
+        self.assertEqual(response["choices"][0]["finish_reason"], "length")
+        self.assertEqual(
+            parse_json_completion(
+                response["choices"][0]["message"]["content"]
+            ),
+            {"boundaries": []},
+        )
+
+    def test_stream_rejects_truncated_json_when_finish_reason_is_length(self) -> None:
+        lines = [
+            'data: {"choices":[{"delta":{"content":"{\\"boundaries\\":["}}]}',
+            'data: {"choices":[{"delta":{},"finish_reason":"length"}]}',
+        ]
+
+        with self.assertRaisesRegex(RuntimeError, "finish_reason=length"):
+            MiniMaxClient._stream_response_from_lines(lines)
+
     def test_curl_stream_does_not_concatenate_automatic_post_retries(
         self,
     ) -> None:
@@ -105,10 +183,65 @@ class MiniMaxAdapterTest(unittest.TestCase):
         self.assertNotIn("retry-all-errors", captured["config"])
         self.assertEqual(
             stream_endpoint_for("cn"),
-            "https://api.minimaxi.com/v1/text/chatcompletion_v2",
+            "https://api.minimaxi.com/v1/chat/completions",
         )
         with self.assertRaises(ValueError):
             endpoint_for("auto")
+
+    def test_stream_falls_back_to_httpx_for_local_curl_tls_failure(self) -> None:
+        client = MiniMaxClient(api_key="key", region="cn")
+
+        class Response:
+            is_success = True
+
+            @staticmethod
+            def iter_lines():
+                return [
+                    'data: {"choices":[{"delta":{"content":"ok"}}]}',
+                    'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
+                ]
+
+        class StreamContext:
+            def __enter__(self):
+                return Response()
+
+            def __exit__(self, *_args):
+                return False
+
+        class HttpxClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def stream(self, *_args, **_kwargs):
+                return StreamContext()
+
+        with patch(
+            "transfer_hub.adapters.minimax.shutil.which",
+            return_value=r"C:\Windows\System32\curl.exe",
+        ), patch.object(
+            client,
+            "_curl_stream_transport",
+            side_effect=MiniMaxTransientError(
+                "AcquireCredentialsHandle failed: SEC_E_NO_CREDENTIALS"
+            ),
+        ), patch(
+            "transfer_hub.adapters.minimax.httpx.Client",
+            HttpxClient,
+        ):
+            response = client._http_stream_transport(
+                client.stream_endpoint,
+                {"Authorization": "Bearer key"},
+                {"stream": True},
+                300,
+            )
+
+        self.assertEqual(response["choices"][0]["message"]["content"], "ok")
 
     def test_probe_uses_real_generation_contract_and_masks_key(self) -> None:
         calls = []
@@ -401,7 +534,7 @@ class MiniMaxAdapterTest(unittest.TestCase):
         self.assertEqual(result[0]["text"], "数学是一门广阔的学科。")
         self.assertEqual(
             calls[0][0],
-            "https://api.minimaxi.com/v1/text/chatcompletion_v2",
+            "https://api.minimaxi.com/v1/chat/completions",
         )
         self.assertEqual(calls[0][3], 300)
         self.assertTrue(calls[0][2]["stream"])
@@ -418,6 +551,23 @@ class MiniMaxAdapterTest(unittest.TestCase):
         prompt = calls[0][2]["messages"][0]["content"]
         self.assertIn("ASCII 双引号 U+0022", prompt)
         self.assertIn("中文全角引号", prompt)
+
+    def test_json_value_generation_accepts_a_top_level_array(self) -> None:
+        def transport(_endpoint, _headers, _payload, _timeout):
+            return {
+                "choices": [{"message": {"content": "[7, 19, 31]"}}],
+                "base_resp": {"status_code": 0},
+            }
+
+        client = MiniMaxClient(api_key="key", region="cn", transport=transport)
+
+        parsed, raw = client.generate_json_value_candidate(
+            system="Return JSON.",
+            prompt="Return boundary IDs.",
+        )
+
+        self.assertEqual(parsed, [7, 19, 31])
+        self.assertEqual(raw, "[7, 19, 31]")
 
     def test_subtitle_translation_repairs_unescaped_inner_quotes(self) -> None:
         content = """```json
@@ -606,6 +756,63 @@ class MiniMaxAdapterTest(unittest.TestCase):
             [7, 9],
         )
 
+    def test_subtitle_translation_reworks_in_place_after_quality_gate_failure(
+        self,
+    ) -> None:
+        client = MiniMaxClient(api_key="key", region="cn")
+        calls = []
+        responses = [
+            {
+                "translations": [
+                    {"id": 7, "text": "因为它是由"},
+                    {"id": 9, "text": "因为它是由"},
+                ]
+            },
+            {
+                "repairs": [
+                    {"id": 9, "text": "肠衣制成的。"},
+                ]
+            },
+        ]
+
+        def complete(messages, **_kwargs):
+            calls.append(json.loads(messages[1]["content"]))
+            return json.dumps(
+                responses[len(calls) - 1],
+                ensure_ascii=False,
+            )
+
+        client._complete = complete
+        translated = client.translate_subtitles_once(
+            [
+                {"id": 7, "text": "First cue."},
+                {"id": 9, "text": "Second cue."},
+            ],
+            target_locale="zh_cn",
+        )
+
+        self.assertEqual(
+            [item["text"] for item in translated],
+            ["因为它是由", "肠衣制成的。"],
+        )
+        self.assertEqual(client.last_translation_generation_calls, 2)
+        rework_payload = calls[1]
+        self.assertEqual(
+            rework_payload["rework"]["previous_translations"],
+            [
+                {"id": 7, "text": "因为它是由"},
+                {"id": 9, "text": "因为它是由"},
+            ],
+        )
+        self.assertIn(
+            "adjacent translation overlap",
+            rework_payload["rework"]["quality_issues"],
+        )
+        self.assertEqual(
+            rework_payload["schema"],
+            {"repairs": [{"id": "cue id", "text": "修正后的简体中文字幕"}]},
+        )
+
     def test_subtitle_global_plan_reads_all_cues_and_returns_semantic_sections(
         self,
     ) -> None:
@@ -653,6 +860,195 @@ class MiniMaxAdapterTest(unittest.TestCase):
         prompt = json.loads(calls[0]["messages"][1]["content"])
         self.assertEqual([cue["id"] for cue in prompt["cues"]], [1, 2, 3, 4])
         self.assertEqual(result, plan)
+
+    def test_fast_subtitle_plan_uses_one_highspeed_call_and_deterministic_ranges(
+        self,
+    ) -> None:
+        calls = []
+
+        def transport(url, headers, payload, timeout):
+            calls.append(payload)
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "summary": "A compact argument.",
+                                    "terminology": [
+                                        {"source": "cell", "target": "细胞"}
+                                    ],
+                                    "speaker_tone": "Conversational.",
+                                    "style_rules": ["Use natural Chinese."],
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ],
+                "base_resp": {"status_code": 0},
+            }
+
+        client = MiniMaxClient(
+            api_key="key",
+            region="cn",
+            transport=transport,
+        )
+        result = client.plan_subtitle_translation_fast(
+            [
+                {"id": 1, "text": "This starts"},
+                {"id": 2, "text": "and finishes."},
+                {"id": 3, "text": "Next thought"},
+                {"id": 4, "text": "Another thought"},
+            ]
+        )
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["model"], "MiniMax-M2.7-highspeed")
+        self.assertEqual(client.last_translation_generation_calls, 1)
+        self.assertEqual(
+            result["semantic_sentences"],
+            [
+                {"start_id": 1, "end_id": 2},
+                {"start_id": 3, "end_id": 4},
+            ],
+        )
+
+    def test_semantic_batches_translate_in_parallel_and_resume_from_receipts(
+        self,
+    ) -> None:
+        client = MiniMaxClient(api_key="key", region="cn")
+        cues = [
+            {"id": cue_id, "text": f"Sentence {cue_id}."}
+            for cue_id in range(1, 121)
+        ]
+        plan = {
+            "summary": "A complete transcript.",
+            "terminology": [],
+            "speaker_tone": "Conversational.",
+            "style_rules": ["Use natural Chinese."],
+            "semantic_sections": [
+                {"start_id": 1, "end_id": 40, "summary": "Part one."},
+                {"start_id": 41, "end_id": 80, "summary": "Part two."},
+                {"start_id": 81, "end_id": 120, "summary": "Part three."},
+            ],
+            "semantic_sentences": [
+                {"start_id": cue_id, "end_id": cue_id}
+                for cue_id in range(1, 121)
+            ],
+        }
+        lock = threading.Lock()
+        active = 0
+        max_active = 0
+        calls = 0
+
+        def translate_batch(
+            core_cues,
+            *,
+            context_before,
+            context_after,
+            global_plan,
+            target_locale,
+        ):
+            nonlocal active, max_active, calls
+            with lock:
+                active += 1
+                calls += 1
+                max_active = max(max_active, active)
+            time.sleep(0.03)
+            with lock:
+                active -= 1
+            return [
+                {"id": cue["id"], "text": f"译文{cue['id']}。"}
+                for cue in core_cues
+            ]
+
+        client.translate_subtitle_batch = translate_batch
+        with tempfile.TemporaryDirectory() as temporary:
+            receipt_dir = Path(temporary)
+            first, first_batches = client.translate_semantic_batches_parallel(
+                cues,
+                global_plan=plan,
+                target_locale="zh_cn",
+                max_parallel=3,
+                receipt_dir=receipt_dir,
+            )
+            second, second_batches = client.translate_semantic_batches_parallel(
+                cues,
+                global_plan=plan,
+                target_locale="zh_cn",
+                max_parallel=3,
+                receipt_dir=receipt_dir,
+            )
+
+        self.assertEqual(max_active, 3)
+        self.assertEqual(calls, 3)
+        self.assertEqual([item["id"] for item in first], list(range(1, 121)))
+        self.assertEqual(first, second)
+        self.assertTrue(all(not item["cache_hit"] for item in first_batches))
+        self.assertTrue(all(item["cache_hit"] for item in second_batches))
+
+    def test_parallel_semantic_repairs_only_a_duplicated_batch_boundary(
+        self,
+    ) -> None:
+        client = MiniMaxClient(api_key="key", region="cn")
+        cues = [
+            {"id": cue_id, "text": f"source {cue_id}."}
+            for cue_id in range(1, 81)
+        ]
+        plan = {
+            "summary": "A complete transcript.",
+            "terminology": [],
+            "speaker_tone": "Conversational.",
+            "style_rules": ["Natural Chinese."],
+            "semantic_sections": [
+                {"start_id": 1, "end_id": 40, "summary": "One."},
+                {"start_id": 41, "end_id": 80, "summary": "Two."},
+            ],
+            "semantic_sentences": [
+                {"start_id": cue_id, "end_id": cue_id}
+                for cue_id in range(1, 81)
+            ],
+        }
+        calls: list[list[int]] = []
+
+        def translate_batch(
+            core_cues,
+            *,
+            context_before,
+            context_after,
+            global_plan,
+            target_locale,
+        ):
+            ids = [int(cue["id"]) for cue in core_cues]
+            calls.append(ids)
+            if ids == [40, 41]:
+                return [
+                    {"id": 40, "text": "很容易，"},
+                    {"id": 41, "text": "所以继续。"},
+                ]
+            values = [
+                {"id": cue_id, "text": f"译文{cue_id}。"}
+                for cue_id in ids
+            ]
+            if ids[0] == 1:
+                values[-1]["text"] = "很容易复制，"
+            if ids[0] == 41:
+                values[0]["text"] = "容易复制，所以继续。"
+            return values
+
+        client.translate_subtitle_batch = translate_batch
+        translated, metadata = client.translate_semantic_batches_parallel(
+            cues,
+            global_plan=plan,
+            max_parallel=2,
+        )
+
+        self.assertEqual(calls, [list(range(1, 41)), list(range(41, 81)), [40, 41]])
+        by_id = {int(item["id"]): item["text"] for item in translated}
+        self.assertEqual(by_id[40], "很容易，")
+        self.assertEqual(by_id[41], "所以继续。")
+        self.assertEqual(metadata[-1]["kind"], "boundary_repair")
 
     def test_subtitle_global_plan_falls_back_to_compact_boundary_batches_after_two_lengths(
         self,
@@ -763,7 +1159,178 @@ class MiniMaxAdapterTest(unittest.TestCase):
         self.assertIn("contract_repair", calls[4])
         self.assertEqual(calls[4]["contract"]["expected_ids"], [1, 2])
 
-    def test_semantic_boundary_conflict_uses_bounded_pair_adjudication(
+    def test_semantic_boundary_batches_limit_each_completion_to_32_cues(
+        self,
+    ) -> None:
+        client = MiniMaxClient(api_key="key", region="cn")
+        batch_ids = []
+
+        def complete(messages, **_kwargs):
+            payload = json.loads(messages[1]["content"])
+            expected_ids = payload["contract"]["expected_ids"]
+            batch_ids.append(expected_ids)
+            return json.dumps(
+                {
+                    "boundaries": [
+                        {"id": cue_id, "continues_previous": False}
+                        for cue_id in expected_ids
+                    ]
+                }
+            )
+
+        client._complete = complete
+        cues = [
+            {"id": cue_id, "text": f"Sentence {cue_id}."}
+            for cue_id in range(1, 66)
+        ]
+        result = client._plan_subtitle_translation_in_boundary_batches(
+            cues,
+            target_locale="zh_cn",
+            generation_calls=0,
+            global_plan={
+                "summary": "A complete transcript.",
+                "terminology": [],
+                "speaker_tone": "Conversational.",
+                "style_rules": ["Use natural Chinese."],
+                "semantic_sections": [
+                    {"start_id": 1, "end_id": 30, "summary": "Part one."},
+                    {"start_id": 31, "end_id": 60, "summary": "Part two."},
+                    {"start_id": 61, "end_id": 65, "summary": "Part three."},
+                ],
+            },
+        )
+
+        self.assertEqual([len(ids) for ids in batch_ids], [32, 32, 1])
+        self.assertEqual(len(result["semantic_sentences"]), 65)
+
+    def test_semantic_boundary_enforces_12_cue_window_without_model_retry(
+        self,
+    ) -> None:
+        client = MiniMaxClient(api_key="key", region="cn")
+        calls = []
+
+        def complete(messages, **_kwargs):
+            payload = json.loads(messages[1]["content"])
+            calls.append(payload)
+            expected_ids = payload["contract"]["expected_ids"]
+            return json.dumps(
+                {
+                    "boundaries": [
+                        {
+                            "id": cue_id,
+                            "continues_previous": cue_id != expected_ids[0],
+                        }
+                        for cue_id in expected_ids
+                    ]
+                }
+            )
+
+        client._complete = complete
+        cues = [
+            {"id": cue_id, "text": f"fragment {cue_id}"}
+            for cue_id in range(1, 33)
+        ]
+        result = client._plan_subtitle_translation_in_boundary_batches(
+            cues,
+            target_locale="zh_cn",
+            generation_calls=0,
+            global_plan={
+                "summary": "A complete transcript.",
+                "terminology": [],
+                "speaker_tone": "Conversational.",
+                "style_rules": ["Use natural Chinese."],
+                "semantic_sections": [
+                    {"start_id": 1, "end_id": 32, "summary": "All cues."}
+                ],
+            },
+        )
+
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(
+            all(
+                sentence["end_id"] - sentence["start_id"] + 1 <= 12
+                for sentence in result["semantic_sentences"]
+            )
+        )
+
+    def test_semantic_boundary_fallback_accepts_complete_bare_array(self) -> None:
+        client = MiniMaxClient(api_key="key", region="cn")
+        bare_boundaries = [
+            {"id": 1, "continues_previous": False},
+            {"id": 2, "continues_previous": True},
+        ]
+        client._complete = lambda *_args, **_kwargs: json.dumps(
+            bare_boundaries
+        )
+
+        result = client._plan_subtitle_translation_in_boundary_batches(
+            [{"id": 1, "text": "One"}, {"id": 2, "text": "continued"}],
+            target_locale="zh_cn",
+            generation_calls=0,
+            global_plan={
+                "summary": "One sentence.",
+                "terminology": [],
+                "speaker_tone": "Conversational.",
+                "style_rules": ["Natural Chinese."],
+                "semantic_sections": [
+                    {"start_id": 1, "end_id": 2, "summary": "Sentence."}
+                ],
+            },
+        )
+
+        self.assertEqual(
+            result["semantic_sentences"],
+            [{"start_id": 1, "end_id": 2}],
+        )
+        self.assertEqual(client.last_translation_generation_calls, 1)
+
+    def test_semantic_boundary_caps_overlong_sentence_at_cue_boundary(
+        self,
+    ) -> None:
+        client = MiniMaxClient(api_key="key", region="cn")
+        calls = []
+
+        def complete(messages, **_kwargs):
+            calls.append(json.loads(messages[1]["content"]))
+            return json.dumps(
+                [
+                    {
+                        "id": cue_id,
+                        "continues_previous": cue_id != 1,
+                    }
+                    for cue_id in range(1, 14)
+                ]
+            )
+
+        client._complete = complete
+        result = client._plan_subtitle_translation_in_boundary_batches(
+            [
+                {"id": cue_id, "text": f"fragment {cue_id}"}
+                for cue_id in range(1, 14)
+            ],
+            target_locale="zh_cn",
+            generation_calls=0,
+            global_plan={
+                "summary": "One long sentence.",
+                "terminology": [],
+                "speaker_tone": "Conversational.",
+                "style_rules": ["Natural Chinese."],
+                "semantic_sections": [
+                    {"start_id": 1, "end_id": 13, "summary": "Sentence."}
+                ],
+            },
+        )
+
+        self.assertEqual(
+            result["semantic_sentences"],
+            [
+                {"start_id": 1, "end_id": 12},
+                {"start_id": 13, "end_id": 13},
+            ],
+        )
+        self.assertEqual(len(calls), 1)
+
+    def test_semantic_boundary_conflict_uses_terminal_punctuation_locally(
         self,
     ) -> None:
         client = MiniMaxClient(api_key="key", region="cn")
@@ -778,15 +1345,7 @@ class MiniMaxAdapterTest(unittest.TestCase):
         def complete(messages, **_kwargs):
             payload = json.loads(messages[1]["content"])
             calls.append(payload)
-            if len(calls) <= 2:
-                return json.dumps(conflicting)
-            return json.dumps(
-                {
-                    "decisions": [
-                        {"id": 2, "continues_previous": False}
-                    ]
-                }
-            )
+            return json.dumps(conflicting)
 
         client._complete = complete
         result = client._plan_subtitle_translation_in_boundary_batches(
@@ -814,8 +1373,7 @@ class MiniMaxAdapterTest(unittest.TestCase):
                 {"start_id": 2, "end_id": 2},
             ],
         )
-        self.assertEqual(len(calls), 3)
-        self.assertEqual(calls[2]["contract"]["expected_ids"], [2])
+        self.assertEqual(len(calls), 1)
 
     def test_subtitle_batch_retries_only_its_core_ids_with_overlap_context(
         self,
@@ -1055,6 +1613,58 @@ class MiniMaxAdapterTest(unittest.TestCase):
         self.assertIn("取得字幕后复核", safe.intro)
         self.assertNotIn("暗能量", safe.tags)
 
+
+class SubtitleCompletenessReviewTest(unittest.TestCase):
+    def _global_plan(self) -> dict:
+        return {
+            "summary": "Gravitational lensing.",
+            "terminology": [],
+            "speaker_tone": "Explanatory.",
+            "style_rules": ["Natural Chinese."],
+            "semantic_sections": [
+                {"start_id": 43, "end_id": 47, "summary": "Lensing."}
+            ],
+            "semantic_sentences": [
+                {"start_id": 43, "end_id": 47}
+            ],
+        }
+
+    def test_translate_batch_prompt_uses_semantic_sentences(self) -> None:
+        client = MiniMaxClient(api_key="key", region="cn")
+        calls = []
+
+        def complete(messages, **_kwargs):
+            calls.append(json.loads(messages[1]["content"]))
+            return json.dumps(
+                {
+                    "translations": [
+                        {"id": 45, "text": "相对于其真实位置。"},
+                        {"id": 46, "text": "下面是这一效应的模拟。"},
+                    ]
+                },
+                ensure_ascii=False,
+            )
+
+        client._complete = complete
+        client.translate_subtitle_batch(
+            [
+                {"id": 45, "text": "near the sun compared to their actual"},
+                {"id": 46, "text": "position. Here is a simulation of this"},
+            ],
+            context_before=[{"id": 44, "text": "images of nearby stars"}],
+            context_after=[{"id": 47, "text": "effect as observed."}],
+            global_plan=self._global_plan(),
+        )
+
+        prompt = calls[0]
+        self.assertEqual(
+            prompt["semantic_sentences"],
+            [{"start_id": 43, "end_id": 47}],
+        )
+        rules = " ".join(str(rule) for rule in prompt["contract"]["rules"])
+        self.assertIn("semantic_sentences", rules)
+        self.assertIn("完整、通顺的中文句子", rules)
+        self.assertIn("句末字幕块必须承载", rules)
 
 class CreatorPresetTest(unittest.TestCase):
     def test_presets_are_seeded_as_authorized_watchlist_entries(self) -> None:

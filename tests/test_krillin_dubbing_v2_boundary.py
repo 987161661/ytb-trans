@@ -54,7 +54,7 @@ class FakeDubbingPipeline:
         return {"ok": True, "provider": "minimax-speech-2.8"}
 
 
-def test_dubbing_protocol_is_not_selected_by_legacy_tts_provider(
+def test_dubbing_protocol_selects_managed_pipeline(
     tmp_path: Path,
 ) -> None:
     adapter = KrillinAIAdapter(
@@ -63,7 +63,6 @@ def test_dubbing_protocol_is_not_selected_by_legacy_tts_provider(
             database=tmp_path / "db.sqlite",
             work_dir=tmp_path / "work",
             model_path=tmp_path / "model.json",
-            tts_provider="edge-tts",
             dubbing_protocol=PROTOCOL,
         )
     )
@@ -83,7 +82,6 @@ def test_krillin_renders_actual_dubbing_subtitle_and_uses_isolated_speech(
         work_dir=tmp_path / "work",
         model_path=tmp_path / "model.json",
         minimax_api_key="configured",
-        tts_provider="minimax-tts",
         krillin_repo=tmp_path,
         krillin_executable=executable,
         audio_separator_enabled=True,

@@ -1311,6 +1311,7 @@ class DubbingScheduler:
         tempo_min: float = 0.97,
         tempo_max: float = 1.03,
         max_continuation_gap_ms: int = 350,
+        max_head_advance_ms: int = 5_000,
     ) -> None:
         if not 0 < tempo_min <= 1.0 <= tempo_max:
             raise ValueError("tempo range must contain 1.0")
@@ -1321,6 +1322,10 @@ class DubbingScheduler:
             int(max_continuation_gap_ms),
             0,
         )
+        # Must stay aligned with validate_timeline_alignment's
+        # max_segment_advance_ms so a fully-compressed continuation can never
+        # be rejected for moving too far ahead of the original subtitle.
+        self.max_head_advance_ms = max(int(max_head_advance_ms), 0)
 
     def schedule(
         self,
@@ -1370,6 +1375,8 @@ class DubbingScheduler:
                         )
                     start_ms = max(
                         previous.end_ms,
+                        utterance.original_start_ms
+                        - self.max_head_advance_ms,
                         min(
                             utterance.original_start_ms,
                             previous.end_ms + continuation_gap_ms,
@@ -1425,7 +1432,11 @@ class DubbingScheduler:
                 and adjusted_duration_ms < available_ms
             ):
                 slowed_duration_ms = min(
-                    round(duration_ms / self.tempo_min),
+                    # Rounding up can make duration / slowed_duration dip
+                    # fractionally below the configured minimum tempo, which
+                    # the track assembler correctly rejects.  Positive
+                    # durations allow integer truncation to provide floor.
+                    int(duration_ms / self.tempo_min),
                     available_ms,
                 )
                 if slowed_duration_ms > adjusted_duration_ms:

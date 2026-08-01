@@ -75,7 +75,13 @@ class NativeLocalizationQualityChecker:
                     "native Dubbing V2 validation did not pass"
                 )
         content_evidence: dict[str, Any] = {}
-        if result.engine_version.endswith(SOURCE_CONTENT_PLAN_VERSION):
+        # VoxCPM records its own sentence-level preservation evidence.  It does
+        # not emit the legacy source-content-plan files, so applying that gate
+        # after a valid VoxCPM run would reject an otherwise complete manifest.
+        if (
+            result.engine_version.endswith(SOURCE_CONTENT_PLAN_VERSION)
+            and "voxcpm_sentence_plan" not in artifacts
+        ):
             content_evidence = self._validate_source_content_plan(artifacts)
         return {
             "route": route,

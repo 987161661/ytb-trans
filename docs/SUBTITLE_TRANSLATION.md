@@ -1,33 +1,55 @@
-# Recoverable semantic-batch subtitle translation
+# Recoverable parallel semantic subtitle translation
 
-Native localization uses protocol
-`semantic-batched-m3-master-script-v5-16k-fallback`.
+## Selectable engine seam
+
+The production default is the quality-first parallel semantic path:
+
+```toml
+[subtitle_translation]
+strategy = "parallel-semantic"
+batch_tokens = 8000
+max_parallel = 4
+```
+
+`parallel-semantic` evenly samples at most 80 source cues for one compact
+`MiniMax-M2.7-highspeed` summary/terminology/style plan. Deterministic code
+owns cue coverage and sentence boundaries. It then translates at most 32 cues
+per batch with `MiniMax-M3`, runs up to `max_parallel` batches concurrently,
+and persists every batch independently. The fast planner is optional: a
+single failed or truncated planning call immediately falls back to a
+deterministic plan instead of blocking translation.
+
+After merging, the global gate rejects missing, extra, duplicate or empty cue
+IDs, unjustified adjacent Chinese repetition, and TTS-unsafe rare characters.
+If repetition exists only across a parallel batch boundary, the workflow
+retranslates that two-cue boundary with English overlap context and persists a
+sparse repair receipt; completed batches are not regenerated.
+
+Set `strategy = "recoverable-semantic"` to retain the legacy sequential
+workflow. `token-segment-parallel` remains available as the cue-locked speed
+experiment, but it is not the production default because regression found
+semantic drift across neighboring cues.
+
+The selected strategy, token budget, and parallelism are part of the durable
+translation input hash and receipt. A strategy change therefore starts a new
+translation run instead of reusing an incompatible cached SRT.
+
+The production parallel protocol is
+`parallel-semantic-m3-v3-32cue-recoverable`.
 
 The workflow separates semantic model work from deterministic orchestration:
 
-1. MiniMax reads the complete source subtitle and returns a compact global
-   plan: full-video summary, terminology, speaker tone, shared style rules,
-   and contiguous semantic section boundaries.
-2. Deterministic code validates that the sections cover every source cue ID
-   exactly once. A primary semantic section may contain at most 48 cues.
-3. Adjacent semantic sections are packed into bounded batches without
-   splitting a section. Each batch receives the global plan, three preceding
-   context cues, and three following context cues. Confirmed preceding Chinese
-   translations are included as context.
-4. Each primary batch gets `max_completion_tokens=16384` and returns only its
-   core cue IDs. The batch is validated and saved
-   independently under `subtitle-comparison/semantic_batches/`.
-5. A failed batch is retried alone at the same 16384 limit. Only when both
-   attempts terminate with `finish_reason=length` is that failed parent batch
-   split into at most 32-cue parts. The split occurs at subtitle cue boundaries
-   and prefers sentence-ending cues; it is not a fixed-character cut.
-6. Fallback parts are validated and persisted independently, so an interrupted
-   task resumes at the first unfinished part. Successful primary batches are
-   never converted to the smaller strategy.
-7. Completed plan, primary batch, and fallback-part receipts are
-   reused after task or process interruption when their input hashes match.
-8. The final merge is deterministic and fails unless the result contains the
-   exact source ID set, in source order, with the exact source cue count.
+1. The sampled fast plan supplies shared summary, terminology, tone and style.
+2. Deterministic code continuously covers every cue, caps semantic sentences
+   at 12 cues and translation batches at 32 cues.
+3. Every M3 batch receives the shared plan plus three English cues before and
+   after its core range; overlap cues are context only.
+4. Four batches run concurrently by default. Each result and failure is saved
+   under `subtitle-comparison/parallel_semantic/` for exact-hash recovery.
+5. Results merge by source cue ID and pass the global quality gate. Only a
+   detected cross-boundary overlap triggers a sparse two-cue M3 repair.
+6. A parallel-strategy failure is recorded and falls back to the established
+   sequential recoverable semantic workflow.
 
 Legacy whole-response output is never resent as another whole request. When an
 unclosed legacy JSON response also lacks the final expected cue ID, the final

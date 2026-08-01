@@ -6,9 +6,16 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
+from transfer_hub.plugins.publishing import BilibiliPublisherPlugin
+from transfer_hub.plugins.cover import ExistingCoverProducer
+from transfer_hub.plugins.intelligence import MiniMaxContentIntelligence
+from transfer_hub.plugins.translation import SubtitleTranslatorPlugin
 from transfer_hub.storage import Store
 from transfer_hub.tasks import TaskExecutor, TaskQueue, Worker
+from transfer_hub.application.task_catalog import TransferTaskCatalog
+from transfer_hub.runtime.registry import PluginRegistry
 
 
 class _SlowExecutor:
@@ -35,8 +42,29 @@ class _ProductionService:
     def __init__(self, store, published=False):
         self.store = store
         self.published = published
+        self.settings = SimpleNamespace(
+            unattended_mode=published,
+            publish_enabled=published,
+            audio_separator_enabled=False,
+        )
 
-    def run_production(self, candidate_id, *, execute_publish=None, stage_callback=None):
+    def run_production(
+        self,
+        candidate_id,
+        *,
+        execute_publish=None,
+        stage_callback=None,
+        publisher=None,
+        subtitle_translator=None,
+        audio_separator=None,
+        intelligence_provider=None,
+        cover_producer=None,
+    ):
+        assert publisher is not None
+        assert subtitle_translator is not None
+        assert audio_separator is None
+        assert intelligence_provider is not None
+        assert cover_producer is not None
         stage_callback(
             "subtitle_full_context",
             "started",
@@ -52,6 +80,37 @@ class _ProductionService:
 
 class _UnusedRadar:
     pass
+
+
+def _production_registry():
+    plugins = (
+        BilibiliPublisherPlugin(
+        lambda **_kwargs: {"ok": True},
+        readiness=lambda: {"available": True, "session_ready": True},
+        execution_enabled=lambda: True,
+        ),
+        SubtitleTranslatorPlugin(
+            lambda candidate_id: {"candidate_id": candidate_id},
+            health_check=lambda: {"available": True},
+        ),
+        MiniMaxContentIntelligence(
+            lambda candidate_id: {"candidate_id": candidate_id},
+            health_check=lambda: {"available": True},
+        ),
+        ExistingCoverProducer(
+            lambda candidate_id, **_kwargs: {
+                "candidate_id": candidate_id,
+                "cover": "cover.jpg",
+            },
+            health_check=lambda: {"available": True},
+        ),
+    )
+    registry = PluginRegistry(
+        allowed_plugin_ids={plugin.descriptor.plugin_id for plugin in plugins}
+    )
+    for plugin in plugins:
+        registry.register(plugin)
+    return registry
 
 
 class TaskHardeningTest(unittest.TestCase):
@@ -208,9 +267,12 @@ class TaskHardeningTest(unittest.TestCase):
                 {"candidate_id": "candidate-1", "execute_publish": None},
             )
 
-            result = TaskExecutor(
-                _ProductionService(store), _UnusedRadar()
-            ).execute(job)
+            service = _ProductionService(store)
+            catalog = TransferTaskCatalog(
+                service,
+                _production_registry(),
+            )
+            result = TaskExecutor(catalog.handlers()).execute(job)
 
             self.assertFalse(result["published"])
             stage_events = [
@@ -235,9 +297,12 @@ class TaskHardeningTest(unittest.TestCase):
                 {"candidate_id": "candidate-1", "execute_publish": None},
             )
 
-            TaskExecutor(
-                _ProductionService(store, published=True), _UnusedRadar()
-            ).execute(job)
+            service = _ProductionService(store, published=True)
+            catalog = TransferTaskCatalog(
+                service,
+                _production_registry(),
+            )
+            TaskExecutor(catalog.handlers()).execute(job)
 
             feedback = [
                 item

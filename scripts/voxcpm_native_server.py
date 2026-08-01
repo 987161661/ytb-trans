@@ -167,12 +167,6 @@ def health() -> dict[str, Any]:
     }
 
 
-@app.post("/v1/synthesize")
-def synthesize(request: SynthesisRequest) -> dict[str, Any]:
-    """Backward-compatible synchronous endpoint."""
-    return _synthesize_impl(request)
-
-
 def _synthesize_impl(request: SynthesisRequest) -> dict[str, Any]:
     try:
         reference = _inside_allowed_root(request.reference_path)

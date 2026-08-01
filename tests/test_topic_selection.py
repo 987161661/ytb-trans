@@ -58,6 +58,60 @@ class FakeDiscovery:
             )
         return output
 
+    def discover_related_topics(
+        self,
+        topics,
+        *,
+        limit,
+        seed,
+        max_topic_queries=4,
+        excluded_source_ids=None,
+        excluded_channel_ids=None,
+    ):
+        assert any("science" in str(topic).casefold() for topic in topics)
+        blocked_sources = set(excluded_source_ids or set())
+        blocked_channels = set(excluded_channel_ids or set())
+        output = []
+        for index in range(40):
+            source_id = f"related-science-video-{index}"
+            channel_id = f"UC-related-{index}"
+            if source_id in blocked_sources or channel_id in blocked_channels:
+                continue
+            output.append(
+                Candidate(
+                    id=f"candidate-{source_id}",
+                    source_id=source_id,
+                    source_url=(
+                        f"https://www.youtube.com/watch?v={source_id}"
+                    ),
+                    creator_id=channel_id,
+                    creator_name=f"Related Science Creator {index}",
+                    title=f"Related science subject {index}",
+                    topic="science",
+                    published_at=datetime.now(timezone.utc).isoformat(),
+                    duration_seconds=540 + index,
+                    views=20_000 + index * 1_000,
+                    likes=1_000 + index * 20,
+                    comments=100 + index,
+                    license_status=LicenseStatus.UNKNOWN,
+                    metadata={
+                        "channel_id": channel_id,
+                        "channel_url": (
+                            f"https://www.youtube.com/channel/{channel_id}/videos"
+                        ),
+                        "selection_origin": "youtube_related_topic",
+                        "selection_matched_topic": "science",
+                        "creator_subscriber_count": 200_000,
+                        "source_description": (
+                            "A same-topic discovery from a new channel."
+                        ),
+                    },
+                )
+            )
+            if len(output) == limit:
+                break
+        return output
+
 
 class FakeTopicEditor:
     def __init__(self):
@@ -79,13 +133,18 @@ class FakeTopicEditor:
             if candidate_id in cached_scores:
                 scores.append(cached_scores[candidate_id]["subjective"])
                 continue
+            is_related = (
+                item.get("selection_origin") == "youtube_related_topic"
+            )
             scores.append(
                 {
                     "candidate_id": candidate_id,
                     "content_lifecycle": "evergreen",
-                    "audience_breadth": 50 + position,
+                    "audience_breadth": (
+                        10 + position if is_related else 50 + position
+                    ),
                     "timeliness": 20,
-                    "topic": 40 + position,
+                    "topic": 10 + position if is_related else 40 + position,
                     "political_or_current_affairs": False,
                     "confidence": 0.8,
                     "rationale": "Synthetic batch-relative score.",
@@ -99,6 +158,30 @@ class FakeTopicEditor:
             "audit_events": [{"event": "fixture"}],
             "usage": {},
         }
+
+
+class RelatedWinnerTopicEditor(FakeTopicEditor):
+    def score_batch(self, candidates, *, cached_scores=None):
+        result = super().score_batch(
+            candidates, cached_scores=cached_scores
+        )
+        origins = {
+            item["candidate_id"]: item.get("selection_origin")
+            for item in candidates
+        }
+        for score in result["scores"]:
+            related = (
+                origins[score["candidate_id"]]
+                == "youtube_related_topic"
+            )
+            score.update(
+                {
+                    "audience_breadth": 100 if related else -100,
+                    "timeliness": 100 if related else -100,
+                    "topic": 100 if related else -100,
+                }
+            )
+        return result
 
 
 def configured(root: Path) -> Settings:
@@ -282,7 +365,7 @@ def test_fast_iteration_content_requires_a_real_publish_date() -> None:
 
 
 def test_pi_response_enforces_full_coverage_and_politics_floor() -> None:
-    ids = [f"candidate-{index}" for index in range(20)]
+    ids = [f"candidate-{index}" for index in range(30)]
     scores = [
         {
             "candidate_id": candidate_id,
@@ -355,13 +438,13 @@ def test_pi_connection_failure_is_deferred_without_consuming_job_attempt(
 
     with pytest.raises(PiTopicEditorTransientError) as raised:
         client.score_batch(
-            [{"candidate_id": f"candidate-{index}"} for index in range(20)]
+            [{"candidate_id": f"candidate-{index}"} for index in range(30)]
         )
 
     assert raised.value.retry_after_seconds == 60
 
 
-def test_exact_ten_by_two_batch_scores_and_reuses_candidate_pool() -> None:
+def test_exact_twenty_plus_ten_batch_scores_and_reuses_candidate_pool() -> None:
     with tempfile.TemporaryDirectory() as temp:
         service = TransferService(configured(Path(temp)))
         service.initialize()
@@ -378,24 +461,30 @@ def test_exact_ten_by_two_batch_scores_and_reuses_candidate_pool() -> None:
 
         first = service.create_topic_selection_batch(seed="repeatable-seed")
         first_ids = first["payload"]["candidate_ids"]
+        followed_ids = first["payload"]["followed_candidate_ids"]
         creator_counts = Counter(
             service.store.get_candidate(candidate_id)["creator_id"]
-            for candidate_id in first_ids
+            for candidate_id in followed_ids
         )
 
         assert first["status"] == "ready_for_production"
         assert len(first["payload"]["creator_ids"]) == 10
-        assert len(first_ids) == 20
+        assert len(first_ids) == 30
+        assert len(followed_ids) == 20
+        assert len(first["payload"]["related_candidate_ids"]) == 10
+        assert first["payload"]["related_topics"] == ["science"]
         assert set(creator_counts.values()) == {2}
         scores = service.store.list_selection_scores(
             scoring_version=SCORING_VERSION
         )
-        assert len(scores) == 20
+        assert len(scores) == 30
         assert Counter(item["pool_status"] for item in scores) == {
-            "available": 19,
+            "available": 29,
             "selected": 1,
         }
         assert scores[0]["candidate_id"] == first["selected_candidate_id"]
+        assert first["payload"]["selected_origin"] == "followed_creator"
+        assert first["payload"]["auto_followed_creator"] is None
 
         second = service.create_topic_selection_batch(seed="repeatable-seed")
         assert second["selected_candidate_id"] != first["selected_candidate_id"]
@@ -416,6 +505,81 @@ def test_exact_ten_by_two_batch_scores_and_reuses_candidate_pool() -> None:
             and item["payload"]["timeliness_policy"]["version"]
             == "content-lifecycle-v1"
             for item in refreshed_cached
+        )
+
+
+def test_related_topic_winner_is_auto_followed_without_authorization() -> None:
+    with tempfile.TemporaryDirectory() as temp:
+        service = TransferService(configured(Path(temp)))
+        service.initialize()
+        add_creators(service)
+        service.discovery = FakeDiscovery()
+        service.topic_editor = RelatedWinnerTopicEditor()
+        service.check_candidate_duplicate = lambda candidate_id: {
+            "entity_type": "candidate",
+            "entity_id": candidate_id,
+            "status": "clear",
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+        batch = service.create_topic_selection_batch(
+            seed="related-winner"
+        )
+
+        selected = service.store.get_candidate(
+            batch["selected_candidate_id"]
+        )
+        followed = batch["payload"]["auto_followed_creator"]
+        creator = service.store.get_creator(followed["id"])
+
+        assert batch["status"] == "awaiting_authorization"
+        assert batch["payload"]["selected_origin"] == (
+            "youtube_related_topic"
+        )
+        assert selected["creator_id"] == creator["id"]
+        assert selected["license_status"] == "unknown"
+        assert selected["authorization_ref"] == ""
+        assert creator["enabled"] is True
+        assert creator["license_status"] == "unknown"
+        assert creator["authorization_ref"] == ""
+        assert creator["metadata"]["authorization_policy"][
+            "explicitly_unauthorized"
+        ] is True
+        assert creator["metadata"]["auto_follow"]["batch_id"] == batch["id"]
+        assert len(service.store.list_creators(enabled_only=False)) == 11
+
+
+def test_unlabeled_creators_use_selected_video_titles_as_related_queries() -> None:
+    with tempfile.TemporaryDirectory() as temp:
+        service = TransferService(configured(Path(temp)))
+        service.initialize()
+        for index in range(10):
+            service.add_creator(
+                f"Creator {index}",
+                f"https://www.youtube.com/@creator{index}/videos",
+                f"UC-{index}",
+                [],
+                "authorized",
+                f"contract://creator-{index}",
+            )
+        service.discovery = FakeDiscovery()
+        service.topic_editor = FakeTopicEditor()
+        service.check_candidate_duplicate = lambda candidate_id: {
+            "entity_type": "candidate",
+            "entity_id": candidate_id,
+            "status": "clear",
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+        batch = service.create_topic_selection_batch(
+            seed="title-derived-topics"
+        )
+
+        assert batch["status"] == "ready_for_production"
+        assert len(batch["payload"]["related_topics"]) == 20
+        assert all(
+            "science" in query.casefold()
+            for query in batch["payload"]["related_topics"]
         )
 
 

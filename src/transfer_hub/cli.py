@@ -9,10 +9,8 @@ from .config import load_settings
 from .composition import TransferHubCompositionRoot
 from .credentials import (
     delete_minimax_key,
-    delete_seedream_key,
     delete_youtube_key,
     save_minimax_key,
-    save_seedream_key,
     save_youtube_key,
 )
 from .models import Candidate, LicenseStatus
@@ -96,8 +94,6 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("minimax-probe")
     commands.add_parser("minimax-save-key")
     commands.add_parser("minimax-delete-key")
-    commands.add_parser("seedream-save-key")
-    commands.add_parser("seedream-delete-key")
     commands.add_parser("youtube-status")
     commands.add_parser("youtube-probe")
     commands.add_parser("youtube-save-key")
@@ -243,10 +239,6 @@ def main() -> None:
             service.settings.minimax_region,
             service.settings.minimax_credential_product,
         )
-    elif command == "seedream-save-key":
-        result = save_seedream_key()
-    elif command == "seedream-delete-key":
-        result = delete_seedream_key()
     elif command == "youtube-status":
         result = service.youtube_status()
     elif command == "youtube-probe":

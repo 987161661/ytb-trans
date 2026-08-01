@@ -20,10 +20,13 @@ from .application.localization import LocalizationApplication
 from .adapters.audio_separator import AudioSeparationError, STAGE_VERSION
 from .adapters.comfyui_cover import ComfyUICoverClient
 from .adapters.krillinai import KrillinAIAdapter
-from .adapters.minimax import MiniMaxBatchLengthError, MiniMaxClient
+from .adapters.minimax import (
+    FAST_SUBTITLE_PLANNER_MODEL,
+    MiniMaxBatchLengthError,
+    MiniMaxClient,
+)
 from .adapters.pi_topic_editor import PiTopicEditorClient
 from .adapters.minimax_vision import MiniMaxVisionClient
-from .adapters.seedream import SeedreamClient
 from .adapters.social_upload import (
     SocialAutoUploadAdapter,
     format_bilibili_title,
@@ -35,7 +38,6 @@ from .credential_safety import (
 )
 from .credentials import (
     get_minimax_key,
-    get_seedream_key,
     get_youtube_key,
 )
 from .cover_typography import (
@@ -77,6 +79,10 @@ from .dubbing.spoken_text import (
     SPOKEN_TEXT_PROTOCOL,
 )
 from .dubbing.master_script import load_chinese_master_script
+from .dubbing.semantic_speech import (
+    SEMANTIC_SPEECH_PLAN_PROTOCOL,
+    MiniMaxSemanticSpeechPlanner,
+)
 from .dubbing.voxcpm import (
     VOXCPM_GENERATION_POLICY,
     VOXCPM_MEDIA_BOUNDARY_POLICY,
@@ -96,8 +102,11 @@ from .subtitle_compare import (
     write_translated_srt,
 )
 from .subtitle_translation import (
+    PARALLEL_SEMANTIC_PROTOCOL,
+    PARALLEL_SEMANTIC_MAX_BATCH_CUES,
     SEMANTIC_BATCH_SUBTITLE_PROTOCOL,
     adjacent_translation_overlap_violations,
+    build_deterministic_semantic_plan,
     build_semantic_batches,
     is_truncated_translation_response,
     split_failed_batch_at_cue_boundaries,
@@ -105,6 +114,7 @@ from .subtitle_translation import (
     write_json_atomic,
 )
 from .core.localization import LocalizationRequest
+from .core.translation import SubtitleTranslationRequest
 from .core.plugins import (
     Capability,
     PluginDescriptor,
@@ -115,6 +125,10 @@ from .plugins.localization.quality import LocalizationQualityGate
 from .plugins.localization.youdub import (
     YouDubLocalizationEngine,
     YouDubMachineClient,
+)
+from .plugins.translation_engines import (
+    TokenSegmentParallelTranslationEngine,
+    WholeTranscriptTranslationEngine,
 )
 from .runtime.registry import (
     PluginRegistry,
@@ -128,10 +142,12 @@ AUTHORIZED = {
     LicenseStatus.CC_ALLOWED.value,
 }
 FULL_CONTEXT_SUBTITLE_PROTOCOL = SEMANTIC_BATCH_SUBTITLE_PROTOCOL
+WHOLE_TRANSCRIPT_TRANSLATION_ATTEMPTS = 3
 SUBTITLE_POLICY = "english-source-minimax-required"
 CANDIDATE_INTELLIGENCE_PROTOCOL = (
     "full-source-subtitle-intelligence-v4-guan-click-title-tournament"
 )
+RADAR_TITLE_TRANSLATION_PROTOCOL = "youtube-radar-title-zh-cn-v1"
 StageCallback = Callable[[str, str, dict[str, Any]], None]
 
 
@@ -204,14 +220,6 @@ class TransferService:
             settings.cover_accent,
             settings.network_https_proxy,
         )
-        self.seedream = SeedreamClient(
-            settings.cover_seedream_api_key,
-            region=settings.cover_seedream_region,
-            model=settings.cover_seedream_model,
-            timeout_seconds=settings.cover_seedream_timeout_seconds,
-            watermark=settings.cover_seedream_watermark,
-            https_proxy=settings.cover_seedream_https_proxy,
-        )
         self.comfyui_cover = ComfyUICoverClient(
             base_url=settings.cover_comfyui_url,
             timeout_seconds=settings.cover_comfyui_timeout_seconds,
@@ -232,6 +240,22 @@ class TransferService:
             https_proxy=settings.network_https_proxy,
             max_transient_attempts=settings.minimax_max_transient_attempts,
         )
+        self.subtitle_translation_engines = {
+            "whole-transcript": WholeTranscriptTranslationEngine(
+                self.minimax
+            ),
+            "token-segment-parallel": (
+                TokenSegmentParallelTranslationEngine(
+                    self.minimax,
+                    batch_tokens=(
+                        settings.subtitle_translation_batch_tokens
+                    ),
+                    max_parallel=(
+                        settings.subtitle_translation_max_parallel
+                    ),
+                )
+            ),
+        }
         self.topic_editor = PiTopicEditorClient(
             api_key=settings.minimax_api_key,
             region=settings.minimax_region,
@@ -245,6 +269,9 @@ class TransferService:
         )
         self.krillin.voxcpm_dubbing.spoken_text_planner = (
             MiniMaxSpokenTextPlanner(self.minimax)
+        )
+        self.krillin.voxcpm_dubbing.semantic_speech_planner = (
+            MiniMaxSemanticSpeechPlanner(self.minimax)
         )
         self.krillin.voxcpm_dubbing.speech_equivalence_reviewer = (
             MiniMaxSpeechEquivalenceReviewer(self.minimax)
@@ -446,6 +473,112 @@ class TransferService:
             "selection_batches_updated": selection_batches_updated,
         }
 
+    def _auto_follow_selected_creator(
+        self,
+        candidate: dict[str, Any],
+        *,
+        batch_id: str,
+    ) -> dict[str, Any]:
+        """Follow a winning exploration channel without granting content rights."""
+        candidate_metadata = dict(candidate.get("metadata") or {})
+        channel_id = str(
+            candidate_metadata.get("channel_id")
+            or candidate.get("creator_id")
+            or ""
+        ).strip()
+        if not channel_id:
+            raise RuntimeError(
+                "winning related-topic candidate has no YouTube channel id"
+            )
+        creator_id = str(
+            uuid.uuid5(uuid.NAMESPACE_URL, f"youtube-channel:{channel_id}")
+        )
+        try:
+            existing = self.store.get_creator(creator_id)
+        except KeyError:
+            existing = {}
+        creator_metadata = dict(existing.get("metadata") or {})
+        existing_authorized = bool(
+            existing.get("license_status") in AUTHORIZED
+            and existing.get("authorization_ref")
+        )
+        authorization_policy = (
+            dict(creator_metadata.get("authorization_policy") or {})
+            if existing_authorized
+            else {
+                "explicitly_unauthorized": True,
+                "source": "automatic_related_topic_winner_follow",
+                "changed_at": utc_now(),
+            }
+        )
+        creator_metadata.update(
+            {
+                "subscriber_count": int(
+                    candidate_metadata.get("creator_subscriber_count") or 0
+                ),
+                "subscriber_count_hidden": bool(
+                    candidate_metadata.get(
+                        "creator_subscriber_count_hidden"
+                    )
+                ),
+                "channel_view_count": int(
+                    candidate_metadata.get("creator_channel_view_count") or 0
+                ),
+                "channel_video_count": int(
+                    candidate_metadata.get("creator_channel_video_count") or 0
+                ),
+                "statistics_updated_at": utc_now(),
+                "authorization_policy": authorization_policy,
+                "auto_follow": {
+                    "batch_id": batch_id,
+                    "candidate_id": candidate["id"],
+                    "source": "topic_selection_winner",
+                    "followed_at": utc_now(),
+                },
+            }
+        )
+        channel_url = str(
+            candidate_metadata.get("channel_url")
+            or f"https://www.youtube.com/channel/{channel_id}/videos"
+        )
+        creator = Creator(
+            id=creator_id,
+            name=str(candidate.get("creator_name") or channel_id),
+            source_url=channel_url,
+            channel_id=channel_id,
+            enabled=True,
+            license_status=(
+                LicenseStatus(str(existing["license_status"]))
+                if existing_authorized
+                else LicenseStatus.UNKNOWN
+            ),
+            authorization_ref=(
+                str(existing.get("authorization_ref") or "")
+                if existing_authorized
+                else ""
+            ),
+            topics=[str(candidate.get("topic") or "").strip()]
+            if str(candidate.get("topic") or "").strip()
+            else [],
+            metadata=creator_metadata,
+            created_at=str(existing.get("created_at") or utc_now()),
+        )
+        self.store.upsert_creator(creator)
+        candidate_metadata["auto_followed_creator"] = {
+            "creator_id": creator_id,
+            "batch_id": batch_id,
+            "followed_at": utc_now(),
+            "authorization_granted": existing_authorized,
+        }
+        self.store.update_candidate(
+            candidate["id"],
+            creator_id=creator_id,
+            license_status=creator.license_status.value,
+            authorization_ref=creator.authorization_ref,
+            metadata=candidate_metadata,
+        )
+        return creator.to_dict()
+
     def refresh_creator_statistics(
         self, creator_id: str | None = None
     ) -> dict[str, Any]:
@@ -563,6 +696,7 @@ class TransferService:
         limit_per_creator: int | None = None,
         *,
         creator_ids: set[str] | None = None,
+        performance_model: Any | None = None,
     ) -> dict[str, Any]:
         inserted = 0
         candidate_ids: list[str] = []
@@ -579,7 +713,10 @@ class TransferService:
                     candidates = candidates[: max(1, limit_per_creator)]
                 for candidate in candidates:
                     self.store.upsert_candidate(candidate)
-                    self.predict_candidate(candidate.id)
+                    self.predict_candidate(
+                        candidate.id,
+                        performance_model=performance_model,
+                    )
                     inserted += 1
                     candidate_ids.append(candidate.id)
             except Exception as exc:
@@ -591,7 +728,11 @@ class TransferService:
         }
 
     def discover_topic(
-        self, topic: str, limit: int | None = None
+        self,
+        topic: str,
+        limit: int | None = None,
+        *,
+        performance_model: Any | None = None,
     ) -> dict[str, Any]:
         candidates = self.discovery.discover_topic(topic)
         if limit is not None:
@@ -600,9 +741,46 @@ class TransferService:
             )[: max(1, limit)]
         for candidate in candidates:
             self.store.upsert_candidate(candidate)
-            self.predict_candidate(candidate.id)
+            self.predict_candidate(
+                candidate.id,
+                performance_model=performance_model,
+            )
         return {
             "topic": topic,
+            "discovered": len(candidates),
+            "candidate_ids": [candidate.id for candidate in candidates],
+        }
+
+    def discover_related_topics(
+        self,
+        topics: list[str],
+        limit: int = 10,
+        *,
+        seed: str,
+        max_topic_queries: int = 4,
+        excluded_source_ids: set[str] | None = None,
+        excluded_channel_ids: set[str] | None = None,
+        performance_model: Any | None = None,
+    ) -> dict[str, Any]:
+        candidates = self.discovery.discover_related_topics(
+            topics,
+            limit=limit,
+            seed=seed,
+            max_topic_queries=max_topic_queries,
+            excluded_source_ids=excluded_source_ids,
+            excluded_channel_ids=excluded_channel_ids,
+        )
+        for candidate in candidates:
+            self.store.upsert_candidate(candidate)
+            self.predict_candidate(
+                candidate.id,
+                performance_model=performance_model,
+            )
+        return {
+            "topics": list(
+                dict.fromkeys(value.strip() for value in topics if value.strip())
+            ),
+            "seed": seed,
             "discovered": len(candidates),
             "candidate_ids": [candidate.id for candidate in candidates],
         }
@@ -613,6 +791,10 @@ class TransferService:
         *,
         include_followed: bool = True,
         dedupe: bool = True,
+        content_source: Any | None = None,
+        duplicate_detector: Any | None = None,
+        performance_model: Any | None = None,
+        title_translator: Callable[[list[dict[str, str]]], Any] | None = None,
     ) -> dict[str, Any]:
         normalized = list(
             dict.fromkeys(
@@ -624,20 +806,49 @@ class TransferService:
         sources: list[dict[str, Any]] = []
         candidate_ids: list[str] = []
         creator_dedupe: list[dict[str, Any]] = []
+        source = content_source
+        detect_creator = (
+            duplicate_detector.check_creator_duplicate
+            if duplicate_detector is not None
+            else self.check_creator_duplicate
+        )
+        detect_candidate = (
+            duplicate_detector.check_candidate_duplicate
+            if duplicate_detector is not None
+            else self.check_candidate_duplicate
+        )
         if include_followed:
             if dedupe:
                 for creator in self.store.list_creators():
                     creator_dedupe.append(
-                        self.check_creator_duplicate(creator["id"])
+                        dict(detect_creator(creator["id"]))
                     )
-            followed = self.discover_followed(
-                self.settings.youtube_radar_per_source_limit
+            followed = dict(
+                source.discover_followed(
+                    self.settings.youtube_radar_per_source_limit,
+                    performance_model=performance_model,
+                )
+                if source is not None
+                else self.discover_followed(
+                    self.settings.youtube_radar_per_source_limit,
+                    performance_model=performance_model,
+                )
             )
             sources.append({"source": "followed_creators", **followed})
             candidate_ids.extend(followed["candidate_ids"])
         for category in normalized:
-            result = self.discover_topic(
-                category, self.settings.youtube_radar_per_source_limit
+            result = dict(
+                source.discover_topic(
+                    category,
+                    self.settings.youtube_radar_per_source_limit,
+                    performance_model=performance_model,
+                )
+                if source is not None
+                else self.discover_topic(
+                    category,
+                    self.settings.youtube_radar_per_source_limit,
+                    performance_model=performance_model,
+                )
             )
             sources.append({"source": "popular_category", **result})
             candidate_ids.extend(result["candidate_ids"])
@@ -645,7 +856,7 @@ class TransferService:
         dedupe_results = []
         if dedupe:
             for candidate_id in unique_ids:
-                result = self.check_candidate_duplicate(candidate_id)
+                result = dict(detect_candidate(candidate_id))
                 dedupe_results.append(
                     {
                         "candidate_id": candidate_id,
@@ -654,6 +865,10 @@ class TransferService:
                         "action": result.get("action", "none"),
                     }
                 )
+        title_translation = self.translate_radar_titles(
+            unique_ids,
+            translator=title_translator,
+        )
         return {
             "categories": normalized,
             "include_followed": include_followed,
@@ -663,11 +878,295 @@ class TransferService:
             "sources": sources,
             "creator_dedupe": creator_dedupe,
             "dedupe": dedupe_results,
+            "title_translation": title_translation,
+        }
+
+    def generate_radar_title_translations(
+        self,
+        items: list[dict[str, str]],
+    ) -> dict[str, str]:
+        """Translate YouTube titles for radar display without changing source titles."""
+        normalized = [
+            {
+                "id": str(item.get("id") or "").strip(),
+                "source_title": str(item.get("source_title") or "").strip(),
+            }
+            for item in items
+        ]
+        if not normalized:
+            return {}
+        if any(not item["id"] or not item["source_title"] for item in normalized):
+            raise ValueError("radar title translation requires id and source_title")
+        expected_ids = [item["id"] for item in normalized]
+        if len(set(expected_ids)) != len(expected_ids):
+            raise ValueError("radar title translation ids must be unique")
+        payload, _raw = self.minimax.generate_json_candidate(
+            system=(
+                "You translate YouTube video titles into concise, natural Simplified "
+                "Chinese for a discovery interface. Preserve the exact meaning, names, "
+                "numbers, uncertainty, and tone. Do not add facts, clickbait, commentary, "
+                "or localization strategy. Return strict JSON only."
+            ),
+            prompt=json.dumps(
+                {
+                    "task": "Translate every source_title into Simplified Chinese.",
+                    "output_schema": {
+                        "translations": [
+                            {"id": "same input id", "title_zh": "non-empty Chinese title"}
+                        ]
+                    },
+                    "requirements": [
+                        "Return exactly one translation for every input id.",
+                        "Keep the input ids unchanged and in the same order.",
+                        "Do not include the original title unless it is a proper name.",
+                    ],
+                    "items": normalized,
+                },
+                ensure_ascii=False,
+            ),
+            max_completion_tokens=max(4096, min(8192, len(normalized) * 160)),
+            temperature=0.1,
+        )
+        translations = payload.get("translations")
+        if not isinstance(translations, list):
+            raise RuntimeError("MiniMax radar title translation omitted translations")
+        output: dict[str, str] = {}
+        observed_ids: list[str] = []
+        for item in translations:
+            if not isinstance(item, dict):
+                raise RuntimeError("MiniMax radar title translation item must be an object")
+            candidate_id = str(item.get("id") or "").strip()
+            title_zh = str(item.get("title_zh") or "").strip()
+            if candidate_id in output:
+                raise RuntimeError("MiniMax radar title translation repeated an id")
+            if not title_zh or len(title_zh) > 240:
+                raise RuntimeError("MiniMax radar title translation produced an invalid title")
+            observed_ids.append(candidate_id)
+            output[candidate_id] = title_zh
+        if observed_ids != expected_ids:
+            raise RuntimeError(
+                "MiniMax radar title translation ids do not match the requested order"
+            )
+        return output
+
+    def translate_radar_titles(
+        self,
+        candidate_ids: list[str],
+        *,
+        translator: Callable[[list[dict[str, str]]], Any] | None = None,
+    ) -> dict[str, Any]:
+        """Persist display-only Chinese radar titles with versioned cache receipts."""
+        unique_ids = list(dict.fromkeys(str(value) for value in candidate_ids if value))
+        pending: list[tuple[dict[str, Any], str]] = []
+        cache_hits = 0
+        for candidate_id in unique_ids:
+            candidate = self.store.get_candidate(candidate_id)
+            source_title = str(candidate.get("title") or "").strip()
+            source_hash = hashlib.sha256(source_title.encode("utf-8")).hexdigest()
+            receipt = dict(
+                (candidate.get("metadata") or {}).get("radar_title_translation")
+                or {}
+            )
+            if (
+                receipt.get("status") == "complete"
+                and receipt.get("protocol") == RADAR_TITLE_TRANSLATION_PROTOCOL
+                and receipt.get("source_title_hash") == source_hash
+                and str(receipt.get("title_zh") or "").strip()
+            ):
+                cache_hits += 1
+                continue
+            pending.append((candidate, source_hash))
+        if not pending:
+            return {
+                "protocol": RADAR_TITLE_TRANSLATION_PROTOCOL,
+                "requested": len(unique_ids),
+                "translated": 0,
+                "cache_hits": cache_hits,
+            }
+
+        translate = translator or self.generate_radar_title_translations
+        translated_count = 0
+        batch_size = 8
+        for offset in range(0, len(pending), batch_size):
+            batch = pending[offset : offset + batch_size]
+            inputs = [
+                {"id": candidate["id"], "source_title": candidate["title"]}
+                for candidate, _source_hash in batch
+            ]
+            try:
+                translated = dict(translate(inputs))
+                expected = [item["id"] for item in inputs]
+                if list(translated) != expected:
+                    raise RuntimeError(
+                        "radar title translator did not return every id in request order"
+                    )
+                if any(not str(translated[item]).strip() for item in expected):
+                    raise RuntimeError(
+                        "radar title translator returned an empty title"
+                    )
+            except Exception as exc:
+                failed_at = utc_now()
+                error = f"{type(exc).__name__}: {exc}"[:500]
+                for candidate, source_hash in batch:
+                    metadata = dict(candidate.get("metadata") or {})
+                    metadata["radar_title_translation"] = {
+                        "status": "failed",
+                        "protocol": RADAR_TITLE_TRANSLATION_PROTOCOL,
+                        "source_title_hash": source_hash,
+                        "model": self.settings.minimax_model,
+                        "failed_at": failed_at,
+                        "error": error,
+                    }
+                    self.store.update_candidate(
+                        candidate["id"], metadata=metadata
+                    )
+                raise
+
+            translated_at = utc_now()
+            for candidate, source_hash in batch:
+                metadata = dict(candidate.get("metadata") or {})
+                metadata["radar_title_translation"] = {
+                    "status": "complete",
+                    "protocol": RADAR_TITLE_TRANSLATION_PROTOCOL,
+                    "source_title_hash": source_hash,
+                    "title_zh": str(translated[candidate["id"]]).strip(),
+                    "model": self.settings.minimax_model,
+                    "translated_at": translated_at,
+                    "display_scope": "youtube_radar_only",
+                }
+                self.store.update_candidate(
+                    candidate["id"], metadata=metadata
+                )
+                translated_count += 1
+        return {
+            "protocol": RADAR_TITLE_TRANSLATION_PROTOCOL,
+            "requested": len(unique_ids),
+            "translated": translated_count,
+            "cache_hits": cache_hits,
         }
 
     def ingest(self, candidate: Candidate) -> dict[str, Any]:
         self.store.upsert_candidate(candidate)
         return self.predict_candidate(candidate.id)
+
+    def add_candidate_to_queue(
+        self,
+        candidate_id: str,
+        *,
+        source: str = "youtube_radar",
+    ) -> dict[str, Any]:
+        candidate = self.store.get_candidate(candidate_id)
+        if candidate.get("state") in {
+            CandidateState.REJECTED.value,
+            CandidateState.PUBLISHED.value,
+            CandidateState.FAILED.value,
+        }:
+            raise ValueError(
+                "terminal candidate cannot be added to the production queue"
+            )
+        metadata = dict(candidate.get("metadata") or {})
+        existing = dict(metadata.get("candidate_queue") or {})
+        if not existing.get("added_at"):
+            metadata["candidate_queue"] = {
+                "source": source,
+                "added_at": utc_now(),
+            }
+            candidate = self.store.update_candidate(
+                candidate_id,
+                metadata=metadata,
+            )
+        return {
+            "candidate_id": candidate_id,
+            "queued": True,
+            "already_queued": bool(existing.get("added_at")),
+            "candidate": candidate,
+        }
+
+    def follow_candidate_creator(
+        self,
+        candidate_id: str,
+        *,
+        authorize: bool = True,
+        source: str = "youtube_radar",
+    ) -> dict[str, Any]:
+        candidate = self.store.get_candidate(candidate_id)
+        metadata = dict(candidate.get("metadata") or {})
+        channel_id = str(
+            metadata.get("channel_id")
+            or candidate.get("creator_id")
+            or ""
+        ).strip()
+        if not channel_id:
+            raise ValueError("candidate has no YouTube channel id")
+        channel_url = str(
+            metadata.get("channel_url")
+            or f"https://www.youtube.com/channel/{channel_id}/videos"
+        )
+        topic = str(candidate.get("topic") or "").strip()
+        topics = [] if topic in {"", "followed"} else [topic]
+        creator = self.add_creator(
+            str(candidate.get("creator_name") or channel_id),
+            channel_url,
+            channel_id,
+            topics,
+            "authorized" if authorize else "unknown",
+            "",
+            subscriber_count=int(
+                metadata.get("creator_subscriber_count") or 0
+            ),
+            subscriber_count_hidden=bool(
+                metadata.get("creator_subscriber_count_hidden")
+            ),
+        )
+        creator_metadata = dict(creator.get("metadata") or {})
+        creator_metadata["radar_follow"] = {
+            "candidate_id": candidate_id,
+            "source": source,
+            "followed_at": utc_now(),
+            "authorization_granted": authorize,
+        }
+        creator = self.store.update_creator(
+            creator["id"],
+            enabled=True,
+            metadata=creator_metadata,
+        )
+        if not authorize:
+            creator = self.set_creator_authorization(
+                creator["id"],
+                authorized=False,
+                source=source,
+            )
+
+        updated_candidates = 0
+        for item in self.store.list_candidates():
+            item_metadata = dict(item.get("metadata") or {})
+            item_channel_id = str(
+                item_metadata.get("channel_id")
+                or item.get("creator_id")
+                or ""
+            ).strip()
+            if item_channel_id != channel_id:
+                continue
+            item_metadata["followed_creator"] = {
+                "creator_id": creator["id"],
+                "source": source,
+                "followed_at": utc_now(),
+            }
+            self.store.update_candidate(
+                item["id"],
+                creator_id=creator["id"],
+                license_status=creator["license_status"],
+                authorization_ref=creator["authorization_ref"],
+                metadata=item_metadata,
+            )
+            updated_candidates += 1
+        return {
+            "candidate_id": candidate_id,
+            "creator": creator,
+            "followed": True,
+            "authorization_granted": authorize,
+            "candidates_updated": updated_candidates,
+        }
 
     def check_creator_duplicate(self, creator_id: str) -> dict[str, Any]:
         creator = self._resolve_creator(creator_id)
@@ -910,9 +1409,15 @@ class TransferService:
                 return creator
         raise KeyError(f"creator not found: {reference}")
 
-    def predict_candidate(self, candidate_id: str) -> dict[str, Any]:
+    def predict_candidate(
+        self,
+        candidate_id: str,
+        *,
+        performance_model: Any | None = None,
+    ) -> dict[str, Any]:
         candidate = self.store.get_candidate(candidate_id)
-        prediction = self.predictor.predict(candidate)
+        model = performance_model or self.predictor
+        prediction = model.predict(candidate)
         self.store.add_prediction(prediction)
         if candidate["state"] in {
             CandidateState.DISCOVERED.value,
@@ -931,12 +1436,14 @@ class TransferService:
         cover_reference: str | None = None,
         *,
         stage_callback: StageCallback | None = None,
+        cover_producer: Callable[..., dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         candidate = self.store.get_candidate(candidate_id)
         workdir = self.settings.work_dir / candidate_id
         workdir.mkdir(parents=True, exist_ok=True)
         intelligence = candidate.get("metadata", {}).get("intelligence", {})
         intro = short_intro or intelligence.get("intro")
+        produce_cover = cover_producer or self.generate_cover
 
         def run_stage(
             stage: str, operation: Callable[[], dict[str, Any]]
@@ -962,11 +1469,11 @@ class TransferService:
                 executor.submit(
                     run_stage,
                     "cover_generation",
-                    lambda: self.generate_cover(
+                    lambda: dict(produce_cover(
                         candidate_id,
                         prompt=cover_prompt,
                         reference_image=cover_reference,
-                    ),
+                    )),
                 ): "cover_generation",
                 executor.submit(
                     run_stage,
@@ -1127,7 +1634,7 @@ class TransferService:
             active_stage = "cover_prompt_localization"
             plan_input_hash = self._hash(
                 {
-                    "protocol": "minimax-cover-localization-v1",
+                    "protocol": "minimax-cover-localization-v2",
                     "reference_sha256": reference_hash,
                     "candidate_title": candidate.get("title"),
                     "candidate_topic": candidate.get("topic"),
@@ -1169,8 +1676,7 @@ class TransferService:
                 )
             plan = plan_receipt["plan"]
             if (
-                self.settings.cover_typography_enabled
-                and not (plan.get("detected_text") or [])
+                not (plan.get("detected_text") or [])
                 and isinstance(plan.get("raw_response"), str)
             ):
                 try:
@@ -1193,7 +1699,7 @@ class TransferService:
                         encoding="utf-8",
                     )
             final_prompt = (
-                f"{plan['seedream_prompt']}\n"
+                f"{plan['cover_style_summary']}\n"
                 "输出保持原封面的横版 16:9 画幅，不裁掉人物、标题或关键视觉元素。"
             )
             prompt_path = workdir / "cover_prompt.final.txt"
@@ -1203,87 +1709,22 @@ class TransferService:
             )
             self.store.save_artifact(candidate_id, "cover_prompt", prompt_path)
 
-            if self.settings.cover_typography_enabled:
-                active_stage = "cover_generation"
-                return self._generate_typography_cover(
-                    candidate_id=candidate_id,
-                    candidate=candidate,
-                    workdir=workdir,
-                    reference_artifact=reference_artifact,
-                    reference_hash=reference_hash,
-                    localization_plan=plan,
-                    localization_plan_path=plan_path,
-                    localization_plan_cached=plan_cached,
-                )
-
             active_stage = "cover_generation"
-            size = self.settings.cover_seedream_size or (
-                f"{self.settings.cover_width}x{self.settings.cover_height}"
+            return self._generate_typography_cover(
+                candidate_id=candidate_id,
+                candidate=candidate,
+                workdir=workdir,
+                reference_artifact=reference_artifact,
+                reference_hash=reference_hash,
+                localization_plan=plan,
+                localization_plan_path=plan_path,
+                localization_plan_cached=plan_cached,
             )
-            input_hash = self._hash(
-                {
-                    "protocol": "seedream-cover-localization-v2",
-                    "model": self.settings.cover_seedream_model,
-                    "size": size,
-                    "prompt": final_prompt,
-                    "reference_sha256": reference_hash,
-                    "watermark": self.settings.cover_seedream_watermark,
-                }
-            )
-            generated = workdir / "cover.png"
-            receipt_path = workdir / "cover_generation.json"
-            cached = self._cached_cover_receipt(
-                receipt_path, input_hash, generated
-            )
-            if cached is not None:
-                self.store.save_artifact(candidate_id, "cover", generated, cached)
-                self._invalidate_approval(candidate_id)
-                return cached
-
-            generation = self.seedream.generate(
-                prompt=final_prompt,
-                output=generated,
-                size=size,
-                reference_images=[reference_artifact],
-            )
-            image = self.cover.validate_generated(generated)
-            result = {
-                "cover": str(generated),
-                "provider": "seedream",
-                "model": generation["model"],
-                "prompt": str(prompt_path),
-                "generated": str(generated),
-                "reference": str(reference_artifact),
-                "localization_plan": str(plan_path),
-                "detected_text": plan.get("detected_text", []),
-                "minimax_vision_tool": "understand_image",
-                "minimax_plan_cached": plan_cached,
-                "input_hash": input_hash,
-                "cached": False,
-                "image": image,
-                "generation": generation,
-            }
-            receipt_path.write_text(
-                json.dumps(result, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            self.store.save_artifact(candidate_id, "cover", generated, result)
-            self.store.save_artifact(candidate_id, "cover_generated", generated)
-            self.store.add_receipt(
-                candidate_id,
-                "cover_generation",
-                "succeeded",
-                input_hash,
-                result,
-                started,
-            )
-            self._invalidate_approval(candidate_id)
-            return result
         except Exception as exc:
             failed = {
                 "stage": active_stage,
                 "minimax_vision_tool": "understand_image",
-                "seedream_model": self.settings.cover_seedream_model,
+                "cover_provider": "minimax+comfyui+local-font",
                 "error": f"{type(exc).__name__}: {exc}",
             }
             self.store.add_receipt(
@@ -1398,7 +1839,7 @@ class TransferService:
                 source_title=replacement["source"],
                 chinese_title=replacement["chinese"],
                 cover_style_summary=str(
-                    localization_plan.get("seedream_prompt") or ""
+                    localization_plan.get("cover_style_summary") or ""
                 ),
             )
             typography_receipt = {
@@ -1589,6 +2030,9 @@ class TransferService:
         *,
         require_dedupe: bool = True,
         stage_callback: StageCallback | None = None,
+        duplicate_detector: Callable[[str], dict[str, Any]] | None = None,
+        intelligence_provider: Callable[[str], dict[str, Any]] | None = None,
+        cover_producer: Callable[..., dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         candidate = self.store.get_candidate(candidate_id)
         if candidate["state"] in {
@@ -1602,31 +2046,40 @@ class TransferService:
         started = utc_now()
         input_hash = self._hash(
             {
-                "version": "preprocess-agent-v6-local-typography-cover",
+                "version": "preprocess-agent-v7-single-cover-path",
                 "candidate_id": candidate_id,
                 "source_id": candidate["source_id"],
                 "title": candidate["title"],
                 "minimax_model": self.settings.minimax_model,
                 "cover_ai_enabled": self.settings.cover_ai_enabled,
-                "cover_model": self.settings.cover_seedream_model,
-                "cover_protocol": (
-                    "minimax-vision-comfyui-local-type-v1"
-                    if self.settings.cover_typography_enabled
-                    else "minimax-vision-to-seedream-v1"
-                ),
+                "cover_model": self.settings.cover_comfyui_unet,
+                "cover_protocol": "minimax-vision-comfyui-local-type-v1",
                 "require_dedupe": require_dedupe,
+                "capability_plugins": {
+                    "duplicate_detector": self._plugin_identity(
+                        duplicate_detector
+                    ),
+                    "content_intelligence": self._plugin_identity(
+                        intelligence_provider
+                    ),
+                    "cover_producer": self._plugin_identity(
+                        cover_producer
+                    ),
+                },
             }
         )
         result: dict[str, Any] = {
             "candidate_id": candidate_id,
-            "version": "preprocess-agent-v6-local-typography-cover",
+            "version": "preprocess-agent-v7-single-cover-path",
             "stages": [],
         }
+        check_duplicate = duplicate_detector or self.check_candidate_duplicate
+        enrich = intelligence_provider or self.enrich_candidate
         try:
             if require_dedupe:
                 self._notify_stage(stage_callback, "dedupe", "started")
                 try:
-                    dedupe = self.check_candidate_duplicate(candidate_id)
+                    dedupe = dict(check_duplicate(candidate_id))
                 except Exception as exc:
                     self._notify_stage(
                         stage_callback,
@@ -1648,7 +2101,7 @@ class TransferService:
                     )
             self._notify_stage(stage_callback, "semantic_enrichment", "started")
             try:
-                intelligence = self.enrich_candidate(candidate_id)
+                intelligence = dict(enrich(candidate_id))
             except Exception as exc:
                 self._notify_stage(
                     stage_callback,
@@ -1671,7 +2124,9 @@ class TransferService:
                 }
             )
             prepared = self.prepare(
-                candidate_id, stage_callback=stage_callback
+                candidate_id,
+                stage_callback=stage_callback,
+                cover_producer=cover_producer,
             )
             result["stages"].append({"stage": "artifact_generation", "result": prepared})
             result["ok"] = True
@@ -1793,6 +2248,31 @@ class TransferService:
         return self.publisher.probe()
 
     def audio_tts_status(self) -> dict[str, Any]:
+        if self.settings.dubbing_protocol == VOXCPM_REFERENCE_PROTOCOL:
+            try:
+                voxcpm = dict(self.krillin.voxcpm_dubbing.client.health())
+            except Exception as exc:
+                voxcpm = {
+                    "status": "unavailable",
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "protocol": VOXCPM_REFERENCE_PROTOCOL,
+                }
+            try:
+                analysis = dict(self.krillin.voxcpm_dubbing.analyzer.health())
+            except Exception as exc:
+                analysis = {
+                    "status": "unavailable",
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "protocol": PROTOCOL,
+                }
+            return {
+                "available": voxcpm.get("status") == "ok",
+                "model_available": voxcpm.get("status") == "ok",
+                "provider": "voxcpm",
+                "protocol": VOXCPM_REFERENCE_PROTOCOL,
+                "voxcpm": voxcpm,
+                "analysis": analysis,
+            }
         if self.settings.dubbing_protocol == PROTOCOL:
             primary = dict(self.krillin.minimax_tts.status())
             fallback = dict(
@@ -1819,15 +2299,16 @@ class TransferService:
                 "fallback": fallback,
                 "analysis": analysis,
             }
-        return {
-            "available": False,
-            "model_available": False,
-            "enabled": False,
-            "provider": self.settings.tts_provider,
-            "models": [],
-        }
+        raise ValueError(
+            f"unsupported dubbing protocol: {self.settings.dubbing_protocol}"
+        )
 
     def probe_audio_tts(self) -> dict[str, Any]:
+        if self.settings.dubbing_protocol == VOXCPM_REFERENCE_PROTOCOL:
+            return {
+                **dict(self.krillin.voxcpm_dubbing.client.health()),
+                "probe": "active-provider-health",
+            }
         if not self.settings.dubbing_primary_provider.casefold().startswith(
             "minimax"
         ):
@@ -1973,6 +2454,8 @@ class TransferService:
         dry_run: bool = True,
         *,
         stage_callback: StageCallback | None = None,
+        subtitle_translator: Any | None = None,
+        audio_separator: Any | None = None,
         _persist_projection: bool = True,
     ) -> dict[str, Any]:
         candidate = self.store.get_candidate(candidate_id)
@@ -1988,6 +2471,15 @@ class TransferService:
                 "subtitle_policy": SUBTITLE_POLICY,
                 "subtitle_protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
                 "subtitle_model": self.settings.minimax_model,
+                "subtitle_translation_strategy": (
+                    self.settings.subtitle_translation_strategy
+                ),
+                "subtitle_translation_batch_tokens": (
+                    self.settings.subtitle_translation_batch_tokens
+                ),
+                "subtitle_translation_max_parallel": (
+                    self.settings.subtitle_translation_max_parallel
+                ),
                 "dubbing_protocol": self.krillin.active_tts_protocol,
                 "semantic_segmentation_version": (
                     SEMANTIC_SEGMENTATION_VERSION
@@ -2017,9 +2509,27 @@ class TransferService:
                 ),
                 "audio_separation_stage": STAGE_VERSION,
                 "audio_separation_preset": self.settings.audio_separator_preset,
+                "capability_plugins": {
+                    "subtitle_translator": self._plugin_identity(
+                        subtitle_translator
+                    ),
+                    "audio_separator": self._plugin_identity(
+                        audio_separator
+                    ),
+                },
                 "background_mix_volume": self.settings.background_mix_volume,
                 "voice_mix_volume": self.settings.voice_mix_volume,
             }
+        )
+        translate_subtitle = (
+            subtitle_translator.translate
+            if subtitle_translator is not None
+            else self.translate_subtitles_once
+        )
+        separate_source_audio = (
+            audio_separator.separate
+            if audio_separator is not None
+            else self.separate_audio
         )
         try:
             subtitle_stage = None
@@ -2052,11 +2562,13 @@ class TransferService:
                     self._notify_stage(
                         stage_callback, "subtitle_full_context", "started"
                     )
-                    subtitle_stage = self._translate_subtitles_once(
-                        candidate_id,
-                        reference_language=localization_route[
-                            "subtitle_language"
-                        ],
+                    subtitle_stage = dict(
+                        translate_subtitle(
+                            candidate_id,
+                            reference_language=localization_route[
+                                "subtitle_language"
+                            ],
+                        )
                     )
                     prepared_subtitle = Path(
                         subtitle_stage["translated_subtitle"]
@@ -2160,22 +2672,24 @@ class TransferService:
                 operations: dict[str, Callable[[], dict[str, Any]]] = {
                     "subtitle_full_context": (
                         (
-                            lambda: self._translate_subtitles_once(
-                                candidate_id,
-                                reference_language=localization_route[
-                                    "subtitle_language"
-                                ],
+                            lambda: dict(
+                                translate_subtitle(
+                                    candidate_id,
+                                    reference_language=localization_route[
+                                        "subtitle_language"
+                                    ],
+                                )
                             )
                         )
                         if route_mode == "official_subtitle_dubbing"
-                        else lambda: self.translate_subtitles_once(
-                            candidate_id
+                        else lambda: dict(
+                            translate_subtitle(candidate_id)
                         )
                     )
                 }
                 if self.settings.audio_separator_enabled:
-                    operations["audio_separation"] = lambda: self.separate_audio(
-                        candidate_id
+                    operations["audio_separation"] = lambda: dict(
+                        separate_source_audio(candidate_id)
                     )
 
                 def run_stage(
@@ -2292,6 +2806,8 @@ class TransferService:
         profile: str | None = None,
         job_id: str = "",
         stage_callback: StageCallback | None = None,
+        subtitle_translator: Any | None = None,
+        audio_separator: Any | None = None,
     ) -> dict[str, Any]:
         """Run one frozen, recoverable end-to-end localization engine."""
         candidate = self.store.get_candidate(candidate_id)
@@ -2312,12 +2828,20 @@ class TransferService:
         engine_configuration = self._localization_engine_configuration(
             selected_engine, selected_profile
         )
+        engine_configuration["capability_plugins"] = {
+            "subtitle_translator": self._plugin_identity(
+                subtitle_translator
+            ),
+            "audio_separator": self._plugin_identity(audio_separator),
+        }
         engine = self._build_localization_engine(
             selected_engine,
             configuration_fingerprint=configuration_fingerprint(
                 engine_configuration
             ),
             stage_callback=stage_callback,
+            subtitle_translator=subtitle_translator,
+            audio_separator=audio_separator,
         )
         plugin = _LocalizationEnginePlugin(engine)
         registry = PluginRegistry(
@@ -2349,7 +2873,7 @@ class TransferService:
             / selected_engine
         )
         if selected_engine == "native":
-            # The legacy native implementation has stable, cache-aware paths.
+            # The native engine owns the established cache-aware workspace.
             workspace = self.settings.work_dir / candidate_id / "localization"
         workspace.mkdir(parents=True, exist_ok=True)
         effective_job_id = job_id.strip() or f"direct-{run_id}"
@@ -2469,7 +2993,6 @@ class TransferService:
                     self.settings.minimax_region,
                     self.settings.minimax_credential_product,
                 ),
-                "seedream": get_seedream_key(),
             }.items()
         }
         return inventory
@@ -2480,6 +3003,8 @@ class TransferService:
         *,
         configuration_fingerprint: str,
         stage_callback: StageCallback | None,
+        subtitle_translator: Any | None = None,
+        audio_separator: Any | None = None,
     ):
         if engine_id == "native":
 
@@ -2499,11 +3024,21 @@ class TransferService:
                         stage_callback_outer(stage, status, payload)
 
                 stage_callback_outer = stage_callback_for_call
+                localization_dependencies: dict[str, Any] = {}
+                if subtitle_translator is not None:
+                    localization_dependencies["subtitle_translator"] = (
+                        subtitle_translator
+                    )
+                if audio_separator is not None:
+                    localization_dependencies["audio_separator"] = (
+                        audio_separator
+                    )
                 return self.localize(
                     request.candidate_id,
                     dry_run=False,
                     stage_callback=combined_callback,
                     _persist_projection=False,
+                    **localization_dependencies,
                 )
 
             stage_callback_for_call = stage_callback
@@ -2564,6 +3099,15 @@ class TransferService:
                 "spoken_text_protocol": MASTER_SCRIPT_SPOKEN_TEXT_PROTOCOL,
                 "subtitle_policy": SUBTITLE_POLICY,
                 "subtitle_protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
+                "subtitle_translation_strategy": (
+                    self.settings.subtitle_translation_strategy
+                ),
+                "subtitle_translation_batch_tokens": (
+                    self.settings.subtitle_translation_batch_tokens
+                ),
+                "subtitle_translation_max_parallel": (
+                    self.settings.subtitle_translation_max_parallel
+                ),
                 "quality_gate": self.settings.dubbing_quality_gate_version,
                 "tts_model": self.settings.minimax_tts_model,
                 "separator_preset": self.settings.audio_separator_preset,
@@ -3016,16 +3560,23 @@ class TransferService:
         excluded_source_ids: set[str] | None = None,
         seed: str | None = None,
         resume: bool = False,
+        content_source: Any | None = None,
+        performance_model: Any | None = None,
     ) -> dict[str, Any]:
-        """Sample 10 creators x 2 videos, score the 20 as one audited batch."""
+        """Score 20 followed videos plus 10 same-topic YouTube discoveries."""
         if not self.settings.selection_pi_enabled:
             raise RuntimeError("Pi topic-editor selection is disabled")
         creator_count = self.settings.selection_creator_sample_size
         videos_per_creator = self.settings.selection_videos_per_creator
-        if creator_count != 10 or videos_per_creator != 2:
+        related_candidate_count = self.settings.selection_related_video_count
+        if (
+            creator_count != 10
+            or videos_per_creator != 2
+            or related_candidate_count != 10
+        ):
             raise RuntimeError(
                 "production selection contract requires exactly 10 creators "
-                "and 2 videos per creator"
+                "x 2 videos plus 10 same-topic YouTube videos"
             )
         excluded = excluded_source_ids or set()
         score_profile = self.selection_calibrator.profile()
@@ -3074,7 +3625,12 @@ class TransferService:
         chosen_candidates: list[dict[str, Any]] = []
         discovery_errors: list[dict[str, str]] = []
 
-        expected_candidates = creator_count * videos_per_creator
+        expected_followed_candidates = creator_count * videos_per_creator
+        expected_candidates = (
+            expected_followed_candidates + related_candidate_count
+        )
+        related_candidate_ids: set[str] = set()
+        related_topics: list[str] = []
         if resumable_batch is not None:
             batch_id = resumable_batch["id"]
             batch_payload = dict(resumable_batch["payload"])
@@ -3086,9 +3642,17 @@ class TransferService:
                 self.store.get_candidate(candidate_id)
                 for candidate_id in batch_payload.get("candidate_ids") or []
             ]
+            related_candidate_ids = set(
+                batch_payload.get("related_candidate_ids") or []
+            )
+            related_topics = list(batch_payload.get("related_topics") or [])
             if (
                 len(chosen_creators) != creator_count
                 or len(chosen_candidates) != expected_candidates
+                or len(related_candidate_ids) != related_candidate_count
+                or not related_candidate_ids.issubset(
+                    {candidate["id"] for candidate in chosen_candidates}
+                )
                 or any(
                     candidate.get("source_id") in excluded
                     or (candidate.get("metadata") or {}).get("bilibili_bvid")
@@ -3172,21 +3736,119 @@ class TransferService:
 
             if (
                 len(chosen_creators) != creator_count
-                or len(chosen_candidates) != expected_candidates
+                or len(chosen_candidates) != expected_followed_candidates
             ):
                 raise RuntimeError(
-                    "could not construct an exact 10x2 selection batch; "
+                    "could not construct the exact 10x2 followed portion; "
                     f"eligible_creators={len(chosen_creators)}, "
                     f"candidates={len(chosen_candidates)}"
                 )
+
+            creator_topics_by_id = {
+                creator["id"]: [
+                    str(topic).strip()
+                    for topic in (creator.get("topics") or [])
+                    if str(topic).strip()
+                ]
+                for creator in chosen_creators
+            }
+            related_topics = list(
+                dict.fromkeys(
+                    topic
+                    for topics in creator_topics_by_id.values()
+                    for topic in topics
+                )
+            )
+            related_topics.extend(
+                title
+                for title in dict.fromkeys(
+                    str(candidate.get("title") or "").strip()[:120]
+                    for candidate in chosen_candidates
+                    if (
+                        not creator_topics_by_id.get(
+                            str(candidate.get("creator_id") or "")
+                        )
+                        and str(candidate.get("title") or "").strip()
+                    )
+                )
+                if title not in related_topics
+            )
+            if not related_topics:
+                raise RuntimeError(
+                    "the selected followed videos have neither topic labels "
+                    "nor usable titles; same-topic YouTube expansion cannot "
+                    "be constructed"
+                )
+
+            followed_source_ids = {
+                candidate["source_id"] for candidate in chosen_candidates
+            }
+            known_channel_ids = {
+                str(creator.get("channel_id") or "").strip()
+                for creator in self.store.list_creators(enabled_only=False)
+                if str(creator.get("channel_id") or "").strip()
+            }
+            discover_related = (
+                content_source.discover_related_topics
+                if content_source is not None
+                else self.discover_related_topics
+            )
+            related_result = dict(
+                discover_related(
+                    related_topics,
+                    related_candidate_count,
+                    seed=f"{seed_value}:related-topics",
+                    max_topic_queries=(
+                        self.settings.selection_related_topic_query_limit
+                    ),
+                    excluded_source_ids=(
+                        followed_source_ids
+                        | excluded
+                        | {
+                            self.store.get_candidate(candidate_id)["source_id"]
+                            for candidate_id in unavailable_candidate_ids
+                        }
+                    ),
+                    excluded_channel_ids=known_channel_ids,
+                    performance_model=performance_model,
+                )
+            )
+            related_ids = list(
+                dict.fromkeys(related_result.get("candidate_ids") or [])
+            )
+            if len(related_ids) != related_candidate_count:
+                raise RuntimeError(
+                    "same-topic YouTube discovery did not return exactly "
+                    f"{related_candidate_count} unique videos"
+                )
+            related_candidates = [
+                self.store.get_candidate(candidate_id)
+                for candidate_id in related_ids
+            ]
+            if any(
+                candidate.get("source_id") in followed_source_ids
+                or (candidate.get("metadata") or {}).get("selection_origin")
+                != "youtube_related_topic"
+                for candidate in related_candidates
+            ):
+                raise RuntimeError(
+                    "same-topic YouTube discovery violated source separation"
+                )
+            related_candidate_ids = set(related_ids)
+            chosen_candidates.extend(related_candidates)
 
             batch_id = str(uuid.uuid4())
             batch_payload = {
                 "contract": {
                     "creator_sample_size": creator_count,
                     "videos_per_creator": videos_per_creator,
+                    "followed_candidate_count": expected_followed_candidates,
+                    "related_candidate_count": related_candidate_count,
                     "candidate_count": expected_candidates,
-                    "sampling": "seeded-random-without-replacement",
+                    "sampling": (
+                        "seeded-random-without-replacement-plus-"
+                        "same-topic-youtube-expansion"
+                    ),
                 },
                 "creator_ids": [
                     creator["id"] for creator in chosen_creators
@@ -3194,6 +3856,14 @@ class TransferService:
                 "candidate_ids": [
                     candidate["id"] for candidate in chosen_candidates
                 ],
+                "followed_candidate_ids": [
+                    candidate["id"]
+                    for candidate in chosen_candidates
+                    if candidate["id"] not in related_candidate_ids
+                ],
+                "related_candidate_ids": sorted(related_candidate_ids),
+                "related_topics": related_topics,
+                "related_discovery": related_result,
                 "discovery_errors": discovery_errors,
                 "resume_count": 0,
             }
@@ -3244,6 +3914,11 @@ class TransferService:
                 agent_candidates.append(
                     {
                         "candidate_id": candidate_id,
+                        "selection_origin": (
+                            "youtube_related_topic"
+                            if candidate_id in related_candidate_ids
+                            else "followed_creator"
+                        ),
                         "source_id": candidate["source_id"],
                         "source_url": candidate["source_url"],
                         "creator_id": candidate["creator_id"],
@@ -3317,6 +3992,11 @@ class TransferService:
                     "candidate_id": candidate_id,
                     "batch_id": batch_id,
                     "cache_reused": candidate_id in cached,
+                    "selection_origin": (
+                        "youtube_related_topic"
+                        if candidate_id in related_candidate_ids
+                        else "followed_creator"
+                    ),
                     "candidate_snapshot": {
                         key: candidate.get(key)
                         for key in (
@@ -3358,7 +4038,7 @@ class TransferService:
                 status="blocked",
                 payload=batch_payload,
             )
-            raise RuntimeError("all 20 selection candidates were hard-blocked")
+            raise RuntimeError("all 30 selection candidates were hard-blocked")
         winner = max(
             eligible,
             key=lambda item: (
@@ -3381,11 +4061,19 @@ class TransferService:
                 payload=receipt,
             )
         selected = self.store.get_candidate(winner["candidate_id"])
+        auto_followed_creator = None
+        if selected["id"] in related_candidate_ids:
+            auto_followed_creator = self._auto_follow_selected_creator(
+                selected,
+                batch_id=batch_id,
+            )
+            selected = self.store.get_candidate(selected["id"])
         metadata = dict(selected.get("metadata") or {})
         metadata["topic_selection"] = {
             "batch_id": batch_id,
             "scoring_version": scoring_version,
             "total_score": winner["total_score"],
+            "selection_origin": winner["selection_origin"],
             "selected_at": utc_now(),
         }
         selected = self.store.update_candidate(
@@ -3408,6 +4096,7 @@ class TransferService:
                             "authorization_eligible"
                         ],
                         "cache_reused": item.get("cache_reused", False),
+                        "selection_origin": item["selection_origin"],
                     }
                     for index, item in enumerate(
                         sorted(
@@ -3421,6 +4110,8 @@ class TransferService:
                     )
                 ],
                 "selected_candidate_id": selected["id"],
+                "selected_origin": winner["selection_origin"],
+                "auto_followed_creator": auto_followed_creator,
                 "production_ready": winner["authorization_eligible"],
                 "agent": {
                     "model": agent_result.get("model"),
@@ -3442,6 +4133,11 @@ class TransferService:
         *,
         target_count: int = 10,
         stage_callback: StageCallback | None = None,
+        publisher: Any | None = None,
+        subtitle_translator: Any | None = None,
+        audio_separator: Any | None = None,
+        intelligence_provider: Any | None = None,
+        cover_producer: Any | None = None,
     ) -> dict[str, Any]:
         """Publish a recoverable sequence and search again between rounds."""
         if not campaign_id.strip():
@@ -3665,6 +4361,11 @@ class TransferService:
                     selected["id"],
                     execute_publish=True,
                     stage_callback=stage_callback,
+                    publisher=publisher,
+                    subtitle_translator=subtitle_translator,
+                    audio_separator=audio_separator,
+                    intelligence_provider=intelligence_provider,
+                    cover_producer=cover_producer,
                 )
             except SourceNotLocalizableError as exc:
                 rejected = self.store.get_candidate(selected["id"])
@@ -3768,6 +4469,11 @@ class TransferService:
         *,
         execute_publish: bool | None = None,
         stage_callback: StageCallback | None = None,
+        publisher: Any | None = None,
+        subtitle_translator: Any | None = None,
+        audio_separator: Any | None = None,
+        intelligence_provider: Any | None = None,
+        cover_producer: Any | None = None,
     ) -> dict[str, Any]:
         """Run the authorized candidate through the complete recoverable chain."""
         candidate = self.store.get_candidate(candidate_id)
@@ -3862,10 +4568,17 @@ class TransferService:
                     candidate_id,
                     dry_run=False,
                     stage_callback=stage_callback,
+                    subtitle_translator=subtitle_translator,
+                    audio_separator=audio_separator,
                 )
             self._notify_stage(stage_callback, "title_generation", "started")
             try:
-                intelligence = self.enrich_candidate(candidate_id)
+                enrich = (
+                    intelligence_provider.enrich_candidate
+                    if intelligence_provider is not None
+                    else self.enrich_candidate
+                )
+                intelligence = dict(enrich(candidate_id))
             except Exception as exc:
                 self._notify_stage(
                     stage_callback,
@@ -3881,7 +4594,13 @@ class TransferService:
                 result=intelligence,
             )
             prepared = self.prepare(
-                candidate_id, stage_callback=stage_callback
+                candidate_id,
+                stage_callback=stage_callback,
+                cover_producer=(
+                    cover_producer.generate_cover
+                    if cover_producer is not None
+                    else None
+                ),
             )
             postproduction = {
                 "intelligence": intelligence,
@@ -3911,7 +4630,11 @@ class TransferService:
         if should_publish:
             self._notify_stage(stage_callback, "publish", "started")
             try:
-                publication = self.publish(candidate_id, execute=True)
+                publication = self.publish(
+                    candidate_id,
+                    execute=True,
+                    publisher=publisher,
+                )
             except Exception as exc:
                 self._notify_stage(
                     stage_callback,
@@ -4028,7 +4751,9 @@ class TransferService:
         }
         if subtitle_layout is not None:
             result["subtitle_layout"] = subtitle_layout
-        input_hash = self._quality_gate_input_hash(artifacts, required)
+        input_hash = self._quality_gate_input_hash(
+            candidate_id, artifacts, required
+        )
         self.store.add_receipt(
             candidate_id,
             "quality_gate",
@@ -4039,15 +4764,39 @@ class TransferService:
         )
         return result
 
+    def _localized_publish_title(self, candidate: dict[str, Any]) -> str:
+        intelligence = (candidate.get("metadata") or {}).get("intelligence") or {}
+        raw_title = str(intelligence.get("chinese_title") or "").strip()
+        if not raw_title:
+            raise PermissionError(
+                "publishing requires a generated Chinese title; refusing to use the source title"
+            )
+        title = format_bilibili_title(raw_title)
+        if not re.search(r"[\u4e00-\u9fff]", title):
+            raise PermissionError(
+                "publishing requires a generated Chinese title; refusing to use the source title"
+            )
+        return title
+
+    @staticmethod
+    def _localized_title_fingerprint(candidate: dict[str, Any]) -> str:
+        intelligence = (candidate.get("metadata") or {}).get("intelligence") or {}
+        return str(intelligence.get("chinese_title") or "").strip()
+
     def _quality_gate_input_hash(
         self,
+        candidate_id: str,
         artifacts: dict[str, str],
         required: tuple[str, ...],
     ) -> str:
+        candidate = self.store.get_candidate(candidate_id)
         return self._hash(
             {
-                kind: self._file_sha256(Path(artifacts[kind]))
-                for kind in required
+                "localized_publish_title": self._localized_title_fingerprint(candidate),
+                "artifacts": {
+                    kind: self._file_sha256(Path(artifacts[kind]))
+                    for kind in required
+                },
             }
         )
 
@@ -4068,9 +4817,13 @@ class TransferService:
         )
         if receipt is None:
             return None
-        if receipt["input_hash"] != self._quality_gate_input_hash(
-            artifacts, required
-        ):
+        try:
+            current_input_hash = self._quality_gate_input_hash(
+                candidate_id, artifacts, required
+            )
+        except (PermissionError, ValueError):
+            return None
+        if receipt["input_hash"] != current_input_hash:
             return None
         payload = dict(receipt["payload"])
         if not payload.get("ok"):
@@ -4136,6 +4889,7 @@ class TransferService:
                 "minimax_contextual_subtitle",
                 "background_audio",
                 "chinese_master_script",
+                "semantic_speech_plan",
                 "voxcpm_sentence_plan",
                 "spoken_text_plan",
                 "voxcpm_validation",
@@ -4526,6 +5280,11 @@ class TransferService:
                     encoding="utf-8"
                 )
             )
+            semantic_plan = json.loads(
+                Path(artifacts["semantic_speech_plan"]).read_text(
+                    encoding="utf-8"
+                )
+            )
             master_cues = load_chinese_master_script(
                 Path(artifacts["chinese_master_script"])
             )
@@ -4570,7 +5329,13 @@ class TransferService:
             or plan.get("media_boundary_policy")
             != VOXCPM_MEDIA_BOUNDARY_POLICY
             or plan.get("semantic_source")
-            != "chinese-master-script-v2-semantic-map"
+            != SEMANTIC_SPEECH_PLAN_PROTOCOL
+            or semantic_plan.get("ok") is not True
+            or semantic_plan.get("protocol")
+            != SEMANTIC_SPEECH_PLAN_PROTOCOL
+            or semantic_plan.get("model_decision") is not True
+            or semantic_plan.get("semantic_boundaries_owned_by_model")
+            is not True
             or receipt.get("source_audio_uploaded") is not False
             or receipt.get("model_lifecycle")
             != "lazy-loaded-resident-service"
@@ -4605,6 +5370,27 @@ class TransferService:
             raise ValueError(
                 "quality gate found missing semantic sentence ownership"
             )
+        semantic_units = semantic_plan.get("units") or []
+        expected_semantic_text = "".join(
+            cue.text
+            for cue in sorted(
+                master_cues,
+                key=lambda cue: (cue.start_ms, cue.index),
+            )
+            if cue.index not in excluded
+        )
+        if (
+            not semantic_units
+            or any(not isinstance(item, dict) for item in semantic_units)
+            or "".join(str(item.get("text") or "") for item in semantic_units)
+            != expected_semantic_text
+            or "".join(str(item.get("display_text") or "") for item in sentences)
+            != expected_semantic_text
+        ):
+            raise ValueError(
+                "quality gate found semantic speech text loss, duplication, "
+                "or reordering"
+            )
         forbidden = {
             "speaker_id",
             "person_id",
@@ -4630,8 +5416,7 @@ class TransferService:
         ]
         master_ids = [cue.index for cue in master_cues]
         if (
-            len(planned_ids) != len(set(planned_ids))
-            or sorted(planned_ids + list(excluded)) != sorted(master_ids)
+            sorted(set(planned_ids).union(excluded)) != sorted(master_ids)
             or any(
                 value not in {
                     "non_dialogue_credit",
@@ -4642,9 +5427,13 @@ class TransferService:
             )
         ):
             raise ValueError(
-                "quality gate found missing or duplicated VoxCPM cue IDs"
+                "quality gate found missing VoxCPM cue IDs"
             )
-        master_by_id = {cue.index: cue for cue in master_cues}
+        semantic_units_by_id = {
+            str(item.get("id") or ""): item
+            for item in semantic_units
+            if isinstance(item, dict)
+        }
         readings = {
             str(item.get("id") or ""): str(item.get("spoken_text") or "")
             for item in pronunciation_plan.get("utterances") or []
@@ -4659,6 +5448,9 @@ class TransferService:
         pronunciation_plan_hash = self._file_sha256(
             Path(artifacts["spoken_text_plan"])
         )
+        semantic_plan_hash = self._file_sha256(
+            Path(artifacts["semantic_speech_plan"])
+        )
         if (
             len(readings) != len(sentences)
             or pronunciation_plan.get("frozen_subtitle_text_sha256")
@@ -4667,17 +5459,21 @@ class TransferService:
             != pronunciation_plan_hash
             or receipt.get("pronunciation_plan_sha256")
             != pronunciation_plan_hash
+            or plan.get("semantic_speech_plan")
+            != artifacts["semantic_speech_plan"]
+            or receipt.get("semantic_speech_plan_sha256")
+            != semantic_plan_hash
         ):
             raise ValueError(
                 "quality gate found an unbound VoxCPM pronunciation plan"
             )
         for item in sentences:
-            display = "".join(
-                master_by_id[int(cue_id)].text
-                for cue_id in item.get("cue_ids") or []
-            )
+            semantic_unit = semantic_units_by_id.get(
+                str(item.get("id") or "")
+            ) or {}
             if (
-                item.get("display_text") != display
+                item.get("display_text") != semantic_unit.get("text")
+                or item.get("cue_ids") != semantic_unit.get("cue_ids")
                 or item.get("spoken_text")
                 != readings.get(str(item.get("id") or ""))
                 or not item.get("source_text")
@@ -4761,8 +5557,16 @@ class TransferService:
             ),
         }
 
-    def translate_subtitles_once(self, candidate_id: str) -> dict[str, Any]:
-        return self._translate_subtitles_once(candidate_id)
+    def translate_subtitles_once(
+        self,
+        candidate_id: str,
+        *,
+        reference_language: str | None = None,
+    ) -> dict[str, Any]:
+        return self._translate_subtitles_once(
+            candidate_id,
+            reference_language=reference_language,
+        )
 
     def _translate_subtitles_once(
         self,
@@ -4865,6 +5669,7 @@ class TransferService:
             }
             for cue in english_cues
         ]
+        expected_ids = [int(cue["id"]) for cue in prompt_cues]
         english_sha256 = hashlib.sha256(english_path.read_bytes()).hexdigest()
         official_chinese_sha256 = (
             hashlib.sha256(official_zh_path.read_bytes()).hexdigest()
@@ -4882,6 +5687,15 @@ class TransferService:
                 "model": self.settings.minimax_model,
                 "subtitle_policy": SUBTITLE_POLICY,
                 "protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
+                "translation_strategy": (
+                    self.settings.subtitle_translation_strategy
+                ),
+                "translation_batch_tokens": (
+                    self.settings.subtitle_translation_batch_tokens
+                ),
+                "translation_max_parallel": (
+                    self.settings.subtitle_translation_max_parallel
+                ),
             }
         )
         receipt_path = workdir / "translation_receipt.json"
@@ -4924,6 +5738,15 @@ class TransferService:
                 ),
                 "official_chinese_sha256": official_chinese_sha256,
                 "target_locale": target_locale,
+                "translation_strategy": (
+                    self.settings.subtitle_translation_strategy
+                ),
+                "translation_batch_tokens": (
+                    self.settings.subtitle_translation_batch_tokens
+                ),
+                "translation_max_parallel": (
+                    self.settings.subtitle_translation_max_parallel
+                ),
                 "input_hash": input_hash,
                 "cache_hit": True,
                 "generation_calls_this_run": 0,
@@ -4968,15 +5791,186 @@ class TransferService:
             return cached
         legacy_raw_path = workdir / "minimax_raw_completion.txt"
         try:
-            translations, batch_workflow = (
-                self._translate_subtitles_in_semantic_batches(
-                    prompt_cues,
-                    target_locale=target_locale,
-                    workdir=workdir,
-                    input_hash=input_hash,
-                    legacy_raw_path=legacy_raw_path,
-                )
+            translations = None
+            workflow: dict[str, Any] = {}
+            whole_transcript_attempts = 0
+            whole_transcript_errors: list[str] = []
+            selected_strategy = (
+                self.settings.subtitle_translation_strategy
             )
+            engine_key = (
+                "token-segment-parallel"
+                if selected_strategy == "token-segment-parallel"
+                else "whole-transcript"
+            )
+            if selected_strategy == "parallel-semantic":
+                try:
+                    translations, workflow = (
+                        self._translate_subtitles_in_parallel_semantic_batches(
+                            prompt_cues,
+                            target_locale=target_locale,
+                            workdir=workdir,
+                            input_hash=input_hash,
+                        )
+                    )
+                    workflow = {
+                        **workflow,
+                        "strategy": "parallel-semantic",
+                        "translation_engine_id": "parallel-semantic",
+                        "translation_engine_version": (
+                            PARALLEL_SEMANTIC_PROTOCOL
+                        ),
+                        "generation_calls_measured": True,
+                        "whole_transcript_attempts": 0,
+                        "whole_transcript_errors": [],
+                    }
+                except Exception as exc:
+                    whole_transcript_errors.append(
+                        f"{type(exc).__name__}: {exc}"
+                    )
+            if selected_strategy != "parallel-semantic":
+                try:
+                    translation_result = self.subtitle_translation_engines[
+                        engine_key
+                    ].translate(
+                        SubtitleTranslationRequest(
+                            cues=tuple(prompt_cues),
+                            target_locale=target_locale,
+                        )
+                    )
+                    translations = [
+                        dict(item)
+                        for item in translation_result.translations
+                    ]
+                    measured_calls = translation_result.generation_calls
+                    whole_transcript_attempts = int(measured_calls or 0)
+                    translation_segments = [
+                        dict(item) for item in translation_result.segments
+                    ]
+                    workflow = {
+                        "strategy": translation_result.engine_id,
+                        "translation_engine_id": (
+                            translation_result.engine_id
+                        ),
+                        "translation_engine_version": (
+                            translation_result.engine_version
+                        ),
+                        "translation_segments": translation_segments,
+                        "generation_calls": int(measured_calls or 0),
+                        "generation_calls_measured": (
+                            measured_calls is not None
+                        ),
+                        "generation_calls_this_run": int(
+                            measured_calls or 0
+                        ),
+                        "global_plan": None,
+                        "global_plan_cache_hit": False,
+                        "batch_count": len(translation_segments),
+                        "batch_cache_hits": 0,
+                        "batch_receipts": [],
+                        "fallback_batch_count": 0,
+                        "fallback_part_cache_hits": 0,
+                        "fallback_part_receipts": [],
+                        "fallback_reason": None,
+                        "whole_transcript_attempts": (
+                            whole_transcript_attempts
+                        ),
+                        "whole_transcript_errors": [],
+                    }
+                except Exception as exc:
+                    whole_transcript_attempts = int(
+                        self.minimax.last_translation_generation_calls
+                    )
+                    whole_transcript_errors.append(
+                        f"{type(exc).__name__}: {exc}"
+                    )
+            if translations is None:
+                translations, workflow = (
+                    self._translate_subtitles_in_semantic_batches(
+                        prompt_cues,
+                        target_locale=target_locale,
+                        workdir=workdir,
+                        input_hash=input_hash,
+                        legacy_raw_path=legacy_raw_path,
+                    )
+                )
+                workflow = {
+                    **workflow,
+                    "strategy": "semantic_batches",
+                    "translation_engine_id": "semantic-batches",
+                    "translation_engine_version": (
+                        FULL_CONTEXT_SUBTITLE_PROTOCOL
+                    ),
+                    "translation_segments": [],
+                    "generation_calls_measured": True,
+                    "whole_transcript_attempts": whole_transcript_attempts,
+                    "whole_transcript_errors": whole_transcript_errors,
+                }
+            elif not workflow.get("global_plan"):
+                # A successful non-batch engine still needs the semantic
+                # sentence map used by the frozen dubbing master script.
+                # Generate and cache that compact plan independently.
+                plan_path = (
+                    workdir / "semantic_batches" / "global_plan.json"
+                )
+                plan_cache_valid = False
+                if plan_path.is_file():
+                    try:
+                        stored_plan = json.loads(
+                            plan_path.read_text(encoding="utf-8")
+                        )
+                        if (
+                            stored_plan.get("ok") is True
+                            and stored_plan.get("protocol")
+                            == FULL_CONTEXT_SUBTITLE_PROTOCOL
+                            and stored_plan.get("model")
+                            == self.settings.minimax_model
+                            and stored_plan.get("input_hash") == input_hash
+                        ):
+                            validate_global_plan(
+                                stored_plan.get("plan"),
+                                expected_ids,
+                                require_semantic_sentences=True,
+                            )
+                            plan_cache_valid = True
+                    except (
+                        OSError,
+                        TypeError,
+                        ValueError,
+                        json.JSONDecodeError,
+                    ):
+                        plan_cache_valid = False
+                if not plan_cache_valid:
+                    global_plan = self.minimax.plan_subtitle_translation(
+                        prompt_cues,
+                        target_locale=target_locale,
+                    )
+                    global_plan = validate_global_plan(
+                        global_plan,
+                        expected_ids,
+                        require_semantic_sentences=True,
+                    )
+                    plan_path.parent.mkdir(parents=True, exist_ok=True)
+                    write_json_atomic(
+                        plan_path,
+                        {
+                            "ok": True,
+                            "protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
+                            "model": self.settings.minimax_model,
+                            "input_hash": input_hash,
+                            "cue_count": len(expected_ids),
+                            "generation_calls": int(
+                                self.minimax.last_translation_generation_calls
+                            ),
+                            "plan": global_plan,
+                        },
+                    )
+                    workflow["plan_generation_calls"] = int(
+                        self.minimax.last_translation_generation_calls
+                    )
+                else:
+                    workflow["plan_generation_calls"] = 0
+                    workflow["global_plan_cache_hit"] = True
             translations, resegmented_ids = resegment_empty_translations(
                 english_cues, translations
             )
@@ -5003,28 +5997,69 @@ class TransferService:
                 "region": self.settings.minimax_region,
                 "protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
                 "subtitle_policy": SUBTITLE_POLICY,
-                "generation_calls": batch_workflow["generation_calls"],
-                "generation_calls_this_run": batch_workflow[
+                "strategy": workflow["strategy"],
+                "requested_strategy": selected_strategy,
+                "translation_batch_tokens": (
+                    self.settings.subtitle_translation_batch_tokens
+                ),
+                "translation_max_parallel": (
+                    self.settings.subtitle_translation_max_parallel
+                ),
+                "translation_engine_id": workflow.get(
+                    "translation_engine_id"
+                ),
+                "translation_engine_version": workflow.get(
+                    "translation_engine_version"
+                ),
+                "translation_segments": workflow.get(
+                    "translation_segments", []
+                ),
+                "whole_transcript_attempts": workflow.get(
+                    "whole_transcript_attempts"
+                ),
+                "whole_transcript_errors": workflow.get(
+                    "whole_transcript_errors", []
+                ),
+                "generation_calls": workflow["generation_calls"],
+                "generation_calls_this_run": workflow[
                     "generation_calls_this_run"
                 ],
+                "generation_calls_measured": workflow.get(
+                    "generation_calls_measured", True
+                ),
                 "recovered_raw_completion": False,
-                "global_plan": batch_workflow["global_plan"],
-                "global_plan_cache_hit": batch_workflow[
+                "global_plan": workflow["global_plan"],
+                "global_plan_cache_hit": workflow[
                     "global_plan_cache_hit"
                 ],
-                "batch_count": batch_workflow["batch_count"],
-                "batch_cache_hits": batch_workflow["batch_cache_hits"],
-                "batch_receipts": batch_workflow["batch_receipts"],
-                "fallback_batch_count": batch_workflow[
+                "plan_elapsed_seconds": workflow.get(
+                    "plan_elapsed_seconds"
+                ),
+                "planner_fallback_reason": workflow.get(
+                    "planner_fallback_reason"
+                ),
+                "batch_count": workflow["batch_count"],
+                "batch_cache_hits": workflow["batch_cache_hits"],
+                "batch_receipts": workflow["batch_receipts"],
+                "boundary_repair_count": workflow.get(
+                    "boundary_repair_count", 0
+                ),
+                "boundary_repair_cache_hits": workflow.get(
+                    "boundary_repair_cache_hits", 0
+                ),
+                "boundary_repair_receipts": workflow.get(
+                    "boundary_repair_receipts", []
+                ),
+                "fallback_batch_count": workflow[
                     "fallback_batch_count"
                 ],
-                "fallback_part_cache_hits": batch_workflow[
+                "fallback_part_cache_hits": workflow[
                     "fallback_part_cache_hits"
                 ],
-                "fallback_part_receipts": batch_workflow[
+                "fallback_part_receipts": workflow[
                     "fallback_part_receipts"
                 ],
-                "fallback_reason": batch_workflow["fallback_reason"],
+                "fallback_reason": workflow["fallback_reason"],
                 "cache_hit": False,
                 "cue_count": len(english_cues),
                 "english_sha256": english_sha256,
@@ -5138,6 +6173,172 @@ class TransferService:
             )
             raise
 
+    def _translate_subtitles_in_parallel_semantic_batches(
+        self,
+        prompt_cues: list[dict[str, Any]],
+        *,
+        target_locale: str,
+        workdir: Path,
+        input_hash: str,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Run the quality-first fast-plan/M3-parallel translation path."""
+
+        expected_ids = [int(cue["id"]) for cue in prompt_cues]
+        batch_dir = workdir / "parallel_semantic"
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        plan_path = batch_dir / "global_plan.json"
+        global_plan = None
+        plan_cache_hit = False
+        plan_generation_calls = 0
+        plan_elapsed_seconds = 0.0
+        planner_fallback_reason = None
+        if plan_path.is_file():
+            try:
+                stored = json.loads(plan_path.read_text(encoding="utf-8"))
+                if (
+                    stored.get("ok") is True
+                    and stored.get("protocol") == PARALLEL_SEMANTIC_PROTOCOL
+                    and stored.get("planner_model")
+                    == FAST_SUBTITLE_PLANNER_MODEL
+                    and stored.get("input_hash") == input_hash
+                ):
+                    global_plan = validate_global_plan(
+                        stored.get("plan"),
+                        expected_ids,
+                        require_semantic_sentences=True,
+                    )
+                    plan_cache_hit = True
+                    plan_generation_calls = int(
+                        stored.get("generation_calls") or 0
+                    )
+                    plan_elapsed_seconds = float(
+                        stored.get("elapsed_seconds") or 0.0
+                    )
+                    planner_fallback_reason = stored.get(
+                        "planner_fallback_reason"
+                    )
+            except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                global_plan = None
+
+        generation_calls_this_run = 0
+        if global_plan is None:
+            plan_started = time.monotonic()
+            try:
+                global_plan = self.minimax.plan_subtitle_translation_fast(
+                    prompt_cues,
+                    target_locale=target_locale,
+                )
+            except Exception as exc:
+                planner_fallback_reason = f"{type(exc).__name__}: {exc}"
+                global_plan = build_deterministic_semantic_plan(
+                    prompt_cues,
+                    summary=(
+                        "Translate the complete source transcript faithfully; "
+                        "preserve its argument, examples, and chronology."
+                    ),
+                    terminology=[],
+                    speaker_tone="Natural explanatory spoken narration.",
+                    style_rules=[
+                        "Use concise natural Simplified Chinese.",
+                        "Preserve meaning and do not add unsupported claims.",
+                        "Keep terminology consistent across this batch.",
+                    ],
+                    max_section_cues=(
+                        PARALLEL_SEMANTIC_MAX_BATCH_CUES
+                    ),
+                )
+            plan_elapsed_seconds = round(
+                time.monotonic() - plan_started,
+                3,
+            )
+            global_plan = validate_global_plan(
+                global_plan,
+                expected_ids,
+                require_semantic_sentences=True,
+            )
+            plan_generation_calls = int(
+                self.minimax.last_translation_generation_calls
+            )
+            generation_calls_this_run += plan_generation_calls
+            write_json_atomic(
+                plan_path,
+                {
+                    "ok": True,
+                    "protocol": PARALLEL_SEMANTIC_PROTOCOL,
+                    "planner_model": FAST_SUBTITLE_PLANNER_MODEL,
+                    "translation_model": self.settings.minimax_model,
+                    "input_hash": input_hash,
+                    "cue_count": len(expected_ids),
+                    "generation_calls": plan_generation_calls,
+                    "elapsed_seconds": plan_elapsed_seconds,
+                    "planner_fallback_reason": planner_fallback_reason,
+                    "plan": global_plan,
+                },
+            )
+
+        translations, batch_metadata = (
+            self.minimax.translate_semantic_batches_parallel(
+                prompt_cues,
+                global_plan=global_plan,
+                target_locale=target_locale,
+                max_parallel=(
+                    self.settings.subtitle_translation_max_parallel
+                ),
+                receipt_dir=batch_dir,
+            )
+        )
+        batch_calls_this_run = sum(
+            int(item.get("generation_calls") or 0)
+            for item in batch_metadata
+        )
+        generation_calls_this_run += batch_calls_this_run
+        generation_calls_total = plan_generation_calls + sum(
+            int(
+                item.get("generation_calls_total")
+                or item.get("generation_calls")
+                or 0
+            )
+            for item in batch_metadata
+        )
+        core_batches = [
+            item
+            for item in batch_metadata
+            if item.get("kind") != "boundary_repair"
+        ]
+        boundary_repairs = [
+            item
+            for item in batch_metadata
+            if item.get("kind") == "boundary_repair"
+        ]
+        return translations, {
+            "global_plan": str(plan_path),
+            "global_plan_cache_hit": plan_cache_hit,
+            "planner_fallback_reason": planner_fallback_reason,
+            "plan_elapsed_seconds": plan_elapsed_seconds,
+            "batch_count": len(core_batches),
+            "batch_cache_hits": sum(
+                1 for item in core_batches if item.get("cache_hit")
+            ),
+            "batch_receipts": [
+                str(item.get("receipt") or "") for item in core_batches
+            ],
+            "boundary_repair_count": len(boundary_repairs),
+            "boundary_repair_cache_hits": sum(
+                1 for item in boundary_repairs if item.get("cache_hit")
+            ),
+            "boundary_repair_receipts": [
+                str(item.get("receipt") or "")
+                for item in boundary_repairs
+            ],
+            "translation_segments": batch_metadata,
+            "fallback_batch_count": 0,
+            "fallback_part_cache_hits": 0,
+            "fallback_part_receipts": [],
+            "fallback_reason": None,
+            "generation_calls": generation_calls_total,
+            "generation_calls_this_run": generation_calls_this_run,
+        }
+
     def _translate_subtitles_in_semantic_batches(
         self,
         prompt_cues: list[dict[str, Any]],
@@ -5249,6 +6450,9 @@ class TransferService:
                     "protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
                     "model": self.settings.minimax_model,
                     "target_locale": target_locale,
+                    "semantic_sentences": (
+                        global_plan.get("semantic_sentences") or []
+                    ),
                     "context_before": context_before,
                     "core_cues": core_cues,
                     "context_after": context_after,
@@ -5734,7 +6938,12 @@ class TransferService:
         return receipt
 
     def publish(
-        self, candidate_id: str, *, execute: bool = False, schedule: str | None = None
+        self,
+        candidate_id: str,
+        *,
+        execute: bool = False,
+        schedule: str | None = None,
+        publisher: Any | None = None,
     ) -> dict[str, Any]:
         candidate = self.store.get_candidate(candidate_id)
         self._require_approved(candidate)
@@ -5771,18 +6980,29 @@ class TransferService:
                             "successful quality-gate receipt"
                         )
         description = Path(artifacts["description"]).read_text(encoding="utf-8")
-        publish_title = format_bilibili_title(str(candidate["title"]))
+        publish_title = self._localized_publish_title(candidate)
         started = utc_now()
         bvid = ""
+        publish_adapter = publisher or self.publisher
         try:
-            result = self.publisher.publish(
-                video=Path(artifacts["final_video"]),
-                title=publish_title,
-                description=description,
-                cover=Path(artifacts["cover"]),
-                source_url=candidate["source_url"],
-                schedule=schedule,
-                dry_run=not execute,
+            publish_input = {
+                "video": Path(artifacts["final_video"]),
+                "title": publish_title,
+                "description": description,
+                "cover": Path(artifacts["cover"]),
+                "source_url": candidate["source_url"],
+                "schedule": schedule,
+            }
+            result = dict(
+                publish_adapter.publish(
+                    **publish_input,
+                    execute=execute,
+                )
+                if publisher is not None
+                else publish_adapter.publish(
+                    **publish_input,
+                    dry_run=not execute,
+                )
             )
             if execute:
                 bvid_match = re.search(
@@ -5848,8 +7068,14 @@ class TransferService:
             candidate_id, state=CandidateState.PUBLISHED.value, metadata=metadata
         )
 
-    def monitor_once(self) -> dict[str, Any]:
+    def monitor_once(
+        self,
+        *,
+        metrics_collector: Any | None = None,
+        performance_model: Any | None = None,
+    ) -> dict[str, Any]:
         captured, pending, errors = 0, 0, []
+        collector = metrics_collector or self.metrics
         now = datetime.now(timezone.utc)
         for candidate in self.store.list_candidates(CandidateState.PUBLISHED.value):
             if self.store.has_outcome(candidate["id"]):
@@ -5865,7 +7091,12 @@ class TransferService:
                 if (now - published).total_seconds() < 12 * 3600:
                     pending += 1
                     continue
-                outcome = self.metrics.fetch(bvid)
+                collect = getattr(collector, "collect", None)
+                outcome = (
+                    collect(bvid)
+                    if callable(collect)
+                    else collector.fetch(bvid)
+                )
                 self.store.record_outcome(
                     candidate["id"],
                     outcome["views"],
@@ -5875,7 +7106,11 @@ class TransferService:
                 captured += 1
             except Exception as exc:
                 errors.append({"candidate_id": candidate["id"], "error": str(exc)})
-        training = self.train() if captured else {"trained": False, "reason": "no_new_outcomes"}
+        training = (
+            self.train(performance_model=performance_model)
+            if captured
+            else {"trained": False, "reason": "no_new_outcomes"}
+        )
         return {
             "captured": captured,
             "pending": pending,
@@ -5899,8 +7134,9 @@ class TransferService:
             ),
         }
 
-    def train(self) -> dict[str, Any]:
-        prediction = self.predictor.train(self.store.training_rows())
+    def train(self, *, performance_model: Any | None = None) -> dict[str, Any]:
+        model = performance_model or self.predictor
+        prediction = model.train(self.store.training_rows())
         return {
             **prediction,
             "selection_feedback": self.selection_calibrator.train(
@@ -5939,11 +7175,10 @@ class TransferService:
                 "subtitle_protocol": FULL_CONTEXT_SUBTITLE_PROTOCOL,
             },
             "cover": {
-                **self.seedream.status(),
                 "enabled": self.settings.cover_ai_enabled,
+                "provider": "minimax+comfyui+local-font",
                 "prompt_localization": self.minimax_vision.status(),
-                "typography_mode": {
-                    "enabled": self.settings.cover_typography_enabled,
+                "generation": {
                     **self.comfyui_cover.status(),
                     "renderer": self.typography_renderer.protocol,
                 },
@@ -5994,6 +7229,21 @@ class TransferService:
     ) -> None:
         if callback is not None:
             callback(stage, status, payload)
+
+    @staticmethod
+    def _plugin_identity(value: Any) -> dict[str, str]:
+        if value is None:
+            return {}
+        descriptor = getattr(value, "descriptor", None)
+        if descriptor is None:
+            owner = getattr(value, "__self__", None)
+            descriptor = getattr(owner, "descriptor", None)
+        if descriptor is None:
+            return {"implementation": type(value).__qualname__}
+        return {
+            "plugin_id": str(descriptor.plugin_id),
+            "plugin_version": str(descriptor.plugin_version),
+        }
 
     @staticmethod
     def _hash(payload: Any) -> str:

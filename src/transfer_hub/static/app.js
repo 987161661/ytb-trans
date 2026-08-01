@@ -8,13 +8,14 @@ const state = {
   pipelineEventScope: "focus",
   creatorSearchResults: [],
   activePage: "overview",
+  radarShuffleSeed: `${Date.now()}-${Math.random()}`,
 };
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
 const pageMeta = {
   overview: ["CONTROL ROOM", "运行总览", "从热点到成片，掌握当前系统脉搏。"],
   "pipeline-monitor": ["END-TO-END TRACE", "链路监控", "沿生产顺序定位阻断，并检查每一步运行证据。"],
-  radar: ["YOUTUBE VIDEO RADAR", "视频雷达", "扫描关注博主和热门品类，寻找值得本地化的新视频。"],
+  radar: ["YOUTUBE VIDEO RADAR", "视频雷达", "每次换一批未关注频道，挑选值得制作的新视频。"],
   creators: ["CREATOR WATCHLIST", "博主管理", "维护固定观察频道和授权状态。"],
   candidates: ["SELECTION & PREPROCESS", "候选预加工", "完成去重、预测、文案与生产前检查。"],
   jobs: ["LEASED EXECUTION", "任务控制", "查看队列、重试失败任务并追踪执行收据。"],
@@ -59,6 +60,12 @@ function fmtTime(value) {
   if (!value) return "—";
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString("zh-CN", { hour12: false });
+}
+function fmtPublishedDate(value) {
+  if (!value) return "发布日期未知";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return `发布日期：${String(value)}`;
+  return `发布日期：${date.toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" })}`;
 }
 function shortId(value) { return value ? String(value).slice(0, 8) : "—"; }
 function externalUrl(value) {
@@ -123,19 +130,19 @@ function render() {
   const accuracy = status.prediction_accuracy || {};
   const running = byStatus.running ?? jobs.filter(j => j.status === "running").length;
   const dead = byStatus.dead ?? jobs.filter(j => j.status === "dead").length;
-  const prepared = candidates.filter(c => ["prepared", "approved"].includes(c.state)).length;
-  const rejected = candidates.filter(c => c.state === "rejected").length;
+  const queuedCandidates = candidates.filter(isCandidateQueued);
+  const prepared = queuedCandidates.filter(c => ["prepared", "approved"].includes(c.state)).length;
   $("#metrics").innerHTML = [
     ["观察博主", `${creators.filter(c => c.enabled).length} / ${creators.length}`, "启用 / 全部"],
-    ["待选视频", fmt(candidates.length - rejected), `${rejected} 条已剔除`],
+    ["制作候选", fmt(queuedCandidates.length), `${prepared} 条已完成预加工`],
     ["运行任务", fmt(running), `${dead} 条死信`],
     ["预测样本", fmt(accuracy.evaluated), accuracy.success_rate == null ? "尚未形成闭环" : `成功率 ${Math.round(accuracy.success_rate * 100)}%`],
   ].map(([label, value, note], index) => `<article class="metric"><small>${label}</small><strong class="${index === 1 ? "good" : ""}">${value}</strong><small>${note}</small></article>`).join("");
   renderReadiness(state.data.readiness);
   renderPipeline(state.data.pipeline);
-  renderYouTubeRadar(candidates, youtubeRadar, jobs);
+  renderYouTubeRadar(candidates, creators, youtubeRadar, jobs);
   renderCreators(creators);
-  renderCandidates(candidates);
+  renderCandidates(queuedCandidates);
   renderJobs(jobs);
   renderBilibiliAuth(state.data?.bilibiliAuth);
   renderPublisher(state.data?.publisher);
@@ -538,10 +545,10 @@ function renderReadiness(raw) {
     audio_cpp_index_tts2: "IndexTTS2 整视频备用",
     indextts2_fallback: "IndexTTS2 整视频备用",
     dubbing_analysis_v2: "配音 V2 本地分析与回验",
+    voxcpm: "VoxCPM 本地配音",
     minimax_tts: "MiniMax Speech 2.8 语音",
     "tool_yt-dlp": "yt-dlp 下载器",
     "tool_ffmpeg": "FFmpeg 渲染器",
-    "tool_edge-tts": "中文语音引擎",
   };
   const mark = $("#readiness-mark");
   const copy = $("#readiness-copy");
@@ -570,15 +577,60 @@ function renderReadiness(raw) {
     </article>`;
   }).join("");
 }
-function renderYouTubeRadar(candidates, config, jobs) {
+function isCandidateQueued(candidate) {
+  const metadata = candidate?.metadata || {};
+  const artifacts = candidate?.artifacts || {};
+  return Boolean(
+    metadata.candidate_queue?.added_at ||
+    metadata.topic_selection ||
+    metadata.production_campaign ||
+    Object.keys(artifacts).length ||
+    ["prepared", "approved", "published", "failed"].includes(candidate?.state)
+  );
+}
+function stableRadarRank(seed, value) {
+  let hash = 2166136261;
+  const input = `${seed}:${value}`;
+  for (let index = 0; index < input.length; index += 1) {
+    hash ^= input.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+function radarDiscoveryCandidates(candidates, creators) {
+  const followedIds = new Set(creators.map(creator => String(creator.id || "")));
+  const followedChannels = new Set(
+    creators.map(creator => String(creator.channel_id || "")).filter(Boolean),
+  );
   const priorityOf = item => Number(item.dedupe?.priority ?? item.metadata?.selection_priority ?? 0);
-  const items = [...candidates].sort((a, b) => priorityOf(b) - priorityOf(a) || (Number(b.views) || 0) - (Number(a.views) || 0));
+  const qualityPool = candidates
+    .filter(item => {
+      const metadata = item.metadata || {};
+      const channelId = String(metadata.channel_id || "");
+      const followed = followedIds.has(String(item.creator_id || "")) || followedChannels.has(channelId);
+      const followedSource = item.topic === "followed" || metadata.discovery === "yt-dlp-flat-playlist";
+      const unsafeDedupe = ["duplicate", "error"].includes(item.dedupe?.status);
+      const terminal = ["rejected", "published", "failed"].includes(item.state);
+      const titleTranslation = metadata.radar_title_translation || {};
+      const translatedForRadar = titleTranslation.status === "complete" && Boolean(titleTranslation.title_zh);
+      const hasPublishedDate = Boolean(item.published_at);
+      return !followed && !followedSource && !unsafeDedupe && !terminal && !isCandidateQueued(item) && translatedForRadar && hasPublishedDate;
+    })
+    .sort((a, b) => priorityOf(b) - priorityOf(a) || (Number(b.views) || 0) - (Number(a.views) || 0))
+    .slice(0, 48);
+  return qualityPool.sort(
+    (a, b) => stableRadarRank(state.radarShuffleSeed, a.id) - stableRadarRank(state.radarShuffleSeed, b.id),
+  );
+}
+
+function renderYouTubeRadar(candidates, creators, config, jobs) {
+  const items = radarDiscoveryCandidates(candidates, creators);
   const categories = Array.isArray(config.categories) ? config.categories : [];
   if (!$("#youtube-categories").dataset.initialized && categories.length) {
     $("#youtube-categories").value = categories.join(",");
     $("#youtube-categories").dataset.initialized = "true";
   }
-  const followed = items.filter(item => item.topic === "followed" || item.metadata?.discovery === "yt-dlp-flat-playlist").length;
   const clear = items.filter(item => item.dedupe?.status === "clear").length;
   const localizationOpportunities = items.filter(item => item.dedupe?.status === "localization_opportunity").length;
   const activeJob = jobs.find(job => job.kind === "youtube.radar" && ["queued", "running"].includes(job.status));
@@ -592,29 +644,35 @@ function renderYouTubeRadar(candidates, config, jobs) {
     ? activeJob.last_error
       ? `扫描任务 <span class="mono">#${escapeHtml(shortId(activeJob.id))}</span> 请求失败后正在自动重试（${fmt(activeJob.attempts)} / ${fmt(activeJob.max_attempts)}）：${escapeHtml(activeJob.last_error)}`
       : `扫描任务 <span class="mono">#${escapeHtml(shortId(activeJob.id))}</span> 正在${activeJob.status === "running" ? "执行" : "排队"}；结果会自动刷新到下方。`
-    : `已接入 <strong>关注博主 + 热门品类</strong> 两路 YouTube 视频源 · 第一优先 ${clear} 条 · 第二优先 ${localizationOpportunities} 条`;
+    : `本次为你洗牌了 <strong>${items.length} 条未关注频道视频</strong> · 可直接加入制作候选，或关注频道并授权 · 第一优先 ${clear} 条 · 第二优先 ${localizationOpportunities} 条`;
   const grid = $("#radar-grid");
   if (!items.length) {
     grid.className = "radar-grid empty-state";
-    grid.textContent = "等待第一批 YouTube 视频候选。";
+    grid.textContent = "还没有可探索的新频道视频。调整主题并扫描，或点击“换一批”。";
     return;
   }
   grid.className = "radar-grid";
   grid.innerHTML = items.slice(0, 12).map(item => {
     const sourceUrl = externalUrl(item.source_url);
     const thumbnailUrl = externalUrl(item.thumbnail_url);
+    const topic = item.topic && item.topic !== "followed" ? item.topic : "新频道";
+    const radarTitle = String(item.metadata?.radar_title_translation?.title_zh || "").trim();
     return `
-    <article class="radar-card video-card">
-      ${thumbnailUrl !== "#" ? `<a class="video-thumb" href="${escapeHtml(sourceUrl)}" target="_blank" rel="noreferrer"><img src="${escapeHtml(thumbnailUrl)}" alt="" loading="lazy"></a>` : ""}
+    <article class="radar-card video-card" data-radar-card="${escapeHtml(item.id)}">
+      ${thumbnailUrl !== "#" ? `<a class="video-thumb" href="${escapeHtml(sourceUrl)}" target="_blank" rel="noreferrer"><img src="${escapeHtml(thumbnailUrl)}" alt="${escapeHtml(radarTitle)}" loading="lazy"></a>` : `<div class="video-thumb video-thumb-missing"><span>暂无封面</span></div>`}
       <div class="video-card-body">
-        <span class="rank">${escapeHtml(item.topic === "followed" ? "关注博主" : item.topic || "热门品类")} · ${fmt(item.views)} 播放</span>
-        <h3>${escapeHtml(item.title)}</h3>
+        <div class="radar-card-kicker"><span class="rank">${escapeHtml(topic)}</span><span>${fmt(item.views)} 播放</span></div>
+        <h3 title="原始标题：${escapeHtml(item.title)}">${escapeHtml(radarTitle)}</h3>
         <div class="video-signals">
           <span>${escapeHtml(item.creator_name)}</span>
           <span>12h 预测 ${fmt(item.prediction?.predicted_views_12h)}</span>
           <span class="dedupe-${escapeHtml(item.dedupe?.status || "pending")}">B站去重：${escapeHtml(dedupeLabel(item.dedupe?.status))}</span>
         </div>
-        <footer><span>${escapeHtml(fmtTime(item.published_at))}</span>${sourceUrl !== "#" ? `<a href="${escapeHtml(sourceUrl)}" target="_blank" rel="noreferrer">打开 YouTube ↗</a>` : ""}</footer>
+        <div class="radar-card-meta"><span>${escapeHtml(fmtPublishedDate(item.published_at))}</span>${sourceUrl !== "#" ? `<a href="${escapeHtml(sourceUrl)}" target="_blank" rel="noreferrer">查看原片 ↗</a>` : ""}</div>
+        <footer class="radar-card-actions">
+          <button class="button small radar-queue" type="button" data-radar-queue="${escapeHtml(item.id)}">加入制作候选</button>
+          <button class="button small radar-follow" type="button" data-radar-follow="${escapeHtml(item.id)}">关注并授权</button>
+        </footer>
       </div>
     </article>`;
   }).join("");
@@ -780,7 +838,7 @@ async function addCreator(creator, topics = []) {
 function renderCandidates(candidates) {
   const body = $("#candidate-body");
   if (!candidates.length) {
-    body.innerHTML = `<tr><td colspan="6" class="empty-state">尚无候选。先抓取关注博主或从雷达检索视频。</td></tr>`;
+    body.innerHTML = `<tr><td colspan="6" class="empty-state">候选制作队列为空。去视频雷达挑一条感兴趣的视频加入。</td></tr>`;
     return;
   }
   body.innerHTML = candidates.map(candidate => {
@@ -919,7 +977,7 @@ async function act(url, body = null, success = "操作完成") {
     toast(result.kind ? `任务已入队：${result.kind}` : success);
     await refresh();
   } catch (error) {
-    toast(`${error.message}。可打开任务详情核对状态后重试。`, true);
+    toast(`操作失败：${error.message}`, true);
   } finally {
     state.busy = false;
   }
@@ -937,6 +995,16 @@ $("#youtube-radar-form").addEventListener("submit", event => {
     include_followed: $("#include-followed").checked,
     dedupe: $("#radar-dedupe").checked,
   });
+});
+$("#radar-shuffle").addEventListener("click", () => {
+  state.radarShuffleSeed = `${Date.now()}-${Math.random()}`;
+  renderYouTubeRadar(
+    Array.isArray(state.data?.candidates) ? state.data.candidates : [],
+    Array.isArray(state.data?.creators) ? state.data.creators : [],
+    state.data?.youtube_radar || {},
+    Array.isArray(state.data?.jobs) ? state.data.jobs : [],
+  );
+  toast("已换一批未关注频道视频");
 });
 $("#bilibili-auth-start").addEventListener("click", () => act("/settings/bilibili-auth/start", null, "登录二维码正在生成"));
 $("#publisher-probe").addEventListener("click", () => act("/bilibili/publisher/probe", null, "B 站发布组件检测通过"));
@@ -988,6 +1056,22 @@ document.addEventListener("click", event => {
         return refresh();
       })
       .catch(error => toast(`授权状态更新失败：${error.message}`, true));
+  }
+  const radarQueue = event.target.closest("[data-radar-queue]")?.dataset.radarQueue;
+  if (radarQueue) {
+    act(
+      `/candidates/${encodeURIComponent(radarQueue)}/queue`,
+      null,
+      "已加入候选制作队列",
+    );
+  }
+  const radarFollow = event.target.closest("[data-radar-follow]")?.dataset.radarFollow;
+  if (radarFollow) {
+    act(
+      `/candidates/${encodeURIComponent(radarFollow)}/follow-and-authorize`,
+      null,
+      "已关注该频道并授予制作权限",
+    );
   }
   const candidate = event.target.closest("[data-preprocess]")?.dataset.preprocess;
   if (candidate) act(`/jobs/candidates/${encodeURIComponent(candidate)}/preprocess`, { require_dedupe: true });

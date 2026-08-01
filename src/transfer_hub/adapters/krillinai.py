@@ -79,7 +79,7 @@ class KrillinAIAdapter:
                 "--output-subtitle",
                 str(workdir / "dubbing_subtitle.srt"),
             ]
-        elif self._uses_dubbing_v2:
+        elif self.settings.dubbing_protocol == PROTOCOL:
             tts = [
                 "dubbing-v2",
                 "run",
@@ -97,20 +97,9 @@ class KrillinAIAdapter:
                 str(workdir / "dubbing_subtitle.srt"),
             ]
         else:
-            tts = [
-                executable,
-                "tts",
-                "--workdir",
-                str(workdir),
-                "--input-srt",
-                str(workdir / "target_language_srt.srt"),
-                "--line-mode",
-                "target-only",
-                "--video",
-                str(workdir / "origin_video.mp4"),
-                "--voice",
-                self.settings.tts_voice,
-            ]
+            raise ValueError(
+                f"unsupported dubbing protocol: {self.settings.dubbing_protocol}"
+            )
         render = [
             executable,
             "render-horizontal",
@@ -123,7 +112,7 @@ class KrillinAIAdapter:
                 workdir
                 / (
                     "dubbing_subtitle.srt"
-                    if self._uses_dubbing_v2
+                    if self._uses_managed_dubbing
                     else "target_language_srt.srt"
                 )
             ),
@@ -171,7 +160,7 @@ class KrillinAIAdapter:
                 f"KrillinAI CLI not built: {self.settings.krillin_executable}"
             )
         workdir.mkdir(parents=True, exist_ok=True)
-        if self.settings.audio_separator_enabled and not self._uses_dubbing_v2:
+        if self.settings.audio_separator_enabled and not self._uses_managed_dubbing:
             raise ValueError(
                 "audio separation requires MiniMax TTS or audio.cpp TTS mixing"
             )
@@ -213,7 +202,7 @@ class KrillinAIAdapter:
                 continue
             if self.settings.audio_separator_enabled and index == 1:
                 continue
-            if index == tts_index and self._uses_dubbing_v2:
+            if index == tts_index and self._uses_managed_dubbing:
                 try:
                     source_speech = (
                         workdir / "audio_separation" / "speech_removed.wav"
@@ -1174,7 +1163,7 @@ class KrillinAIAdapter:
         ]
 
     @property
-    def _uses_dubbing_v2(self) -> bool:
+    def _uses_managed_dubbing(self) -> bool:
         return self.settings.dubbing_protocol in {
             PROTOCOL,
             VOXCPM_REFERENCE_PROTOCOL,
@@ -1247,6 +1236,21 @@ class KrillinAIAdapter:
     ) -> Path:
         if not self._uses_voxcpm:
             return source_path
+        output = comparison_dir / "english_in_media.en.srt"
+        source_cues = parse_srt(source_path.read_text(encoding="utf-8-sig"))
+        if output.is_file():
+            prepared_cues = parse_srt(output.read_text(encoding="utf-8-sig"))
+            source_prefix = source_cues[: len(prepared_cues)]
+            if prepared_cues and len(source_prefix) == len(prepared_cues) and all(
+                prepared.index == source.index
+                and prepared.start_ms == source.start_ms
+                and prepared.end_ms <= source.end_ms
+                and prepared.text == source.text
+                for prepared, source in zip(
+                    prepared_cues, source_prefix, strict=True
+                )
+            ):
+                return output
         localization_dir = comparison_dir.parent / "localization"
         origin_video = self.ensure_origin_video(
             source_url,
@@ -1255,12 +1259,10 @@ class KrillinAIAdapter:
         duration_ms = self.voxcpm_dubbing.assembler.video_duration_ms(
             origin_video
         )
-        cues = parse_srt(source_path.read_text(encoding="utf-8-sig"))
         in_media = self._trim_cues_to_media_semantic_boundary(
-            cues,
+            source_cues,
             duration_ms,
         )
-        output = comparison_dir / "english_in_media.en.srt"
         output.write_text(
             format_srt(in_media, preserve_indices=True),
             encoding="utf-8",
@@ -1291,9 +1293,11 @@ class KrillinAIAdapter:
     def active_tts_protocol(self) -> str:
         if self._uses_voxcpm:
             return VOXCPM_REFERENCE_PROTOCOL
-        if self._uses_dubbing_v2:
+        if self._uses_managed_dubbing:
             return PROTOCOL
-        return "krillinai-line-mode-v1"
+        raise ValueError(
+            f"unsupported dubbing protocol: {self.settings.dubbing_protocol}"
+        )
 
     @staticmethod
     def _source_subtitle_path(workdir: Path) -> Path:
@@ -1341,6 +1345,7 @@ class KrillinAIAdapter:
             "speaker_cast": "speaker_cast.json",
             "dubbing_script": "dubbing_script.json",
             "chinese_master_script": "chinese_master_script.json",
+            "semantic_speech_plan": "semantic_speech_plan.json",
             "spoken_text_plan": "spoken_text_plan.json",
             "dubbing_validation": "dubbing_validation.json",
             "voxcpm_sentence_plan": "voxcpm_sentence_plan.json",

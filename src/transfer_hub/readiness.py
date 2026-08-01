@@ -9,6 +9,7 @@ from typing import Any
 
 from .config import Settings
 from .dubbing.contracts import PROTOCOL
+from .dubbing.voxcpm import VOXCPM_REFERENCE_PROTOCOL
 from .adapters.audio_separator import AudioSeparatorAdapter
 from .adapters.social_upload import SocialAutoUploadAdapter
 
@@ -55,7 +56,15 @@ class RuntimeReadiness:
             self._tool("yt-dlp", "YouTube fallback download/discovery"),
             self._tool("ffmpeg", "video rendering"),
         ]
-        if self._uses_dubbing_v2:
+        if self._uses_voxcpm:
+            status = audio_tts_status or {}
+            checks.extend(
+                (
+                    self._voxcpm(status.get("voxcpm") or status),
+                    self._dubbing_analysis(status.get("analysis") or {}),
+                )
+            )
+        elif self._uses_dubbing_v2:
             status = audio_tts_status or {}
             checks.extend(
                 (
@@ -65,7 +74,7 @@ class RuntimeReadiness:
                 )
             )
         else:
-            checks.append(self._tool("edge-tts", "Chinese speech synthesis"))
+            checks.append(self._unsupported_dubbing_protocol())
         counts = {
             status: sum(check.status == status for check in checks)
             for status in ("ready", "degraded", "blocked")
@@ -163,7 +172,7 @@ class RuntimeReadiness:
                 "cover_generation",
                 "degraded",
                 "AI cover localization is disabled; only the template renderer is available.",
-                "Enable cover.ai_enabled and configure the Seedream credential for redrawn covers.",
+                "Enable cover.ai_enabled and start the configured local ComfyUI instance.",
                 ("agent_preprocess",),
             )
         if not self.settings.minimax_api_key:
@@ -174,43 +183,28 @@ class RuntimeReadiness:
                 "Configure the MiniMax Token Plan credential.",
                 ("agent_preprocess", "live_publish"),
             )
-        if self.settings.cover_typography_enabled:
-            from .adapters.comfyui_cover import ComfyUICoverClient
+        from .adapters.comfyui_cover import ComfyUICoverClient
 
-            local = ComfyUICoverClient(
-                base_url=self.settings.cover_comfyui_url,
-                timeout_seconds=self.settings.cover_comfyui_timeout_seconds,
-                unet=self.settings.cover_comfyui_unet,
-                clip=self.settings.cover_comfyui_clip,
-                vae=self.settings.cover_comfyui_vae,
-                steps=self.settings.cover_comfyui_steps,
-            ).status()
-            if not local["ready"]:
-                return ReadinessCheck(
-                    "cover_generation",
-                    "blocked",
-                    "Local typography cover mode is enabled but ComfyUI is unavailable.",
-                    f"Start the configured ComfyUI instance at {self.settings.cover_comfyui_url}.",
-                    ("agent_preprocess", "live_publish"),
-                )
-            return ReadinessCheck(
-                "cover_generation",
-                "ready",
-                "MiniMax typography design, local Flux clean plate, and deterministic Chinese rendering are ready.",
-                required_for=("agent_preprocess", "live_publish"),
-            )
-        if not self.settings.cover_seedream_api_key:
+        local = ComfyUICoverClient(
+            base_url=self.settings.cover_comfyui_url,
+            timeout_seconds=self.settings.cover_comfyui_timeout_seconds,
+            unet=self.settings.cover_comfyui_unet,
+            clip=self.settings.cover_comfyui_clip,
+            vae=self.settings.cover_comfyui_vae,
+            steps=self.settings.cover_comfyui_steps,
+        ).status()
+        if not local["ready"]:
             return ReadinessCheck(
                 "cover_generation",
                 "blocked",
-                "AI cover localization is enabled but the Seedream credential is missing.",
-                "Configure ARK_API_KEY for the selected Seedream model.",
+                "AI cover localization requires the configured local ComfyUI instance.",
+                f"Start the configured ComfyUI instance at {self.settings.cover_comfyui_url}.",
                 ("agent_preprocess", "live_publish"),
             )
         return ReadinessCheck(
             "cover_generation",
             "ready",
-            f"AI cover generation is configured with {self.settings.cover_seedream_model}.",
+            "MiniMax typography design, local Flux clean plate, and deterministic Chinese rendering are ready.",
             required_for=("agent_preprocess", "live_publish"),
         )
 
@@ -403,6 +397,29 @@ class RuntimeReadiness:
             ("localize", "live_publish"),
         )
 
+    def _voxcpm(self, status: dict[str, Any]) -> ReadinessCheck:
+        if (
+            status.get("status") == "ok"
+            and status.get("protocol") == VOXCPM_REFERENCE_PROTOCOL
+        ):
+            return ReadinessCheck(
+                "voxcpm",
+                "ready",
+                "Local VoxCPM reference-aligned synthesis is ready.",
+                required_for=("localize", "live_publish"),
+            )
+        detail = str(
+            status.get("error")
+            or "the local VoxCPM service is not reachable"
+        )
+        return ReadinessCheck(
+            "voxcpm",
+            "blocked",
+            f"VoxCPM synthesis is unavailable: {detail}.",
+            f"Start the configured VoxCPM service at {self.settings.voxcpm_base_url}.",
+            ("localize", "live_publish"),
+        )
+
     def _minimax_tts(self, status: dict[str, Any]) -> ReadinessCheck:
         if not self.settings.minimax_api_key:
             return ReadinessCheck(
@@ -431,7 +448,7 @@ class RuntimeReadiness:
         if (
             status.get("status") == "ok"
             and status.get("protocol")
-            == self.settings.dubbing_protocol
+            == PROTOCOL
             and not status.get("missing")
         ):
             return ReadinessCheck(
@@ -457,6 +474,19 @@ class RuntimeReadiness:
     @property
     def _uses_dubbing_v2(self) -> bool:
         return self.settings.dubbing_protocol == PROTOCOL
+
+    @property
+    def _uses_voxcpm(self) -> bool:
+        return self.settings.dubbing_protocol == VOXCPM_REFERENCE_PROTOCOL
+
+    def _unsupported_dubbing_protocol(self) -> ReadinessCheck:
+        return ReadinessCheck(
+            "dubbing_protocol",
+            "blocked",
+            f"Unsupported dubbing protocol: {self.settings.dubbing_protocol}.",
+            "Select the configured VoxCPM or speaker-aware dubbing protocol.",
+            ("localize", "live_publish"),
+        )
 
     def _tool(self, command: str, purpose: str) -> ReadinessCheck:
         path = shutil.which(command)

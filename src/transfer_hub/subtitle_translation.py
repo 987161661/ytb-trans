@@ -7,12 +7,117 @@ from typing import Any, Sequence
 
 
 SEMANTIC_BATCH_SUBTITLE_PROTOCOL = (
-    "semantic-batched-m3-master-script-v7-boundary-adjudication"
+    "semantic-batched-m3-master-script-v8-semantic-sentence-aware"
 )
 MAX_BATCH_CUES = 48
 FALLBACK_MAX_BATCH_CUES = 32
 OVERLAP_CONTEXT_CUES = 3
 MAX_SEMANTIC_SENTENCE_CUES = 12
+PARALLEL_SEMANTIC_PROTOCOL = (
+    "parallel-semantic-m3-v3-32cue-recoverable"
+)
+PARALLEL_SEMANTIC_MAX_BATCH_CUES = 32
+
+
+def build_deterministic_semantic_plan(
+    cues: Sequence[dict[str, Any]],
+    *,
+    summary: str,
+    terminology: Sequence[dict[str, Any]],
+    speaker_tone: str,
+    style_rules: Sequence[str],
+    adjudicated_sentence_starts: set[int] | None = None,
+    max_section_cues: int = MAX_BATCH_CUES,
+) -> dict[str, Any]:
+    """Build bounded semantic ranges from reliable local boundaries.
+
+    Terminal punctuation is deterministic.  A compact planner may add starts
+    where source captions omit punctuation; code still owns complete coverage
+    and the hard sentence/section size limits.
+    """
+
+    ordered = [dict(cue) for cue in cues]
+    if not ordered:
+        raise ValueError("subtitle cues are empty")
+    if not 1 <= max_section_cues <= MAX_BATCH_CUES:
+        raise ValueError(
+            f"max_section_cues must be between 1 and {MAX_BATCH_CUES}"
+        )
+    cue_ids = [int(cue["id"]) for cue in ordered]
+    if cue_ids != sorted(set(cue_ids)):
+        raise ValueError("subtitle cue ids must be unique and ordered")
+    known_ids = set(cue_ids)
+    added_starts = {
+        int(cue_id) for cue_id in (adjudicated_sentence_starts or set())
+    }
+    if not added_starts.issubset(known_ids):
+        raise ValueError("adjudicated sentence start is not a source cue id")
+    added_starts.discard(cue_ids[0])
+
+    terminal = re.compile(r'[.!?。！？]["”’\')\]]*\s*$')
+    sentence_starts = {cue_ids[0], *added_starts}
+    for previous, current in zip(ordered, ordered[1:]):
+        if terminal.search(str(previous.get("text") or "").strip()):
+            sentence_starts.add(int(current["id"]))
+
+    semantic_sentences: list[dict[str, int]] = []
+    start_position = 0
+    for position in range(1, len(ordered)):
+        cue_id = cue_ids[position]
+        if (
+            cue_id in sentence_starts
+            or position - start_position >= MAX_SEMANTIC_SENTENCE_CUES
+        ):
+            semantic_sentences.append(
+                {
+                    "start_id": cue_ids[start_position],
+                    "end_id": cue_ids[position - 1],
+                }
+            )
+            start_position = position
+    semantic_sentences.append(
+        {
+            "start_id": cue_ids[start_position],
+            "end_id": cue_ids[-1],
+        }
+    )
+
+    positions = {cue_id: index for index, cue_id in enumerate(cue_ids)}
+    semantic_sections: list[dict[str, Any]] = []
+    section_start = 0
+    section_end = -1
+    for sentence in semantic_sentences:
+        proposed_end = positions[int(sentence["end_id"])]
+        if proposed_end - section_start + 1 > max_section_cues:
+            semantic_sections.append(
+                {
+                    "start_id": cue_ids[section_start],
+                    "end_id": cue_ids[section_end],
+                    "summary": summary,
+                }
+            )
+            section_start = positions[int(sentence["start_id"])]
+        section_end = proposed_end
+    semantic_sections.append(
+        {
+            "start_id": cue_ids[section_start],
+            "end_id": cue_ids[section_end],
+            "summary": summary,
+        }
+    )
+
+    return validate_global_plan(
+        {
+            "summary": summary,
+            "terminology": [dict(item) for item in terminology],
+            "speaker_tone": speaker_tone,
+            "style_rules": list(style_rules),
+            "semantic_sections": semantic_sections,
+            "semantic_sentences": semantic_sentences,
+        },
+        cue_ids,
+        require_semantic_sentences=True,
+    )
 
 
 def adjacent_translation_overlap_violations(
@@ -37,6 +142,20 @@ def adjacent_translation_overlap_violations(
                 return size
         return 0
 
+    def has_connector_split_repetition(left: Any, right: Any) -> bool:
+        connectors = {"and", "or", "but", "so", "well", "uh", "um"}
+        left_words = re.findall(r"[a-z0-9]+", str(left or "").casefold())
+        right_words = re.findall(r"[a-z0-9]+", str(right or "").casefold())
+        while left_words and left_words[-1] in connectors:
+            left_words.pop()
+        while right_words and right_words[0] in connectors:
+            right_words.pop(0)
+        return bool(
+            left_words
+            and right_words
+            and left_words[-1] == right_words[0]
+        )
+
     if len(source_cues) != len(translations):
         raise ValueError("translation overlap validation requires aligned cues")
     violations = []
@@ -54,7 +173,15 @@ def adjacent_translation_overlap_violations(
             normalized(target_left.get("text")),
             normalized(target_right.get("text")),
         )
-        if target_overlap and not source_overlap:
+        source_repeats_across_connector = has_connector_split_repetition(
+            source_left.get("text"),
+            source_right.get("text"),
+        )
+        if (
+            target_overlap
+            and not source_overlap
+            and not source_repeats_across_connector
+        ):
             violations.append(
                 {
                     "left_id": int(target_left["id"]),
@@ -331,6 +458,52 @@ def is_truncated_translation_response(
             and last_returned_id != expected[-1]
         )
     return False
+
+
+def validate_translation_repairs(
+    repairs: list[dict[str, Any]],
+    expected_ids: Sequence[int],
+    *,
+    max_repair_chars: int = 200,
+) -> list[dict[str, Any]]:
+    """Validate a sparse repair patch returned by a rework generation.
+
+    Rework asks the model to fix only the entries that failed the quality
+    gate, so repairs must be a sparse, unique, non-empty patch over the
+    expected cue ids.
+    """
+
+    if not isinstance(repairs, list):
+        raise ValueError("translation repairs must be an array")
+    expected = {int(cue_id) for cue_id in expected_ids}
+    seen: set[int] = set()
+    normalized: list[dict[str, Any]] = []
+    for item in repairs:
+        if not isinstance(item, dict) or set(item) != {"id", "text"}:
+            raise ValueError(
+                "every translation repair must contain exactly id and text"
+            )
+        repair_id = item["id"]
+        text = item["text"]
+        if (
+            isinstance(repair_id, bool)
+            or not isinstance(repair_id, int)
+            or repair_id not in expected
+        ):
+            raise ValueError(
+                "translation repair id is not an expected cue id"
+            )
+        if repair_id in seen:
+            raise ValueError("translation repair id appears more than once")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("translation repair text must be non-empty")
+        if len(text) > max_repair_chars:
+            raise ValueError(
+                "translation repair text exceeds the size limit"
+            )
+        seen.add(repair_id)
+        normalized.append({"id": repair_id, "text": text.strip()})
+    return normalized
 
 
 def _required_text(value: Any, field: str) -> str:

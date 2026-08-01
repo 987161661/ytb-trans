@@ -9,10 +9,8 @@ from pathlib import Path
 from .config import Settings
 from .credentials import (
     get_minimax_key,
-    get_seedream_key,
     get_youtube_key,
     save_minimax_key,
-    save_seedream_key,
     save_youtube_key,
 )
 from .runtime.credential_guard import (
@@ -92,14 +90,6 @@ def build_credential_guard(settings: Settings) -> CredentialGuard:
                     settings.minimax_region,
                     settings.minimax_credential_product,
                     value.decode("utf-8"),
-                ),
-                required=True,
-            ),
-            CredentialSource(
-                name="seedream-api-key",
-                secret_loader=get_seedream_key,
-                secret_saver=lambda value: save_seedream_key(
-                    value.decode("utf-8")
                 ),
                 required=True,
             ),

@@ -2,6 +2,7 @@ import json
 from types import SimpleNamespace
 
 from transfer_hub.discovery import YouTubeDiscovery
+from transfer_hub.models import Candidate, LicenseStatus
 
 
 def test_creator_search_includes_channel_subscriber_statistics():
@@ -54,6 +55,56 @@ def test_topic_discovery_falls_back_to_ytdlp_when_api_is_unreachable():
     discovery._discover_topic_with_ytdlp = lambda topic: [topic]
 
     assert discovery.discover_topic("physics explainer") == ["physics explainer"]
+
+
+def test_related_topic_discovery_is_seeded_unique_and_excludes_followed_channels():
+    discovery = YouTubeDiscovery("", "US", "zh-Hans")
+
+    def topic_candidates(topic):
+        return [
+            Candidate(
+                id=f"candidate-{topic}-{index}",
+                source_id=f"{topic}-{index}",
+                source_url=f"https://youtube.test/watch?v={topic}-{index}",
+                creator_id=f"UC-{topic}-{index}",
+                creator_name=f"{topic} creator {index}",
+                title=f"{topic} video {index}",
+                topic=topic,
+                published_at="2026-07-01T00:00:00+00:00",
+                license_status=LicenseStatus.UNKNOWN,
+                metadata={"channel_id": f"UC-{topic}-{index}"},
+            )
+            for index in range(12)
+        ]
+
+    discovery.discover_topic = topic_candidates
+
+    first = discovery.discover_related_topics(
+        ["physics", "AI"],
+        limit=10,
+        seed="same-seed",
+        excluded_source_ids={"physics-0"},
+        excluded_channel_ids={"UC-AI-0"},
+    )
+    second = discovery.discover_related_topics(
+        ["physics", "AI"],
+        limit=10,
+        seed="same-seed",
+        excluded_source_ids={"physics-0"},
+        excluded_channel_ids={"UC-AI-0"},
+    )
+
+    assert [item.source_id for item in first] == [
+        item.source_id for item in second
+    ]
+    assert len({item.source_id for item in first}) == 10
+    assert {item.topic for item in first}.issubset({"physics", "AI"})
+    assert "physics-0" not in {item.source_id for item in first}
+    assert "UC-AI-0" not in {item.creator_id for item in first}
+    assert all(
+        item.metadata["selection_origin"] == "youtube_related_topic"
+        for item in first
+    )
 
 
 def test_creator_discovery_falls_back_to_ytdlp_when_api_is_unreachable():

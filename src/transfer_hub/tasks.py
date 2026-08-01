@@ -8,8 +8,6 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
 
-from .radar import HotTopicRadar
-from .service import TransferService
 from .storage import Store
 
 
@@ -43,37 +41,17 @@ class TaskQueue:
 
 
 class TaskExecutor:
+    """Dispatch durable jobs through an injected handler catalog."""
+
     def __init__(
         self,
-        service: TransferService,
-        radar: HotTopicRadar,
-        handlers: Mapping[
-            str, Callable[[dict[str, Any]], dict[str, Any]]
-        ] | None = None,
-    ):
-        self.service = service
-        self.radar = radar
-        self._handlers: dict[
-            str, Callable[[dict[str, Any]], dict[str, Any]]
-        ] = {
-            "radar.scan": self._radar_scan,
-            "discovery.followed": self._discover_followed,
-            "discovery.topic": self._discover_topic,
-            "youtube.radar": self._youtube_radar,
-            "dedupe.all": self._dedupe_all,
-            "selection.batch": self._selection_batch,
-            "candidate.preprocess": self._candidate_preprocess,
-            "candidate.localize": self._candidate_localize,
-            "production.campaign": self._production_campaign,
-            "candidate.production": self._candidate_production,
-            "candidate.subtitle_compare": self._subtitle_compare,
-            "candidate.audio_separate": self._audio_separate,
-            "monitor.once": self._monitor_once,
-        }
-        for kind, handler in (handlers or {}).items():
-            if kind in self._handlers:
-                raise ValueError(f"job handler already registered: {kind}")
-            self._handlers[kind] = handler
+        handlers: Mapping[str, Callable[[dict[str, Any]], dict[str, Any]]],
+    ) -> None:
+        self._handlers = dict(handlers)
+        if any(not kind.strip() for kind in self._handlers):
+            raise ValueError("job kind must not be empty")
+        if any(not callable(handler) for handler in self._handlers.values()):
+            raise TypeError("every job handler must be callable")
 
     @property
     def registered_kinds(self) -> tuple[str, ...]:
@@ -85,122 +63,6 @@ class TaskExecutor:
         if handler is None:
             raise ValueError(f"unsupported job kind: {kind}")
         return handler(job)
-
-    def _radar_scan(self, job: dict[str, Any]) -> dict[str, Any]:
-        payload = job["payload"]
-        return self.radar.scan(
-            list(payload.get("topics") or []), int(payload.get("limit") or 100)
-        )
-
-    def _discover_followed(self, _job: dict[str, Any]) -> dict[str, Any]:
-        return self.service.discover_followed()
-
-    def _discover_topic(self, job: dict[str, Any]) -> dict[str, Any]:
-        return self.service.discover_topic(str(job["payload"]["topic"]))
-
-    def _youtube_radar(self, job: dict[str, Any]) -> dict[str, Any]:
-        payload = job["payload"]
-        return self.service.youtube_video_radar(
-            list(payload.get("categories") or []),
-            include_followed=bool(payload.get("include_followed", True)),
-            dedupe=bool(payload.get("dedupe", True)),
-        )
-
-    def _dedupe_all(self, _job: dict[str, Any]) -> dict[str, Any]:
-        return self.service.dedupe_all()
-
-    def _selection_batch(self, job: dict[str, Any]) -> dict[str, Any]:
-        payload = job["payload"]
-        return self.service.create_topic_selection_batch(
-            seed=str(payload.get("seed") or "") or None
-        )
-
-    def _candidate_preprocess(self, job: dict[str, Any]) -> dict[str, Any]:
-        payload = job["payload"]
-        return self.service.agent_preprocess(
-            str(payload["candidate_id"]),
-            require_dedupe=bool(payload.get("require_dedupe", True)),
-        )
-
-    def _candidate_localize(self, job: dict[str, Any]) -> dict[str, Any]:
-        payload = job["payload"]
-        engine_id = str(payload.get("engine_id") or "").strip()
-        if bool(payload.get("execute", True)):
-            return self.service.localize_with_engine(
-                str(payload["candidate_id"]),
-                engine_id=engine_id or None,
-                profile=str(payload.get("profile") or "").strip() or None,
-                job_id=str(job["id"]),
-            )
-        return self.service.localize(
-            str(payload["candidate_id"]),
-            dry_run=not bool(payload.get("execute", True)),
-        )
-
-    def _production_campaign(self, job: dict[str, Any]) -> dict[str, Any]:
-        payload = job["payload"]
-        campaign_id = str(payload["campaign_id"])
-
-        def record_campaign_stage(
-            stage: str, status: str, stage_payload: dict[str, Any]
-        ) -> None:
-            safe_payload = {"campaign_id": campaign_id}
-            for key in ("round", "candidate_id", "source_id"):
-                if key in stage_payload:
-                    safe_payload[key] = stage_payload[key]
-            error = stage_payload.get("error")
-            if error:
-                safe_payload["error"] = str(error)[-3000:]
-            self.service.store.add_job_stage_event(
-                job["id"], stage, status, safe_payload
-            )
-
-        return self.service.run_production_campaign(
-            campaign_id,
-            target_count=int(payload.get("target_count") or 10),
-            stage_callback=record_campaign_stage,
-        )
-
-    def _candidate_production(self, job: dict[str, Any]) -> dict[str, Any]:
-        payload = job["payload"]
-        candidate_id = str(payload["candidate_id"])
-
-        def record_stage(
-            stage: str, status: str, stage_payload: dict[str, Any]
-        ) -> None:
-            safe_payload = {"candidate_id": candidate_id}
-            error = stage_payload.get("error")
-            if error:
-                safe_payload["error"] = str(error)[-3000:]
-            self.service.store.add_job_stage_event(
-                job["id"], stage, status, safe_payload
-            )
-
-        result = self.service.run_production(
-            candidate_id,
-            execute_publish=payload.get("execute_publish"),
-            stage_callback=record_stage,
-        )
-        if result.get("published"):
-            TaskQueue(self.service.store).enqueue(
-                "discovery.followed",
-                {"after_candidate_id": candidate_id},
-                idempotency_key=f"post-publish-discovery:v1:{candidate_id}",
-                priority=15,
-                max_attempts=3,
-            )
-        return result
-
-    def _subtitle_compare(self, job: dict[str, Any]) -> dict[str, Any]:
-        return self.service.translate_subtitles_once(
-            str(job["payload"]["candidate_id"])
-        )
-
-    def _audio_separate(self, job: dict[str, Any]) -> dict[str, Any]:
-        return self.service.separate_audio(str(job["payload"]["candidate_id"]))
-
-    def _monitor_once(self, _job: dict[str, Any]) -> dict[str, Any]:
-        return self.service.monitor_once()
 
 
 class Worker:

@@ -16,6 +16,16 @@ CoverProducer / VideoLocalizationEngine
 Publisher / MetricsCollector / PerformanceModel
 ```
 
+Worker 只依赖 `TaskExecutor` 的任务处理器映射；`TaskExecutor` 不再持有
+`TransferService`、TrendRadar 或任何模型客户端。`TransferTaskCatalog` 在组合根中把
+持久化任务类型装配为插件调用或应用用例：可替换的叶子能力必须从
+`PluginRegistry` 解析，多阶段编排继续由应用用例负责，不能把编排伪装成浅插件。
+
+当前正式能力包括内容源、去重、内容智能、封面、字幕翻译、音轨分离、端到端本地化、
+发布、指标采集和表现模型。组合根允许以相同 `plugin_id` 注入替代 Adapter；替换后
+Worker、队列和任务代码无需修改。昂贵的预加工与本地化运行会把所选插件 ID、版本、
+策略参数和配置指纹纳入输入哈希或冻结配置，替换 Adapter 不会错误复用旧产物。
+
 插件描述符固定 `plugin_id`、版本、能力、配置 Schema、产物 Schema 和健康检查。注册表使用白名单；本地化任务开始后冻结引擎 ID、引擎版本、profile、配置指纹和质量门禁版本，运行中不允许切换引擎。
 
 ## 端到端本地化引擎
@@ -28,6 +38,18 @@ Publisher / MetricsCollector / PerformanceModel
 - 引擎失败不会静默切换到另一个引擎。
 
 统一必选产物为 `final_video`、`target_subtitle` 和 `engine_receipt`。通用质量门禁检查文件、哈希、音视频流、字幕结构、时长和回执；引擎检查器再验证 Native Dubbing V2 或 YouDub 专属证据。质量检查器只能接受或拒绝产物。
+
+## 字幕翻译模块
+
+字幕翻译具有独立的 `SubtitleTranslationEngine` Interface 和两个 Adapter：
+
+- `WholeTranscriptTranslationEngine`：完整语义翻译；失败后由应用用例进入可恢复语义批次；
+- `TokenSegmentParallelTranslationEngine`：全文决定语义边界，按目标 token 预算分段并并行翻译。
+
+两者返回统一的引擎 ID、版本、译文、分段和可测量调用次数。下载字幕、缓存、SRT
+渲染、产物晋升和运行回执仍由候选级字幕翻译插件负责。生产策略由
+`[subtitle_translation].strategy` 选择；策略、token 预算和并发数进入输入哈希，切换
+配置不会错误复用旧缓存。
 
 ## 数据、任务与恢复
 

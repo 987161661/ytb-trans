@@ -6,7 +6,7 @@ from typing import Any
 
 
 OBJECTIVE_ALGORITHM_VERSION = "selection-objective-v2"
-SUBJECTIVE_AGENT_VERSION = "pi-minimax-topic-editor-v2"
+SUBJECTIVE_AGENT_VERSION = "pi-minimax-topic-editor-v3"
 SCORING_VERSION = f"{OBJECTIVE_ALGORITHM_VERSION}+{SUBJECTIVE_AGENT_VERSION}"
 TIMELINESS_POLICY_VERSION = "content-lifecycle-v1"
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import re
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -15,6 +16,81 @@ SPOKEN_TEXT_PROTOCOL = "minimax-pronunciation-plan-v12-master-only"
 MASTER_SCRIPT_SPOKEN_TEXT_PROTOCOL = "master-script-spoken-text-v1"
 SPOKEN_TEXT_BATCH_SIZE = 32
 SPOKEN_TEXT_CONTEXT_SIZE = 2
+
+_CN_DIGITS = {
+    "零": 0,
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+}
+_CN_DIGIT_CHARS = "零一二三四五六七八九"
+# Matches the *cardinal* (place-value) reading of a four-digit year, e.g.
+# 一千九百三十九年 / 一千九百零九年 / 一千九百年 / 二千零一年.
+_CARDINAL_YEAR_RE = re.compile(
+    r"([零一二三四五六七八九])千"
+    r"(?:([零一二三四五六七八九])百)?"
+    r"(?:([零一二三四五六七八九])十)?"
+    r"([零一二三四五六七八九]{0,2})年"
+)
+_DIGIT_YEAR_RE = re.compile(r"(\d{4})年")
+
+
+def _parse_cardinal_year(groups: tuple[str, ...]) -> int | None:
+    """Convert regex groups of a cardinal year reading into a 4-digit int."""
+
+    thousand, hundred, tens, tail = groups
+    if not thousand:
+        return None
+    total = _CN_DIGITS[thousand] * 1000
+    if hundred:
+        total += _CN_DIGITS[hundred] * 100
+    if tens:
+        total += _CN_DIGITS[tens] * 10
+    if tail:
+        if len(tail) == 2 and tail[0] == "零":
+            total += _CN_DIGITS[tail[1]]
+        elif len(tail) == 1:
+            total += _CN_DIGITS[tail]
+        else:
+            return None
+    if not 1000 <= total <= 9999:
+        return None
+    return total
+
+
+def _digit_year_read(year: int) -> str:
+    return "".join(_CN_DIGIT_CHARS[int(digit)] for digit in str(year))
+
+
+def _normalize_year_readings(spoken_text: str) -> str:
+    """Force four-digit years into digit-by-digit readings (一九三九年).
+
+    The pronunciation planner is allowed to convert written numbers into a
+    natural reading, which is exactly what produced 一千九百三十九年.  For
+    years the natural Mandarin convention is digit-by-digit, so any cardinal
+    form (or an unconverted bare ``1939``) is deterministically rewritten here
+    as a fallback on top of the prompt rule.
+    """
+
+    def _replace_cardinal(match: re.Match[str]) -> str:
+        year = _parse_cardinal_year(match.groups())
+        if year is None:
+            return match.group(0)
+        return f"{_digit_year_read(year)}年"
+
+    spoken_text = _CARDINAL_YEAR_RE.sub(_replace_cardinal, spoken_text)
+    spoken_text = _DIGIT_YEAR_RE.sub(
+        lambda match: f"{_digit_year_read(int(match.group(1)))}年",
+        spoken_text,
+    )
+    return spoken_text
 
 
 class SpokenTextPlanner(Protocol):
@@ -389,6 +465,7 @@ class MiniMaxSpokenTextPlanner:
                         "逐项返回，id、顺序和数量必须与输入完全一致",
                         "只处理朗读层，屏幕字幕保持原样",
                         "把书面符号、公式、数字、缩写或易误读写法转换成自然读法",
+                        "4 位年份按逐位读法（1939年 → 一九三九年），不得使用千位数值读法（一千九百三十九年）",
                         "括号内文字不进入发音表达，但括号外内容必须完整保留",
                         "数字的值、正负号、单位、变量、上下标、公式结构和运算关系必须严格等价",
                         "否定、时态、因果、比较、转折、专名和全部事实必须严格等价",
@@ -542,7 +619,9 @@ class MiniMaxSpokenTextPlanner:
         by_id = {item["id"]: item["spoken_text"] for item in readings}
         utterances = []
         for item in script.utterances:
-            spoken_text = by_id[item.utterance_id]
+            spoken_text = _normalize_year_readings(
+                by_id[item.utterance_id]
+            )
             utterances.append(
                 replace(
                     item,

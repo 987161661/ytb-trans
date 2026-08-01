@@ -56,7 +56,7 @@ def test_service_dispatches_native_engine_through_recoverable_application(
     service.store.upsert_candidate(_candidate())
     calls = 0
 
-    def fake_legacy_localize(
+    def fake_native_localize(
         candidate_id: str,
         dry_run: bool = True,
         *,
@@ -103,7 +103,7 @@ def test_service_dispatches_native_engine_through_recoverable_application(
                 evidence={"duration_seconds": 1.0},
             )
 
-    monkeypatch.setattr(service, "localize", fake_legacy_localize)
+    monkeypatch.setattr(service, "localize", fake_native_localize)
     monkeypatch.setattr(
         "transfer_hub.service.LocalizationQualityGate", PassingGate
     )

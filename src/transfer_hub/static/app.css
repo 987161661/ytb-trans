@@ -204,29 +204,50 @@ input { min-width: 300px; padding: 10px 12px; border-radius: 8px; border: 1px so
 .readiness-card.blocked .readiness-state, .readiness-card.error .readiness-state { color: var(--red); }
 .provider-banner { padding: 12px 15px; margin-bottom: 14px; background: var(--panel); border-left: 3px solid var(--amber); color: var(--muted); font-size: 12px; }
 .provider-banner.connected { border-color: var(--cyan); }
-.radar-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
-.radar-card { min-height: 170px; padding: 18px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; display: flex; flex-direction: column; }
-.radar-card:hover { border-color: #38616a; }
-.radar-card .rank { color: var(--cyan); font: 11px Consolas, monospace; }
-.radar-card h3 { margin: 14px 0; font-size: 16px; line-height: 1.5; }
-.radar-card footer { margin-top: auto; display: flex; justify-content: space-between; align-items: center; color: var(--muted); font-size: 11px; }
+.radar-grid {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-auto-rows: max-content; gap: 16px;
+}
+.radar-card {
+  min-width: 0; min-height: 0; padding: 0; overflow: hidden;
+  background: #0a171c; border: 1px solid var(--line); border-radius: 12px;
+  display: flex; flex-direction: column; box-shadow: 0 12px 34px #0002;
+  transition: border-color .18s ease, transform .18s ease, box-shadow .18s ease;
+}
+.radar-card:hover { border-color: #3c6f75; transform: translateY(-2px); box-shadow: 0 18px 44px #0005; }
+.radar-card .rank { color: var(--cyan); font: 700 10px Consolas, monospace; letter-spacing: .08em; text-transform: uppercase; }
+.radar-card h3 {
+  min-height: 2.8em; margin: 10px 0 12px; overflow: hidden;
+  font: 650 16px/1.4 Bahnschrift, "Microsoft YaHei UI";
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+}
 .radar-card a { color: var(--cyan); text-decoration: none; }
 .radar-form { align-items: flex-end; flex-wrap: wrap; }
 .radar-switches { display: flex; gap: 14px; align-items: center; color: var(--muted); font-size: 11px; }
 .radar-switches label { display: flex; gap: 7px; align-items: center; }
 .radar-switches input { min-width: auto; accent-color: var(--cyan); }
 .video-card { padding: 0; overflow: hidden; }
-.video-thumb { display: block; aspect-ratio: 16 / 9; overflow: hidden; background: #050c0f; }
+.video-thumb {
+  position: relative; display: block; flex: 0 0 auto; width: 100%; aspect-ratio: 16 / 9;
+  overflow: hidden; background: linear-gradient(135deg, #0d272d, #071014 70%);
+}
 .video-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform .25s ease; }
-.video-card:hover .video-thumb img { transform: scale(1.025); }
-.video-card-body { display: flex; flex: 1; flex-direction: column; padding: 16px; }
-.video-card-body h3 { margin: 10px 0; }
-.video-signals { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+.video-card:hover .video-thumb img { transform: scale(1.035); }
+.video-thumb-missing { display: grid; place-items: center; color: var(--dim); font: 10px Consolas, monospace; }
+.video-card-body { display: flex; flex: 1; min-height: 0; flex-direction: column; padding: 14px; }
+.radar-card-kicker, .radar-card-meta { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.radar-card-kicker > span:last-child, .radar-card-meta { color: var(--muted); font: 10px Consolas, monospace; }
+.video-signals { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 13px; }
 .video-signals span { padding: 4px 7px; border: 1px solid var(--line); border-radius: 5px; color: var(--muted); font: 9px Consolas, monospace; }
 .video-signals .dedupe-clear { color: var(--cyan); border-color: #235c59; }
 .video-signals .dedupe-duplicate { color: var(--red); border-color: #68353a; }
 .video-signals .dedupe-review { color: var(--amber); border-color: #66512d; }
 .video-signals .dedupe-localization_opportunity { color: var(--blue); border-color: #345a80; }
+.radar-card-meta { margin-top: auto; padding-top: 2px; }
+.radar-card-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 13px; }
+.radar-card-actions .button { width: 100%; min-width: 0; padding-inline: 8px; white-space: nowrap; }
+.radar-card-actions .radar-queue { border-color: #31545d; background: #10242a; }
+.radar-card-actions .radar-follow { border-color: #34756e; color: #071412; background: var(--cyan); font-weight: 700; }
 .auth-layout { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(300px, .7fr); gap: 14px; }
 .auth-card, .qr-card { min-height: 210px; padding: 24px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); }
 .auth-card { display: flex; justify-content: space-between; align-items: center; gap: 20px; }

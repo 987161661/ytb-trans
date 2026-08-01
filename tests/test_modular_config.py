@@ -2,10 +2,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from transfer_hub.config import load_settings
 
 
-def test_modular_localization_defaults_preserve_legacy_native_engine(
+def test_modular_localization_defaults_select_native_engine(
     tmp_path: Path,
 ) -> None:
     config = tmp_path / "config.toml"
@@ -61,3 +63,15 @@ seed = "stable"
     assert settings.acceptance_per_engine == 3
     assert settings.acceptance_max_duration_seconds == 240
     assert settings.acceptance_seed == "stable"
+
+
+def test_config_rejects_unknown_dubbing_protocol(tmp_path: Path) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text(
+        "[app]\ndatabase='hub.sqlite'\n"
+        "[dubbing_v2]\nprotocol='retired-provider-v1'\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="dubbing_v2.protocol"):
+        load_settings(config)

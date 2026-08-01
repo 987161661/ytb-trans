@@ -33,6 +33,11 @@ from transfer_hub.dubbing.subtitles import (
     is_non_speech_caption,
 )
 from transfer_hub.dubbing.contracts import DubbingUtterance
+from transfer_hub.dubbing.contracts import SpeechValidation
+from transfer_hub.dubbing.voxcpm import (
+    ReferenceSentence,
+    continuation_gap_limits_from_validations,
+)
 
 
 @pytest.mark.parametrize(
@@ -81,6 +86,36 @@ def _wav_bytes(seconds: float = 0.1) -> bytes:
     return target.getvalue()
 
 
+def test_continuation_gap_budget_accounts_for_slowest_scheduler_tempo() -> None:
+    sentences = [
+        ReferenceSentence("s1", "m1", False, (1,), 0, 1000, "a", "a", "a"),
+        ReferenceSentence("s2", "m1", True, (2,), 2000, 3000, "b", "b", "b"),
+    ]
+    validations = [
+        SpeechValidation(True, "a", "a", 0.0, (), (), True, 200, (), ()),
+        SpeechValidation(
+            True,
+            "b",
+            "b",
+            0.0,
+            (),
+            (),
+            True,
+            80,
+            (),
+            ({"start_ms": 100},),
+        ),
+    ]
+
+    limits = continuation_gap_limits_from_validations(
+        sentences,
+        validations,
+        minimum_tempo=0.97,
+    )
+
+    assert limits == [0, 1191]
+
+
 def _settings(tmp_path: Path) -> Settings:
     return Settings(
         root=tmp_path,
@@ -89,7 +124,6 @@ def _settings(tmp_path: Path) -> Settings:
         model_path=tmp_path / "model.json",
         minimax_api_key="secret",
         minimax_enabled=True,
-        tts_provider="minimax-tts",
     )
 
 
@@ -117,7 +151,7 @@ utterance_max_chars = 999
 
     assert settings.dubbing_max_drift_seconds == 3.0
     assert settings.dubbing_quality_gate_version == (
-        "speech-integrity-gate-v2.3"
+        "speech-integrity-gate-v3.0"
     )
     assert settings.dubbing_post_tempo_min == 0.97
     assert settings.dubbing_post_tempo_max == 1.5
@@ -232,12 +266,12 @@ def test_script_reconciles_rolling_cue_overlap_before_speaker_assignment() -> No
     assert script.cue_reconciliations[0].ownership_end_ms == 2_000
     assert script.cue_reconciliations[0].mode == "rolling_overlap_trim"
     assert script.to_dict()["semantic_segmentation_version"] == (
-        "semantic-segmentation-v8"
+        "semantic-segmentation-v9-model-boundaries"
     )
     restored = DubbingScript.from_dict(script.to_dict())
     assert restored.cue_reconciliations == script.cue_reconciliations
     assert restored.semantic_segmentation_version == (
-        "semantic-segmentation-v8"
+        "semantic-segmentation-v9-model-boundaries"
     )
 
 
@@ -1420,6 +1454,50 @@ def test_scheduler_uses_only_small_allowed_tempo_before_speaker_boundary() -> No
     assert 1.0 < scheduled[0].tempo <= 1.03
     assert scheduled[0].end_ms <= 2000
     assert scheduled[1].tempo == 1.0
+
+
+def test_scheduler_slowdown_never_rounds_below_minimum_tempo() -> None:
+    first = DubbingUtterance(
+        utterance_id="sentence-1",
+        cue_ids=(1,),
+        speaker_id="speaker-a",
+        role="host",
+        spoken_text="first",
+        subtitle_text="first",
+        original_start_ms=0,
+        original_end_ms=500,
+        elastic_start_ms=0,
+        elastic_end_ms=3500,
+        emotion="neutral",
+        speech_rate=1.0,
+        energy=0.5,
+        relative_pitch=0.0,
+        pause_ms=0,
+        cloud_voice_id="voice-a",
+        local_voice_ref="a.wav",
+    )
+    second = replace(
+        first,
+        utterance_id="sentence-2",
+        cue_ids=(2,),
+        original_start_ms=1000,
+        original_end_ms=2500,
+        elastic_start_ms=1000,
+        elastic_end_ms=5500,
+        continues_previous=True,
+    )
+
+    scheduled = DubbingScheduler(
+        tempo_min=0.97,
+        tempo_max=1.5,
+        max_continuation_gap_ms=350,
+    ).schedule(
+        [first, second],
+        [500, 1000],
+        video_duration_ms=6000,
+    )
+
+    assert scheduled[1].tempo >= 0.97
 
 
 def test_scheduler_does_not_extend_overlap_beyond_source_overlap() -> None:

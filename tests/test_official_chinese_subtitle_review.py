@@ -465,7 +465,7 @@ def test_native_frozen_configuration_and_input_hash_include_subtitle_policy(
     )
     assert (
         frozen["semantic_segmentation_version"]
-        == "semantic-segmentation-v8"
+        == "semantic-segmentation-v9-model-boundaries"
     )
 
     service.localize("candidate-official-zh", dry_run=True)

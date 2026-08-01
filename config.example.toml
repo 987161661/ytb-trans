@@ -9,13 +9,12 @@ prediction_min_samples = 20
 prediction_success_smape = 0.30
 
 [network]
-# Optional local HTTPS proxy used by thumbnail download and Seedream generation.
+# Optional local HTTPS proxy used by remote API calls and thumbnail download.
 https_proxy = ""
 
 [cover_typography]
-# 可选的混合封面链路：MiniMax 负责视觉分析、三案设计和自主选案；
+# AI 封面的唯一生产链路：MiniMax 负责视觉分析、三案设计和自主选案；
 # 本机 ComfyUI/Flux 只清除原文；Pillow 使用系统中文字体精确渲染所选方案。
-enabled = false
 comfyui_url = "http://127.0.0.1:8188"
 timeout_seconds = 1200
 unet = "flux-2-klein-base-4b.safetensors"
@@ -37,9 +36,13 @@ lookback_days = 30
 per_source_limit = 5
 
 [selection]
-# 每轮固定随机抽取 10 个关注 UP，每个 UP 随机 2 条，组成 20 条选题批次。
+# 每轮先随机抽取 10 个关注 UP，每个 UP 随机 2 条；再从这些视频的
+# 同主题 YouTube 搜索池中随机抽取 10 条新视频，组成 30 条统一评分批次。
 creator_sample_size = 10
 videos_per_creator = 2
+related_video_count = 10
+# 为控制 YouTube API/yt-dlp 成本，每轮最多从 4 个本轮主题建立拓展池。
+related_topic_query_limit = 4
 # 使用独立的 Pi Agent + MiniMax Token Plan 选题编辑智能体。
 pi_enabled = true
 node_command = "node"
@@ -70,17 +73,26 @@ api_key_env = "MINIMAX_API_KEY"
 model = "MiniMax-M3"
 timeout_seconds = 60
 max_transient_attempts = 6
+
 # 封面视觉分析使用 MiniMax Token Plan 官方 understand_image MCP。
 vision_command = "uvx"
 vision_package = "minimax-coding-plan-mcp"
 vision_timeout_seconds = 120
+
+[subtitle_translation]
+# parallel-semantic uses one sampled high-speed editorial plan and translates
+# at most 32 cues per MiniMax-M3 batch with four-way recoverable parallelism.
+# recoverable-semantic keeps the legacy sequential workflow; the faster
+# token-segment-parallel experiment is retained for comparison only.
+strategy = "parallel-semantic"
+batch_tokens = 8000
+max_parallel = 4
 
 [krillinai]
 repo_dir = "components/KrillinAI"
 executable = "components/KrillinAI/build/krillinai-cli.exe"
 origin_language = "en"
 target_language = "zh_cn"
-tts_provider = "minimax-tts"
 tts_voice = "male-qn-qingse"
 
 [minimax_tts]
@@ -144,6 +156,12 @@ startup_timeout_seconds = 120
 request_timeout_seconds = 600
 min_reference_ms = 1200
 min_reference_rms = 100.0
+# 同一句相邻语义单元允许的最大停顿；超过时调度器会把后一段前移。
+max_continuation_gap_ms = 1200
+# 参考音频 RMS 低于该值的切片视为低质量，会改用同一说话人的高质量采样。
+reference_rms_threshold = 2500.0
+# 使用音频分析服务的说话人识别结果做参考替换（失败时自动回退旧行为）。
+speaker_reference_fallback = true
 cfg_value = 2.0
 inference_timesteps = 10
 
@@ -179,19 +197,7 @@ width = 1920
 height = 1080
 brand = "知识译站"
 accent = "#00A1D6"
-# Seedream 5.0 Pro 只从环境变量读取密钥，不要把真实 Key 写进本文件。
 ai_enabled = false
-api_key_env = "ARK_API_KEY"
-# 中国火山方舟：cn-beijing + doubao-*；BytePlus 国际区：
-# ap-southeast-1/eu-west-1 + dola-*。
-region = "cn-beijing"
-model = "doubao-seedream-5-0-pro-260628"
-# Lite 建议使用 "2K"；Pro 也支持 "1K"/"2K"。
-request_size = "2K"
-timeout_seconds = 180
-watermark = false
-# 留空时 Seedream 直连；如需代理，请在这里单独配置。
-https_proxy = ""
 
 [localization]
 # 新任务默认使用的端到端本地化引擎。活动任务会冻结引擎、版本和配置指纹。

@@ -20,7 +20,9 @@ class CoverReferenceTransientError(RuntimeError):
 
 def build_description(candidate: dict[str, Any], short_intro: str | None = None) -> str:
     creator = candidate["creator_name"]
-    intro = short_intro or f"本期内容围绕“{candidate['title']}”展开，中文本地化制作便于交流学习。"
+    intelligence = (candidate.get("metadata") or {}).get("intelligence") or {}
+    localized_title = str(intelligence.get("chinese_title") or candidate["title"])
+    intro = short_intro or f"本期内容围绕“{localized_title}”展开，中文本地化制作便于交流学习。"
     return (
         "本视频为授权内容的中文本地化制作，包含中文配音、字幕、"
         "标题与封面重制。\n"
@@ -119,9 +121,9 @@ class CoverRenderer:
             with Image.open(path) as image:
                 width, height = image.size
         except Exception as exc:
-            raise RuntimeError(f"Seedream output is not a valid image: {exc}") from exc
+            raise RuntimeError(f"generated cover is not a valid image: {exc}") from exc
         if width < 1280 or height < 720:
-            raise RuntimeError(f"Seedream output is too small: {width}x{height}")
+            raise RuntimeError(f"generated cover is too small: {width}x{height}")
         return {"width": width, "height": height}
 
     @staticmethod

@@ -11,7 +11,6 @@ from pathlib import Path
 
 SERVICE = "youtube-bilibili-transfer-hub"
 YOUTUBE_CREDENTIAL = "youtube:data-api"
-SEEDREAM_CREDENTIAL = "seedream:byteplus:ark"
 _CREDENTIAL_FILE = (
     Path(__file__).resolve().parents[2] / "data" / "credentials.dpapi.json"
 )
@@ -298,33 +297,5 @@ def save_youtube_key(secret: str | None = None) -> dict[str, str | bool]:
 
 def delete_youtube_key() -> dict[str, str | bool]:
     if not _delete_password(YOUTUBE_CREDENTIAL):
-        return {"deleted": False, "reason": "credential not found"}
-    return {"deleted": True}
-
-
-def get_seedream_key() -> str:
-    return _get_password(SEEDREAM_CREDENTIAL)
-
-
-def save_seedream_key(secret: str | None = None) -> dict[str, str | bool]:
-    value = (
-        secret
-        if secret is not None
-        else getpass.getpass(
-            "Seedream/BytePlus ARK API Key（输入不会显示）: "
-        )
-    ).strip()
-    if not value:
-        raise ValueError("empty key was not saved")
-    storage = _set_password(SEEDREAM_CREDENTIAL, value)
-    return {
-        "saved": True,
-        "key_hint": f"••••{value[-4:]}",
-        "storage": storage,
-    }
-
-
-def delete_seedream_key() -> dict[str, str | bool]:
-    if not _delete_password(SEEDREAM_CREDENTIAL):
         return {"deleted": False, "reason": "credential not found"}
     return {"deleted": True}

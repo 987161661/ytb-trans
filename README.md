@@ -5,16 +5,16 @@
 
 可视化管理后台、TrendRadar 热点适配、智能预加工 Agent 和租约任务队列见
 [`docs/PRODUCTION_ARCHITECTURE.md`](docs/PRODUCTION_ARCHITECTURE.md)。
-10×2 随机选题批次、Pi/MiniMax 选题编辑智能体、评分缓存和反馈权重见
+20 条关注来源 + 10 条同主题拓展的随机选题批次、Pi/MiniMax 选题编辑智能体、评分缓存和反馈权重见
 [`docs/TOPIC_SELECTION.md`](docs/TOPIC_SELECTION.md)。
 
 面向**自有、明确授权或许可证允许转载演绎**内容的自动化工作台。系统把
 KrillinAI 和 social-auto-upload 当作可替换组件，提供候选发现、12 小时表现预测、
 中文本地化、封面/简介预加工、人工审批、B 站发布和结果反馈闭环。
 
-> 默认只生成执行计划，不会发布。真实发布必须同时满足：合法授权状态、
-> `authorization_ref` 非空、人工批准、`app.publish_enabled=true` 和命令行
-> `--execute`。
+> 新安装默认关闭发布。启用完整生产任务后，系统可以自动发布，但每条视频仍必须同时
+> 满足：合法授权状态、`authorization_ref` 非空、人工批准、当前质量门禁通过和
+> `app.publish_enabled=true`。
 
 ## 当前纵向切片
 
@@ -25,7 +25,7 @@ KrillinAI 和 social-auto-upload 当作可替换组件，提供候选发现、12
           ↓
 12 小时播放/点赞/评论预测（样本不足时明确使用 baseline）
           ↓
-获取原封面 → MiniMax 视觉本地化提示词 → Seedream 整图中文化
+获取原封面 → MiniMax 视觉分析/选案 → 本机 ComfyUI 清底 → 本地中文字体渲染
           ↓
 原作声明/内容简介
           ↓
@@ -45,7 +45,7 @@ B 站投稿由本机 `biliup` 运行时执行。发布预检会校验最终视�
 YouTube 链接写入 `source`。后台不会把 Cookie 内容返回给浏览器。
 
 每次本地化和发布都会保存输入哈希、开始/结束时间、状态和响应收据。KrillinAI
-按三个真实阶段调用，不依赖其尚未完全接通的 `pipeline`/`cover` 保留接口。
+适配器只调用下载、配音和渲染三个明确阶段。
 
 ## 目录
 
@@ -53,7 +53,8 @@ YouTube 链接写入 `source`。后台不会把 Cookie 内容返回给浏览器�
 - `src/transfer_hub/predictor.py`：可审计的 NumPy 多输出 MLP。
 - `src/transfer_hub/preprocess.py`：原封面获取、图片校验、模板回退和转载简介。
 - `src/transfer_hub/adapters/minimax_vision.py`：MiniMax 原封面理解与中文化编辑方案。
-- `src/transfer_hub/adapters/seedream.py`：Seedream 5.0 Pro 参考图整图生成。
+- `src/transfer_hub/adapters/comfyui_cover.py`：本机 ComfyUI/Flux 原文清除与干净底图生成。
+- `src/transfer_hub/cover_typography.py`：MiniMax 三案选型与确定性中文字体渲染。
 - `src/transfer_hub/adapters/`：两个上游组件的防腐层。
 - `src/transfer_hub/storage.py`：SQLite 队列、产物、预测、实绩和运行收据。
 - `components/KrillinAI`：视频下载、中文 TTS 与字幕渲染组件；生产字幕由

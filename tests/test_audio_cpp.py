@@ -58,7 +58,6 @@ def audio_settings(root: Path) -> Settings:
         database=root / "data.db",
         work_dir=root / "work",
         model_path=root / "model.json",
-        tts_provider="index-tts2",
         minimax_api_key="cloud-key",
         audio_cpp_base_url="http://audio.test",
         audio_cpp_model="index-tts2",

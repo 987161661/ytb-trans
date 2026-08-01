@@ -35,7 +35,6 @@ def _settings(tmp_path: Path) -> Settings:
         model_path=tmp_path / "model.json",
         minimax_api_key="secret",
         minimax_enabled=True,
-        tts_provider="minimax-tts",
         dubbing_cloud_voice_pool=(
             "voice-a",
             "voice-b",
@@ -422,7 +421,7 @@ def test_midrun_primary_failure_requires_a_new_whole_video_fallback_run(
         (workdir / "dubbing_script.json").read_text(encoding="utf-8")
     )
     assert final_script["quality_gate_version"] == (
-        "speech-integrity-gate-v2.3"
+        "speech-integrity-gate-v3.0"
     )
     assert len(final_script["cue_reconciliations"]) == 2
     assert all(

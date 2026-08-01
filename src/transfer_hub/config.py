@@ -5,7 +5,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .credentials import get_minimax_key, get_seedream_key, get_youtube_key
+from .credentials import get_minimax_key, get_youtube_key
 
 
 @dataclass(frozen=True)
@@ -28,6 +28,8 @@ class Settings:
     youtube_radar_per_source_limit: int = 5
     selection_creator_sample_size: int = 10
     selection_videos_per_creator: int = 2
+    selection_related_video_count: int = 10
+    selection_related_topic_query_limit: int = 4
     selection_pi_enabled: bool = True
     selection_pi_node_command: str = "node"
     selection_pi_script: Path = Path(
@@ -60,6 +62,12 @@ class Settings:
     minimax_model: str = "MiniMax-M3"
     minimax_timeout_seconds: float = 60
     minimax_max_transient_attempts: int = 6
+    # Programmatic Settings construction preserves the legacy behavior for
+    # explicit test/tool callers. File-based production configuration defaults
+    # to parallel-semantic in load_settings below.
+    subtitle_translation_strategy: str = "recoverable-semantic"
+    subtitle_translation_batch_tokens: int = 8_000
+    subtitle_translation_max_parallel: int = 4
     minimax_vision_command: str = "uvx"
     minimax_vision_package: str = "minimax-coding-plan-mcp"
     minimax_vision_timeout_seconds: float = 120
@@ -97,13 +105,16 @@ class Settings:
     voxcpm_request_timeout_seconds: float = 600
     voxcpm_min_reference_ms: int = 1200
     voxcpm_min_reference_rms: float = 100.0
+    voxcpm_max_continuation_gap_ms: int = 1200
+    voxcpm_reference_rms_threshold: float = 2500.0
+    voxcpm_speaker_reference_fallback: bool = True
     voxcpm_cfg_value: float = 2.0
     voxcpm_inference_timesteps: int = 10
     dubbing_utterance_min_seconds: float = 4.0
     dubbing_utterance_max_seconds: float = 12.0
     dubbing_utterance_max_chars: int = 80
     dubbing_join_gap_ms: int = 800
-    dubbing_quality_gate_version: str = "speech-integrity-gate-v2.3"
+    dubbing_quality_gate_version: str = "speech-integrity-gate-v3.0"
     dubbing_cloud_voice_pool: tuple[str, ...] = (
         "male-qn-qingse",
         "female-shaonv",
@@ -141,7 +152,6 @@ class Settings:
     krillin_executable: Path = Path("components/KrillinAI/build/krillinai-cli.exe")
     origin_language: str = "en"
     target_language: str = "zh_cn"
-    tts_provider: str = "edge-tts"
     tts_voice: str = "zh-CN-YunxiNeural"
     audio_cpp_base_url: str = "http://127.0.0.1:8080"
     audio_cpp_model: str = "index-tts2"
@@ -162,14 +172,6 @@ class Settings:
     cover_brand: str = "知识译站"
     cover_accent: str = "#00A1D6"
     cover_ai_enabled: bool = False
-    cover_seedream_api_key: str = ""
-    cover_seedream_region: str = "ap-southeast-1"
-    cover_seedream_model: str = "dola-seedream-5-0-pro-260628"
-    cover_seedream_size: str = ""
-    cover_seedream_timeout_seconds: float = 180
-    cover_seedream_watermark: bool = False
-    cover_seedream_https_proxy: str = ""
-    cover_typography_enabled: bool = False
     cover_comfyui_url: str = "http://127.0.0.1:8188"
     cover_comfyui_timeout_seconds: float = 1200
     cover_comfyui_unet: str = "flux-2-klein-base-4b.safetensors"
@@ -205,6 +207,7 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
     youtube_radar = raw.get("youtube_radar", {})
     selection = raw.get("selection", {})
     minimax = raw.get("minimax", {})
+    subtitle_translation = raw.get("subtitle_translation", {})
     minimax_tts = raw.get("minimax_tts", {})
     dubbing_v2 = raw.get("dubbing_v2", {})
     voxcpm = raw.get("voxcpm", {})
@@ -228,12 +231,36 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
         raise ValueError(
             "localization.default_engine must be 'native' or 'youdub'"
         )
+    subtitle_translation_strategy = str(
+        subtitle_translation.get("strategy", "parallel-semantic")
+    ).strip().lower()
+    if subtitle_translation_strategy not in {
+        "recoverable-semantic",
+        "parallel-semantic",
+        "token-segment-parallel",
+    }:
+        raise ValueError(
+            "subtitle_translation.strategy must be "
+            "'recoverable-semantic', 'parallel-semantic', or "
+            "'token-segment-parallel'"
+        )
     dubbing_rollout_mode = str(
         dubbing_v2.get("rollout_mode", "shadow")
     ).strip().lower()
     if dubbing_rollout_mode not in {"shadow", "production"}:
         raise ValueError(
             "dubbing_v2.rollout_mode must be 'shadow' or 'production'"
+        )
+    dubbing_protocol = str(
+        dubbing_v2.get("protocol", "speaker-aware-elastic-dubbing-v2")
+    ).strip()
+    if dubbing_protocol not in {
+        "speaker-aware-elastic-dubbing-v2",
+        "voxcpm-reference-aligned-v2",
+    }:
+        raise ValueError(
+            "dubbing_v2.protocol must be 'speaker-aware-elastic-dubbing-v2' "
+            "or 'voxcpm-reference-aligned-v2'"
         )
     bilibili_submit_mode = str(social.get("submit", "web")).strip().lower()
     if bilibili_submit_mode not in {"app", "web", "b-cut-android"}:
@@ -255,7 +282,6 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
         os.getenv("TRANSFER_HUB_HTTPS_PROXY", "")
         or str(network.get("https_proxy", "")).strip()
     )
-    cover_https_proxy = cover.get("https_proxy")
     return Settings(
         root=root,
         database=resolved(app.get("database", "data/transfer_hub.db")),
@@ -282,6 +308,12 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
         ),
         selection_videos_per_creator=max(
             1, int(selection.get("videos_per_creator", 2))
+        ),
+        selection_related_video_count=max(
+            1, int(selection.get("related_video_count", 10))
+        ),
+        selection_related_topic_query_limit=max(
+            1, int(selection.get("related_topic_query_limit", 4))
         ),
         selection_pi_enabled=bool(selection.get("pi_enabled", True)),
         selection_pi_node_command=str(
@@ -335,6 +367,15 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
         minimax_max_transient_attempts=max(
             1, int(minimax.get("max_transient_attempts", 6))
         ),
+        subtitle_translation_strategy=subtitle_translation_strategy,
+        subtitle_translation_batch_tokens=max(
+            2_000,
+            int(subtitle_translation.get("batch_tokens", 8_000)),
+        ),
+        subtitle_translation_max_parallel=max(
+            1,
+            min(8, int(subtitle_translation.get("max_parallel", 4))),
+        ),
         minimax_vision_command=minimax.get("vision_command", "uvx"),
         minimax_vision_package=minimax.get(
             "vision_package", "minimax-coding-plan-mcp"
@@ -356,9 +397,7 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
             for value in minimax_tts.get("pronunciations", [])
             if str(value).strip()
         ],
-        dubbing_protocol=str(
-            dubbing_v2.get("protocol", "speaker-aware-elastic-dubbing-v2")
-        ),
+        dubbing_protocol=dubbing_protocol,
         dubbing_rollout_mode=dubbing_rollout_mode,
         dubbing_speaker_limit=max(
             1, min(4, int(dubbing_v2.get("speaker_limit", 4)))
@@ -437,6 +476,15 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
         voxcpm_min_reference_rms=max(
             0.0, float(voxcpm.get("min_reference_rms", 100.0))
         ),
+        voxcpm_max_continuation_gap_ms=max(
+            100, int(voxcpm.get("max_continuation_gap_ms", 1200))
+        ),
+        voxcpm_reference_rms_threshold=max(
+            0.0, float(voxcpm.get("reference_rms_threshold", 2500.0))
+        ),
+        voxcpm_speaker_reference_fallback=bool(
+            voxcpm.get("speaker_reference_fallback", True)
+        ),
         voxcpm_cfg_value=max(
             0.1, float(voxcpm.get("cfg_value", 2.0))
         ),
@@ -466,7 +514,7 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
         ),
         # The quality gate is a code-owned cache/schema boundary. Allowing a
         # stale config value here could mix v2.1 scripts or audio into v2.2.
-        dubbing_quality_gate_version="speech-integrity-gate-v2.3",
+        dubbing_quality_gate_version="speech-integrity-gate-v3.0",
         dubbing_cloud_voice_pool=tuple(
             str(value).strip()
             for value in dubbing_v2.get(
@@ -545,7 +593,6 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
         ),
         origin_language=krillin.get("origin_language", "en"),
         target_language=krillin.get("target_language", "zh_cn"),
-        tts_provider=krillin.get("tts_provider", "edge-tts"),
         tts_voice=krillin.get("tts_voice", "zh-CN-YunxiNeural"),
         audio_cpp_base_url=audio_cpp.get(
             "base_url", "http://127.0.0.1:8080"
@@ -574,25 +621,6 @@ def load_settings(path: str | Path = "config.toml") -> Settings:
         cover_brand=cover.get("brand", "知识译站"),
         cover_accent=cover.get("accent", "#00A1D6"),
         cover_ai_enabled=bool(cover.get("ai_enabled", False)),
-        cover_seedream_api_key=(
-            os.getenv(cover.get("api_key_env", "ARK_API_KEY"), "")
-            or get_seedream_key()
-        ),
-        cover_seedream_region=cover.get("region", "ap-southeast-1"),
-        cover_seedream_model=cover.get(
-            "model", "dola-seedream-5-0-pro-260628"
-        ),
-        cover_seedream_size=str(cover.get("request_size", "")).strip(),
-        cover_seedream_timeout_seconds=float(cover.get("timeout_seconds", 180)),
-        cover_seedream_watermark=bool(cover.get("watermark", False)),
-        cover_seedream_https_proxy=(
-            network_https_proxy
-            if cover_https_proxy is None
-            else str(cover_https_proxy).strip()
-        ),
-        cover_typography_enabled=bool(
-            cover_typography.get("enabled", False)
-        ),
         cover_comfyui_url=str(
             cover_typography.get("comfyui_url", "http://127.0.0.1:8188")
         ).rstrip("/"),

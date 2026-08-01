@@ -73,7 +73,7 @@ class MiniMaxVisionClient:
                 parsed = self._fallback_plan(raw)
                 response_format = "minimax_text"
         detected = parsed.get("detected_text")
-        seedream_prompt = parsed.get("seedream_prompt")
+        cover_style_summary = parsed.get("cover_style_summary")
         if not isinstance(detected, list):
             raise MiniMaxVisionError("MiniMax cover plan omitted detected_text array")
         normalized: list[dict[str, str]] = []
@@ -87,11 +87,11 @@ class MiniMaxVisionClient:
                     "each detected_text entry requires source and chinese"
                 )
             normalized.append({"source": source, "chinese": chinese})
-        if not isinstance(seedream_prompt, str) or len(seedream_prompt.strip()) < 30:
+        if not isinstance(cover_style_summary, str) or len(cover_style_summary.strip()) < 30:
             raise MiniMaxVisionError(
-                "MiniMax cover plan omitted a usable seedream_prompt"
+                "MiniMax cover plan omitted a usable cover_style_summary"
             )
-        final_prompt = seedream_prompt.strip()
+        final_prompt = cover_style_summary.strip()
         missing = [
             item["chinese"]
             for item in normalized
@@ -101,9 +101,9 @@ class MiniMaxVisionClient:
             quoted = "、".join(f"“{text}”" for text in missing)
             final_prompt += f"\n必须在对应原文字位置准确写入中文：{quoted}。"
         return {
-            "protocol": "minimax-cover-localization-v1",
+            "protocol": "minimax-cover-localization-v2",
             "detected_text": normalized,
-            "seedream_prompt": final_prompt,
+            "cover_style_summary": final_prompt,
             "response_format": response_format,
             "raw_response": raw,
         }
@@ -151,8 +151,8 @@ class MiniMaxVisionClient:
             f"补充要求：{extra or '无'}。\n"
             "请只返回严格 JSON，不要 Markdown，结构为："
             '{"detected_text":[{"source":"原文","chinese":"忠实且适合封面的简体中文"}],'
-            '"seedream_prompt":"给图片编辑模型的完整中文指令"}。\n'
-            "seedream_prompt 必须明确要求：以输入封面为唯一参考；保持人物身份、表情、"
+            '"cover_style_summary":"封面视觉风格与文字替换要求的完整中文摘要"}。\n'
+            "cover_style_summary 必须明确说明：以输入封面为唯一参考；保持人物身份、表情、"
             "主体、背景、构图、镜头、色彩、光影、图形元素和整体风格不变；只把识别出的"
             "原文字替换为对应中文；中文放回原来的位置并匹配原字体的大小、粗细、颜色、"
             "描边、阴影、倾斜和排版；删除被替换的原文字；不增加新人物、新物体、Logo、"
@@ -223,7 +223,7 @@ class MiniMaxVisionClient:
             "原字体大小、粗细、颜色、描边、阴影、倾斜和排版；彻底删除被替换的"
             "原文字；不增加新人物、新物体、Logo、水印、边框或额外文案。"
         )
-        return {"detected_text": [], "seedream_prompt": prompt}
+        return {"detected_text": [], "cover_style_summary": prompt}
 
     @staticmethod
     def _is_transient_upstream_error(value: str) -> bool:
