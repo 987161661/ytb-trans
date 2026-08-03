@@ -27,7 +27,6 @@ function Test-DashboardHealth {
 function Find-DashboardPython {
     $Candidates = @(
         (Join-Path $ProjectRoot ".venv\Scripts\python.exe"),
-        "D:\tts\venv\Scripts\python.exe",
         (Join-Path $ProjectRoot ".venv-audio-separator\Scripts\python.exe")
     )
     $SystemPython = Get-Command python -ErrorAction SilentlyContinue

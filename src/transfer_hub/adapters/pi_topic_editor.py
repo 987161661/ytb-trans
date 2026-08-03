@@ -2,11 +2,45 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
-from ..selection import SUBJECTIVE_COMPONENTS, SUBJECTIVE_AGENT_VERSION
+from ..selection import (
+    CONTENT_LIFECYCLES,
+    SUBJECTIVE_AGENT_VERSION,
+    SUBJECTIVE_COMPONENTS,
+)
+
+
+class PiTopicEditorTransientError(RuntimeError):
+    """External model backpressure that should defer, not consume a job attempt."""
+
+    def __init__(self, message: str, *, retry_after_seconds: int = 60):
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
+
+
+def _is_transient_sidecar_failure(message: str) -> bool:
+    normalized = message.casefold()
+    return any(
+        marker in normalized
+        for marker in (
+            "connection error",
+            "econnreset",
+            "etimedout",
+            "socket hang up",
+            "rate limit",
+            "too many requests",
+            "http 429",
+            "http 502",
+            "http 503",
+            "http 504",
+            "temporarily unavailable",
+        )
+    )
 
 
 class PiTopicEditorClient:
@@ -55,19 +89,31 @@ class PiTopicEditorClient:
             env["MINIMAX_CN_API_KEY"] = self.api_key
         else:
             env["MINIMAX_API_KEY"] = self.api_key
-        result = subprocess.run(
-            [self.node_command, str(self.script)],
-            input=json.dumps(payload, ensure_ascii=False),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=self.timeout_seconds,
-            env=env,
-            check=False,
-        )
+        if sys.platform == "win32" and shutil.which("curl.exe"):
+            env["TRANSFER_HUB_USE_CURL_FETCH"] = "1"
+        try:
+            result = subprocess.run(
+                [self.node_command, str(self.script)],
+                input=json.dumps(payload, ensure_ascii=False),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.timeout_seconds,
+                env=env,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise PiTopicEditorTransientError(
+                "Pi topic editor timed out before returning scores"
+            ) from exc
         if result.returncode:
             message = (result.stderr or result.stdout or "").strip()[-4000:]
+            if _is_transient_sidecar_failure(message):
+                raise PiTopicEditorTransientError(
+                    "Pi topic editor external model connection is temporarily "
+                    f"unavailable: {message}"
+                )
             raise RuntimeError(
                 f"Pi topic editor failed with exit code {result.returncode}: {message}"
             )
@@ -107,6 +153,15 @@ def validate_topic_editor_response(
         normalized["political_or_current_affairs"] = bool(
             normalized.get("political_or_current_affairs")
         )
+        content_lifecycle = str(
+            normalized.get("content_lifecycle") or ""
+        )
+        if content_lifecycle not in CONTENT_LIFECYCLES:
+            raise ValueError(
+                "content_lifecycle must be one of "
+                f"{sorted(CONTENT_LIFECYCLES)}"
+            )
+        normalized["content_lifecycle"] = content_lifecycle
         if normalized["political_or_current_affairs"]:
             normalized["topic"] = -100.0
         normalized["rationale"] = str(normalized.get("rationale") or "")[:2000]
@@ -132,6 +187,13 @@ def validate_topic_editor_response(
                     f"Pi topic editor changed immutable cached score: "
                     f"{candidate_id}.{name}"
                 )
+        if current.get("content_lifecycle") != previous.get(
+            "content_lifecycle"
+        ):
+            raise ValueError(
+                "Pi topic editor changed immutable cached lifecycle: "
+                f"{candidate_id}.content_lifecycle"
+            )
     return {
         "protocol": SUBJECTIVE_AGENT_VERSION,
         "model": str(response.get("model") or ""),

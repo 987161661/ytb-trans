@@ -3,8 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='8' fill='%23081216'/%3E%3Cpath d='M14 16h36v32H14zM22 24l20 16m0-16L22 40' fill='none' stroke='%2356e3d3' stroke-width='4'/%3E%3C/svg%3E">
   <title>译界观测台</title>
-  <link rel="stylesheet" href="/assets/app.css?v=19">
+  <link rel="stylesheet" href="/assets/app.css?v=29">
 </head>
 <body>
   <div class="shell">
@@ -16,10 +17,11 @@
       <nav aria-label="主导航">
         <a class="active" href="#overview" data-page-link="overview"><span>总</span>运行总览</a>
         <a href="#pipeline-monitor" data-page-link="pipeline-monitor"><span>链</span>链路监控</a>
+        <a href="#playback" data-page-link="playback"><span>数</span>播放数据</a>
         <a href="#radar" data-page-link="radar"><span>雷</span>视频雷达</a>
         <a href="#creators" data-page-link="creators"><span>人</span>博主管理</a>
-        <a href="#candidates" data-page-link="candidates"><span>片</span>候选预加工</a>
-        <a href="#jobs" data-page-link="jobs"><span>队</span>任务控制</a>
+        <a href="#modules" data-page-link="modules"><span>模</span>模块插件</a>
+        <a href="#module-tests" data-page-link="module-tests"><span>测</span>模块测试</a>
         <a href="#readiness" data-page-link="readiness"><span>检</span>运行依赖</a>
         <a href="#settings" data-page-link="settings"><span>账</span>账号配置</a>
       </nav>
@@ -39,7 +41,14 @@
         </div>
         <div class="header-actions">
           <button class="button ghost" id="refresh-button">刷新观测</button>
-          <button class="button primary" data-action="worker">执行下一任务</button>
+          <button class="button ghost" id="pipeline-pause-button" data-action="pipeline-pause" type="button">暂停生产运作</button>
+          <button class="button warning" id="pipeline-clear-button" data-action="pipeline-clear" type="button">清空生产管线</button>
+          <button
+            class="button primary"
+            id="pipeline-start-button"
+            data-action="pipeline-start"
+            title="持续运行选题、翻译、配音、渲染、质检和发布循环，直到取消或遇到必须人工处理的阻断"
+          >启动持续产出</button>
         </div>
       </header>
 
@@ -63,9 +72,9 @@
         <div class="overview-flow" aria-label="内容生产流程">
           <div class="flow-rail" aria-hidden="true"><i></i></div>
           <a href="#radar" data-page-jump="radar"><span>01</span><b>发现</b><small>雷达与博主</small></a>
-          <a href="#candidates" data-page-jump="candidates"><span>02</span><b>筛选</b><small>去重与预测</small></a>
-          <a href="#candidates" data-page-jump="candidates"><span>03</span><b>生产</b><small>字幕与配音</small></a>
-          <a href="#jobs" data-page-jump="jobs"><span>04</span><b>执行</b><small>租约任务</small></a>
+          <a href="#modules" data-page-jump="modules"><span>02</span><b>装配</b><small>契约与依赖</small></a>
+          <a href="#pipeline-monitor" data-page-jump="pipeline-monitor"><span>03</span><b>生产</b><small>字幕与配音</small></a>
+          <a href="#module-tests" data-page-jump="module-tests"><span>04</span><b>验证</b><small>故障回归</small></a>
           <a href="#pipeline-monitor" data-page-jump="pipeline-monitor"><span>05</span><b>追踪</b><small>证据与回执</small></a>
         </div>
         <div class="overview-guidance">
@@ -102,6 +111,19 @@
         </div>
 
         <div class="pipeline-workbench">
+          <aside class="pipeline-video-queue" aria-label="正在加工的视频队列">
+            <header>
+              <div>
+                <p class="eyebrow">VIDEO QUEUE</p>
+                <h3>视频队列</h3>
+              </div>
+              <span id="pipeline-queue-count" class="mono">0 ACTIVE</span>
+            </header>
+            <div id="pipeline-video-queue-list" class="pipeline-video-queue-list">
+              <div class="empty-state">当前没有正在加工的视频。</div>
+            </div>
+          </aside>
+
           <div class="pipeline-topology-frame">
             <svg id="pipeline-edge-layer" class="pipeline-edge-layer" aria-hidden="true">
               <defs>
@@ -123,7 +145,6 @@
             <div id="pipeline-stages" class="pipeline-stages" aria-label="端到端生产拓扑">
               <div class="empty-state">等待链路快照。</div>
             </div>
-            <div id="pipeline-project-legend" class="pipeline-project-legend" aria-label="视频项目颜色" hidden></div>
             <div class="topology-legend" aria-label="链路状态图例">
               <span><i class="legend-running"></i>当前节点</span>
               <span><i class="legend-ready"></i>已有证据</span>
@@ -132,28 +153,96 @@
             </div>
           </div>
 
-          <aside class="pipeline-inspector">
-            <article id="fault-panel" class="fault-panel">
-              <p class="eyebrow">STAGE INSPECTOR</p>
-              <h3>等待链路快照</h3>
-              <p>选择拓扑节点查看阶段证据。</p>
-            </article>
-            <section class="trace-console">
+          <section class="pipeline-information-panel" aria-live="polite">
             <header>
               <div>
-                <p class="eyebrow">RECENT SIGNALS</p>
-                <h3>最近事件</h3>
+                <p class="eyebrow">PRODUCTION EVIDENCE</p>
+                <h3 id="pipeline-information-title">生产信息</h3>
               </div>
-              <div class="trace-actions">
-                <button class="filter active" type="button" data-pipeline-stage="all">全部节点</button>
-                <button class="filter" type="button" data-pipeline-events-scope="all">查看全部历史</button>
+              <div class="pipeline-information-meta">
+                <span id="pipeline-information-status" class="pill">等待选择</span>
+                <span><small>生产耗时</small><b id="pipeline-information-duration">—</b></span>
+                <span><small>最近更新</small><b id="pipeline-information-updated">—</b></span>
               </div>
             </header>
-            <div id="pipeline-events" class="pipeline-events">
-              <div class="empty-state">尚无运行事件。</div>
+            <div id="pipeline-information-content" class="pipeline-information-content">
+              <div class="empty-state">先从左侧选择一条视频，再点击拓扑节点查看字幕、配音或成片证据。</div>
             </div>
-            </section>
-          </aside>
+          </section>
+        </div>
+      </section>
+
+      <section class="section module-page playback-section" id="playback" data-page="playback">
+        <div class="section-head compact">
+          <div>
+            <p class="eyebrow">PLAYBACK FEEDBACK LAB</p>
+            <h2>播放反馈数据舱</h2>
+            <p>持续采集发布后的播放、点赞、评论、投币、收藏、弹幕与分享；缺失和不可见不会被误记为零。</p>
+          </div>
+          <button class="button ghost" data-action="playback-backfill" type="button">为历史投稿建立采集计划</button>
+        </div>
+        <div class="playback-scroll">
+          <div class="playback-summary" id="playback-summary" aria-label="播放反馈核心指标"></div>
+          <div class="playback-observatory">
+            <article class="playback-curve-card">
+              <header>
+                <div>
+                  <small>生命周期基准 · 不同时间窗为不同样本组</small>
+                  <h3 id="playback-chart-title">发布后平均播放轨迹</h3>
+                </div>
+                <div class="playback-chart-controls" role="group" aria-label="图表指标">
+                  <button class="active" type="button" data-playback-metric="views">平均播放</button>
+                  <button type="button" data-playback-metric="samples">样本量</button>
+                </div>
+              </header>
+              <div id="playback-lifecycle-chart" class="playback-chart" aria-live="polite"></div>
+              <footer><span class="playback-live-mark"><i></i>持续采样</span><p>曲线用于比较各时间窗的总体水平；样本数不同时，不应理解为单条视频播放量下降。</p></footer>
+            </article>
+            <aside class="playback-coverage-card">
+              <div class="playback-health-head">
+                <div><p class="eyebrow">DATA HEALTH</p><h3>采集健康度</h3></div>
+                <strong id="playback-health-score">0%</strong>
+              </div>
+              <div class="playback-health-bar" aria-hidden="true"><i id="playback-health-fill"></i></div>
+              <div id="playback-health-facts" class="playback-health-facts"></div>
+              <div class="playback-window-head"><b>时间窗覆盖</b><span id="playback-window-copy">0 / 10</span></div>
+              <div id="playback-window-rail" class="playback-window-rail"></div>
+            </aside>
+          </div>
+          <div id="playback-signal-strip" class="playback-signal-strip" aria-label="表现信号"></div>
+          <section class="playback-analysis-panel" aria-labelledby="playback-analysis-title">
+            <header>
+              <div><p class="eyebrow">MINIMAX STRATEGY OBSERVER</p><h3 id="playback-analysis-title">策略观察报告</h3><p>只分析选题、中文标题与封面；本阶段没有策略应用能力。</p></div>
+              <div class="playback-analysis-actions"><span class="playback-readonly-badge">只读 · 待审阅</span><button class="button small ghost" type="button" data-action="playback-analysis">运行 MiniMax 分析</button></div>
+            </header>
+            <div id="playback-analysis-meta" class="playback-analysis-meta">尚未运行分析。</div>
+            <p id="playback-analysis-summary" class="playback-analysis-summary">积累播放快照后，可以生成一份不会自动改变策略的观察报告。</p>
+            <div class="playback-analysis-columns">
+              <div><h4>观察信号</h4><div id="playback-analysis-findings" class="playback-analysis-list"><p>等待分析。</p></div></div>
+              <div><h4>待验证方向</h4><div id="playback-analysis-recommendations" class="playback-analysis-list"><p>不会自动应用任何建议。</p></div></div>
+            </div>
+            <div id="playback-analysis-limitations" class="playback-analysis-limitations"></div>
+          </section>
+          <div class="playback-list-head">
+            <div><p class="eyebrow">PUBLICATION LEDGER</p><h3>已发布视频表现</h3></div>
+            <span id="playback-list-count" class="mono">0 PUBLICATIONS</span>
+          </div>
+          <div class="playback-toolbar">
+            <label class="playback-search"><span>搜索标题或 BV 号</span><input id="playback-search" type="search" placeholder="输入关键词快速定位"></label>
+            <div class="playback-status-filters" id="playback-status-filters" role="group" aria-label="采集状态筛选">
+              <button class="active" type="button" data-playback-filter="all">全部</button>
+              <button type="button" data-playback-filter="visible">已采集</button>
+              <button type="button" data-playback-filter="attention">需关注</button>
+              <button type="button" data-playback-filter="pending">待采集</button>
+            </div>
+            <label class="playback-sort"><span>排序</span><select id="playback-sort"><option value="published">最近发布</option><option value="views">播放最多</option><option value="growth">增长最快</option><option value="engagement">互动率最高</option><option value="sampled">最近采样</option></select></label>
+          </div>
+          <div id="playback-video-list" class="playback-video-list empty-state">等待第一批播放数据。</div>
+          <div class="playback-pagination" id="playback-pagination" hidden>
+            <button class="button small ghost" type="button" data-playback-page="previous">上一页</button>
+            <span id="playback-page-copy">第 1 / 1 页</span>
+            <button class="button small ghost" type="button" data-playback-page="next">下一页</button>
+          </div>
         </div>
       </section>
 
@@ -178,8 +267,8 @@
         <div class="section-head">
           <div>
             <p class="eyebrow">YOUTUBE VIDEO RADAR</p>
-            <h2>YouTube 高价值视频雷达</h2>
-            <p>同时扫描固定关注博主的新视频和指定热门品类，并逐条检查 B 站是否已有同源搬运。</p>
+            <h2>YouTube 新鲜视频雷达</h2>
+            <p>专门探索未关注频道。每次进入都会重新洗牌，看到感兴趣的视频可直接加入制作候选。</p>
           </div>
           <form class="inline-form radar-form" id="youtube-radar-form">
             <label>
@@ -187,13 +276,14 @@
               <input id="youtube-categories" value="biology documentary,physics explainer,mathematics visualization,artificial intelligence">
             </label>
             <div class="radar-switches">
-              <label><input id="include-followed" type="checkbox" checked> 扫描关注博主</label>
+              <label><input id="include-followed" type="checkbox"> 同时刷新关注频道（不在此页展示）</label>
               <label><input id="radar-dedupe" type="checkbox" checked> 自动执行 B 站去重</label>
             </div>
+            <button class="button ghost" id="radar-shuffle" type="button">换一批</button>
             <button class="button primary" type="submit">扫描 YouTube 视频</button>
           </form>
         </div>
-        <div id="radar-status" class="provider-banner">两路视频源：关注博主 + 热门品类。TrendRadar 仅保留为可选灵感组件。</div>
+        <div id="radar-status" class="provider-banner">这里只展示未关注频道；关注来源仍可在后台刷新，但不会占用发现位。</div>
         <div id="radar-grid" class="radar-grid empty-state">等待第一批 YouTube 视频候选。</div>
       </section>
 
@@ -236,41 +326,65 @@
         </div>
       </section>
 
-      <section class="section module-page" id="candidates" data-page="candidates">
-        <div class="section-head compact">
+      <section class="section module-page module-console" id="modules" data-page="modules">
+        <div class="section-head compact module-console-head">
           <div>
-            <p class="eyebrow">SELECTION & PREPROCESS</p>
-            <h2>候选预加工区</h2>
+            <p class="eyebrow">INTERNAL MODULE PATCHBAY</p>
+            <h2>内部模块装配台</h2>
+            <p>查看引擎包含的内部模块，以及调度、实现和精确依赖关系。只有版本依赖冲突会硬阻断生产。</p>
           </div>
-          <div class="button-row">
-            <button class="button ghost" data-action="discover">抓取关注博主</button>
-            <button class="button ghost" data-action="dedupe">批量去重</button>
+          <div class="module-clearance" id="module-clearance" aria-live="polite">
+            <i></i>
+            <span><small>WIRING CHECK</small><strong>读取模块目录中</strong></span>
           </div>
         </div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>候选</th><th>来源</th><th>状态</th><th>12h 预测</th><th>智能产物</th><th></th></tr></thead>
-            <tbody id="candidate-body"></tbody>
-          </table>
+        <div class="module-summary" id="module-summary"></div>
+        <div class="module-layout">
+          <aside class="module-index" aria-label="已安装模块清单">
+            <header>
+              <p class="eyebrow">INSTALLED MODULES</p>
+              <span class="mono" id="module-report-version">CATALOG —</span>
+            </header>
+            <div id="module-list" class="module-list" role="listbox" aria-label="选择一个模块查看能力"></div>
+          </aside>
+          <section id="module-detail" class="module-detail empty-state" aria-live="polite">
+            从左侧选择一个模块，查看它负责什么、明确不负责什么，以及如何验证。
+          </section>
         </div>
       </section>
 
-      <section class="section module-page" id="jobs" data-page="jobs">
-        <div class="section-head compact">
+      <section class="section module-page module-test-page" id="module-tests" data-page="module-tests">
+        <div class="section-head compact module-test-head">
           <div>
-            <p class="eyebrow">LEASED EXECUTION</p>
-            <h2>任务控制台</h2>
+            <p class="eyebrow">FAULT-DRIVEN REGRESSION LAB</p>
+            <h2>故障样本回归中心</h2>
+            <p>把真实生产故障冻结为黄金样例。模块升级后，只回放被测模块，不修改候选状态，也不会进入发布链路。</p>
           </div>
-          <div class="job-toolbar">
-            <div class="job-filters" role="group" aria-label="任务状态筛选">
-              <button class="filter active" type="button" data-job-filter="all">全部</button>
-              <button class="filter" type="button" data-job-filter="active">待执行</button>
-              <button class="filter" type="button" data-job-filter="failed">需处理</button>
-            </div>
-            <p class="queue-note">幂等 · 租约回收 · 指数退避 · 死信审计</p>
-          </div>
+          <div id="module-test-clearance" class="module-test-clearance"><i></i><span><small>ISOLATION GATE</small><strong>读取测试能力中</strong></span></div>
         </div>
-        <div id="job-list" class="job-list empty-state">任务队列为空。</div>
+        <div id="module-test-summary" class="module-test-summary"></div>
+        <div class="module-test-workbench">
+          <section class="fault-cassette" aria-labelledby="fault-cassette-title">
+            <header>
+              <div><p class="eyebrow">FAULT CASSETTE</p><h3 id="fault-cassette-title">故障库样本</h3></div>
+              <span id="fault-selection-count" class="mono">0 SELECTED</span>
+            </header>
+            <div class="fault-test-toolbar">
+              <label><span>按模块筛选</span><select id="module-test-filter"></select></label>
+              <label><span>黄金测试集名称</span><input id="module-test-suite-name" placeholder="例如：字幕翻译 v2 回归"></label>
+              <button class="button primary" id="module-test-create-suite" type="button" disabled>构建黄金测试集</button>
+            </div>
+            <div id="module-test-faults" class="fault-filmstrip empty-state">正在读取故障库。</div>
+          </section>
+          <aside class="module-test-console">
+            <header><p class="eyebrow">MODULE BENCH</p><h3>模块试验台</h3><p>测试集绑定创建时的模块版本；运行时记录当前版本、耗时和逐例证据。</p></header>
+            <div id="module-test-adapter" class="module-test-adapter"></div>
+            <div class="module-test-subhead"><span>GOLDEN SUITES</span><b id="module-test-suite-count">0</b></div>
+            <div id="module-test-suites" class="module-test-suites empty-state">尚未构建黄金测试集。</div>
+            <div class="module-test-subhead"><span>RECENT RUNS</span><b id="module-test-run-count">0</b></div>
+            <div id="module-test-runs" class="module-test-runs empty-state">尚未运行模块回归。</div>
+          </aside>
+        </div>
       </section>
 
       <section class="section module-page" id="settings" data-page="settings">
@@ -301,7 +415,7 @@
         </div>
         <div id="publisher-status" class="publisher-status">
           <div><small>投稿运行时</small><strong id="publisher-runtime">检查中</strong></div>
-          <div><small>转载声明</small><strong>YouTube 原链接 · copyright=2</strong></div>
+          <div><small>原作声明</small><strong>YouTube 原链接 · copyright=1 自制</strong></div>
           <div><small>默认分区</small><strong id="publisher-tid">—</strong></div>
           <div><small>真实发布</small><strong id="publisher-switch">关闭</strong></div>
           <div><small>运行模式</small><strong id="unattended-switch">人工门禁</strong></div>
@@ -311,21 +425,10 @@
     </main>
   </div>
 
-  <div id="drawer-scrim" class="drawer-scrim" hidden></div>
-  <aside id="job-drawer" class="job-drawer" aria-labelledby="drawer-title" aria-hidden="true">
-    <header class="drawer-head">
-      <div>
-        <p class="eyebrow">EXECUTION RECEIPT</p>
-        <h2 id="drawer-title">任务详情</h2>
-      </div>
-      <button class="icon-button" id="drawer-close" type="button" aria-label="关闭任务详情">×</button>
-    </header>
-    <div id="drawer-content" class="drawer-content">
-      <div class="empty-state">选择一条任务查看执行证据。</div>
-    </div>
-  </aside>
-
+  <div id="console-version" class="console-version-badge" title="前端页面版本与监控接口版本">
+    <span>UI v39</span><span id="console-api-version">API 检测中</span>
+  </div>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="/assets/app.js?v=20" defer></script>
+  <script src="/assets/app.js?v=38" defer></script>
 </body>
 </html>

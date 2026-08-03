@@ -9,13 +9,12 @@ prediction_min_samples = 20
 prediction_success_smape = 0.30
 
 [network]
-# Optional local HTTPS proxy used by thumbnail download and Seedream generation.
+# Optional local HTTPS proxy used by remote API calls and thumbnail download.
 https_proxy = ""
 
 [cover_typography]
-# 可选的混合封面链路：MiniMax 负责视觉分析、三案设计和自主选案；
+# AI 封面的唯一生产链路：MiniMax 负责视觉分析、三案设计和自主选案；
 # 本机 ComfyUI/Flux 只清除原文；Pillow 使用系统中文字体精确渲染所选方案。
-enabled = false
 comfyui_url = "http://127.0.0.1:8188"
 timeout_seconds = 1200
 unet = "flux-2-klein-base-4b.safetensors"
@@ -37,9 +36,13 @@ lookback_days = 30
 per_source_limit = 5
 
 [selection]
-# 每轮固定随机抽取 10 个关注 UP，每个 UP 随机 2 条，组成 20 条选题批次。
+# 每轮先随机抽取 10 个关注 UP，每个 UP 随机 2 条；再从这些视频的
+# 同主题 YouTube 搜索池中随机抽取 10 条新视频，组成 30 条统一评分批次。
 creator_sample_size = 10
 videos_per_creator = 2
+related_video_count = 10
+# 为控制 YouTube API/yt-dlp 成本，每轮最多从 4 个本轮主题建立拓展池。
+related_topic_query_limit = 4
 # 使用独立的 Pi Agent + MiniMax Token Plan 选题编辑智能体。
 pi_enabled = true
 node_command = "node"
@@ -60,6 +63,20 @@ max_items = 100
 
 [tasks]
 lease_seconds = 900
+worker_concurrency = 5
+production_localization_concurrency = 4
+production_campaign_wip = 5
+production_campaign_queue_limit = 8
+campaign_tick_seconds = 5
+
+[resources]
+# 共享显卡按 GiB 预算调度；各阶段申报峰值估算，合计不得超过 20 GiB。
+gpu_memory_budget_gib = 20
+gpu_audio_separation_gib = 8
+gpu_dubbing_render_gib = 12
+# VoxCPM 校验阶段只保留模型常驻额度，合成时再原子扩容到上面的峰值。
+gpu_dubbing_resident_gib = 4
+gpu_cover_generation_gib = 8
 
 [minimax]
 # 中国区使用 cn，国际区使用 global；不要用同一密钥盲试两个区域。
@@ -69,68 +86,52 @@ credential_product = "token_plan"
 api_key_env = "MINIMAX_API_KEY"
 model = "MiniMax-M3"
 timeout_seconds = 60
+max_transient_attempts = 6
+
 # 封面视觉分析使用 MiniMax Token Plan 官方 understand_image MCP。
 vision_command = "uvx"
 vision_package = "minimax-coding-plan-mcp"
 vision_timeout_seconds = 120
+
+[subtitle_translation]
+max_parallel = 4
 
 [krillinai]
 repo_dir = "components/KrillinAI"
 executable = "components/KrillinAI/build/krillinai-cli.exe"
 origin_language = "en"
 target_language = "zh_cn"
-tts_provider = "minimax-tts"
-tts_voice = "male-qn-qingse"
 
-[minimax_tts]
-# 复用 [minimax] 对应区域和保存在系统凭据库中的 Token Plan Key。
-model = "speech-2.8-hd"
-voice_id = "male-qn-qingse"
-speed = 1.0
-volume = 1.0
-pitch = 0
-timeout_seconds = 120
-emotion = ""
-pronunciations = []
-
-[dubbing_v2]
-protocol = "speaker-aware-elastic-dubbing-v2"
-# Keep V2 non-publishing until the shadow comparison and authorized blind
-# listening acceptance have passed. Change to "production" only after approval.
-rollout_mode = "shadow"
-speaker_limit = 4
+[dubbing]
 max_drift_seconds = 3.0
 post_tempo_min = 0.97
-post_tempo_max = 1.2
+post_tempo_max = 1.5
 asr_max_cer = 0.02
 tail_margin_ms = 80
-tts_concurrency = 2
-tts_rpm = 8
-primary_provider = "minimax-speech-2.8"
-fallback_provider = "indextts2"
 analysis_url = "http://127.0.0.1:8081"
-analysis_timeout_seconds = 1800
-utterance_min_seconds = 4.0
-utterance_max_seconds = 12.0
-utterance_max_chars = 80
-join_gap_ms = 800
-quality_gate_version = "speech-integrity-gate-v2.2"
-cloud_voice_pool = [
-  "male-qn-qingse",
-  "female-shaonv",
-  "male-qn-jingying",
-  "female-yujie",
-]
-# 与 cloud_voice_pool 同序一一配对：低音男、高音女、低音男、高音女。
-local_voice_refs = [
-  "D:/LocalToolset/audio/runtime/synthetic_voices/host.wav",
-  "D:/LocalToolset/audio/runtime/synthetic_voices/guest_1.wav",
-  "D:/LocalToolset/audio/runtime/synthetic_voices/guest_2.wav",
-  "D:/LocalToolset/audio/runtime/synthetic_voices/guest_3.wav",
-]
-analysis_models = { gateway = "local-audio-analysis-v2.1-long-window", diarization = "sortformer-4spk-v1", asr = "qwen3-asr-0.6b", forced_aligner = "qwen3-forced-aligner-0.6b", emotion_events = "sensevoice-small" }
+analysis_timeout_seconds = 360
+analysis_models = { gateway = "local-audio-analysis-v2.4-managed-bounded-asr", diarization = "sortformer-4spk-v1", asr = "qwen3-asr-0.6b", forced_aligner = "qwen3-forced-aligner-0.6b", emotion_events = "sensevoice-small" }
 sidechain_threshold = 0.08
 sidechain_ratio = 3.0
+[voxcpm]
+# Local reference-cloning backend. The process starts without loading the
+# model, keeps it resident after first use, and reuses prompt caches.
+base_url = "http://127.0.0.1:8090"
+python = "components/YouDub-webui/.venv/Scripts/python.exe"
+server_script = "scripts/voxcpm_native_server.py"
+model_dir = "components/YouDub-webui/data/modelscope/OpenBMB__VoxCPM2"
+startup_timeout_seconds = 120
+request_timeout_seconds = 600
+min_reference_ms = 1200
+min_reference_rms = 100.0
+# 同一句相邻语义单元允许的最大停顿；超过时调度器会把后一段前移。
+max_continuation_gap_ms = 1200
+# 参考音频 RMS 低于该值的切片视为低质量，会改用同一说话人的高质量采样。
+reference_rms_threshold = 2500.0
+# 使用音频分析服务的说话人识别结果做参考替换（失败时自动回退旧行为）。
+speaker_reference_fallback = true
+cfg_value = 2.0
+inference_timesteps = 20
 
 [audio_separator]
 # Fixed production stage: remove English narration while preserving BGM/SFX.
@@ -164,16 +165,26 @@ width = 1920
 height = 1080
 brand = "知识译站"
 accent = "#00A1D6"
-# Seedream 5.0 Pro 只从环境变量读取密钥，不要把真实 Key 写进本文件。
 ai_enabled = false
-api_key_env = "ARK_API_KEY"
-# 中国火山方舟：cn-beijing + doubao-*；BytePlus 国际区：
-# ap-southeast-1/eu-west-1 + dola-*。
-region = "cn-beijing"
-model = "doubao-seedream-5-0-pro-260628"
-# Lite 建议使用 "2K"；Pro 也支持 "1K"/"2K"。
-request_size = "2K"
-timeout_seconds = 180
-watermark = false
-# 留空时 Seedream 直连；如需代理，请在这里单独配置。
-https_proxy = ""
+
+[localization]
+# 新任务默认使用的端到端本地化引擎。活动任务会冻结引擎、版本和配置指纹。
+default_engine = "youtome"
+youtome_profile = "youtome-production"
+quality_gate_version = "localization-quality-v1"
+
+[youdub]
+# YouDub 保持独立虚拟环境；机器桥接复用其现有 .env、SQLite 和 Cookie。
+repo_dir = "components/YouDub-webui"
+python = "components/YouDub-webui/.venv/Scripts/python.exe"
+machine_script = "scripts/youdub-machine-interface.py"
+profile = "default"
+timeout_seconds = 21600
+translate_concurrency = 4
+
+[acceptance]
+# 最终无人值守验收：每个引擎两个成片，最多尝试八个授权候选。
+per_engine = 2
+max_attempts = 8
+max_duration_seconds = 300
+seed = "transfer-hub-modular-v1"

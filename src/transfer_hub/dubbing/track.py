@@ -81,19 +81,61 @@ class TrackAssembler:
             frames = self._read_pcm(normalized)
             start_sample = round(item.start_ms * self.SAMPLE_RATE / 1000)
             end_sample = start_sample + len(frames)
+            silent_rounding_trim_samples = 0
             if end_sample > total_samples:
-                raise RuntimeError(
-                    f"{item.utterance.utterance_id} exceeds final video duration; "
-                    "speech was not cropped"
+                overrun_samples = end_sample - total_samples
+                rounding_tolerance_samples = round(
+                    self.SAMPLE_RATE * 20 / 1000
                 )
+                overrun = frames[-overrun_samples:]
+                if (
+                    overrun_samples <= rounding_tolerance_samples
+                    and not np.any(np.abs(overrun.astype(np.int32)) >= 98)
+                ):
+                    # ffmpeg's atempo filter may round a boundary by a handful
+                    # of silent PCM samples. Never classify that as cropped
+                    # speech, but keep rejecting any audible overrun.
+                    frames = frames[:-overrun_samples]
+                    end_sample = total_samples
+                    silent_rounding_trim_samples = overrun_samples
+                else:
+                    raise RuntimeError(
+                        f"{item.utterance.utterance_id} exceeds final video duration; "
+                        "speech was not cropped"
+                    )
+            audible_indices = np.flatnonzero(
+                np.abs(frames.astype(np.int32)) >= 98
+            )
+            audible_start_sample = (
+                start_sample + int(audible_indices[0])
+                if audible_indices.size
+                else start_sample
+            )
+            audible_end_sample = (
+                start_sample + int(audible_indices[-1]) + 1
+                if audible_indices.size
+                else start_sample
+            )
             mix[start_sample:end_sample] += frames.astype(np.int32)
             placements.append(
                 {
                     "utterance_id": item.utterance.utterance_id,
                     "start_ms": item.start_ms,
                     "end_ms": item.end_ms,
+                    "audio_end_ms": round(
+                        end_sample * 1000 / self.SAMPLE_RATE
+                    ),
+                    "audible_start_ms": round(
+                        audible_start_sample * 1000 / self.SAMPLE_RATE
+                    ),
+                    "audible_end_ms": round(
+                        audible_end_sample * 1000 / self.SAMPLE_RATE
+                    ),
                     "samples": len(frames),
                     "tempo": item.tempo,
+                    "silent_rounding_trim_samples": (
+                        silent_rounding_trim_samples
+                    ),
                 }
             )
         event_count = 0
@@ -228,10 +270,10 @@ class TrackAssembler:
             command,
             capture_output=True,
             text=True,
-            timeout=max(300, int(self.settings.minimax_tts_timeout_seconds)),
+            timeout=max(300, int(self.settings.voxcpm_request_timeout_seconds)),
         )
         if result.returncode:
-            raise RuntimeError(f"dubbing V2 mux failed: {result.stderr[-2000:]}")
+            raise RuntimeError(f"VoxCPM mux failed: {result.stderr[-2000:]}")
         actual_duration_ms = self.video_duration_ms(output)
         duration_error_ms = abs(actual_duration_ms - video_duration_ms)
         if duration_error_ms > 100:
@@ -256,7 +298,7 @@ class TrackAssembler:
         tempo: float,
     ) -> None:
         if not self.settings.dubbing_post_tempo_min <= tempo <= self.settings.dubbing_post_tempo_max:
-            raise ValueError("post tempo is outside the configured 0.97x-1.03x range")
+            raise ValueError("post tempo is outside the configured range")
         filters = [f"aresample={self.SAMPLE_RATE}"]
         if abs(tempo - 1.0) >= 0.0001:
             filters.append(f"atempo={tempo:.5f}")

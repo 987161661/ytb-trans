@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import json
+import random
 import re
 import shutil
 import subprocess
 import sys
-import urllib.parse
-import urllib.request
 import uuid
 import time
 from datetime import datetime, timedelta, timezone
@@ -14,7 +13,7 @@ from typing import Any
 
 import httpx
 
-from .models import Candidate, Creator, LicenseStatus
+from .models import Candidate, LicenseStatus
 
 
 def parse_youtube_duration(value: str) -> int:
@@ -34,6 +33,23 @@ def parse_youtube_duration(value: str) -> int:
         + parts["minutes"] * 60
         + parts["seconds"]
     )
+
+
+def ytdlp_published_at(item: dict[str, Any]) -> str:
+    timestamp = item.get("timestamp")
+    if timestamp is not None:
+        try:
+            return datetime.fromtimestamp(
+                float(timestamp), timezone.utc
+            ).isoformat()
+        except (TypeError, ValueError, OSError):
+            pass
+    upload_date = str(item.get("upload_date") or "")
+    if re.fullmatch(r"\d{8}", upload_date):
+        return datetime.strptime(upload_date, "%Y%m%d").replace(
+            tzinfo=timezone.utc
+        ).isoformat()
+    return ""
 
 
 class YouTubeDiscovery:
@@ -82,6 +98,114 @@ class YouTubeDiscovery:
             except RuntimeError:
                 pass
         return self._discover_topic_with_ytdlp(topic)
+
+    def discover_related_topics(
+        self,
+        topics: list[str],
+        *,
+        limit: int,
+        seed: str,
+        max_topic_queries: int = 4,
+        excluded_source_ids: set[str] | None = None,
+        excluded_channel_ids: set[str] | None = None,
+    ) -> list[Candidate]:
+        """Build a seeded random pool from searches matching this batch's topics."""
+        normalized_topics = list(
+            dict.fromkeys(
+                value.strip()
+                for value in topics
+                if value and value.strip()
+            )
+        )
+        if not normalized_topics:
+            raise ValueError("related YouTube discovery requires at least one topic")
+        if limit < 1:
+            raise ValueError("related YouTube discovery limit must be positive")
+
+        rng = random.Random(seed)
+        rng.shuffle(normalized_topics)
+        active_topics = normalized_topics[: max(1, max_topic_queries)]
+        blocked_sources = set(excluded_source_ids or set())
+        blocked_channels = set(excluded_channel_ids or set())
+        pool_by_source: dict[str, Candidate] = {}
+        errors: list[str] = []
+        for topic in active_topics:
+            try:
+                candidates = self.discover_topic(topic)
+            except Exception as exc:
+                errors.append(f"{topic}: {type(exc).__name__}: {exc}"[-1000:])
+                continue
+            for candidate in candidates:
+                channel_id = str(
+                    (candidate.metadata or {}).get("channel_id")
+                    or candidate.creator_id
+                    or ""
+                )
+                if (
+                    not candidate.source_id
+                    or not channel_id
+                    or candidate.source_id in blocked_sources
+                    or channel_id in blocked_channels
+                ):
+                    continue
+                metadata = dict(candidate.metadata or {})
+                metadata.update(
+                    {
+                        "selection_origin": "youtube_related_topic",
+                        "selection_matched_topic": topic,
+                        "selection_search_topics": active_topics,
+                    }
+                )
+                candidate.metadata = metadata
+                pool_by_source.setdefault(candidate.source_id, candidate)
+
+        pool = list(pool_by_source.values())
+        if self.api_key and pool:
+            statistics = self._channel_statistics_batch(
+                list(
+                    dict.fromkeys(
+                        str((item.metadata or {}).get("channel_id") or item.creator_id)
+                        for item in pool
+                        if (item.metadata or {}).get("channel_id") or item.creator_id
+                    )
+                )
+            )
+            for candidate in pool:
+                channel_id = str(
+                    (candidate.metadata or {}).get("channel_id")
+                    or candidate.creator_id
+                    or ""
+                )
+                channel = statistics.get(channel_id) or {}
+                if channel:
+                    metadata = dict(candidate.metadata or {})
+                    metadata.update(
+                        {
+                            "creator_subscriber_count": int(
+                                channel.get("subscriber_count") or 0
+                            ),
+                            "creator_subscriber_count_hidden": bool(
+                                channel.get("subscriber_count_hidden")
+                            ),
+                            "creator_channel_view_count": int(
+                                channel.get("channel_view_count") or 0
+                            ),
+                            "creator_channel_video_count": int(
+                                channel.get("channel_video_count") or 0
+                            ),
+                        }
+                    )
+                    candidate.metadata = metadata
+
+        if len(pool) < limit:
+            detail = "; ".join(errors[-4:]) or "no provider errors"
+            raise RuntimeError(
+                "could not construct the related-topic YouTube pool; "
+                f"required={limit}, available={len(pool)}, "
+                f"topics={active_topics}, errors={detail}"
+            )
+        rng.shuffle(pool)
+        return pool[:limit]
 
     def search_creators(self, query: str, limit: int = 8) -> list[dict[str, Any]]:
         normalized = query.strip()
@@ -334,6 +458,12 @@ class YouTubeDiscovery:
             source_id = item.get("id", "")
             if not source_id:
                 continue
+            thumbnails = item.get("thumbnails") or []
+            thumbnail = item.get("thumbnail") or (
+                thumbnails[-1].get("url", "") if thumbnails else ""
+            )
+            if not thumbnail:
+                thumbnail = f"https://i.ytimg.com/vi/{source_id}/hqdefault.jpg"
             metadata = {
                 "discovery": "yt-dlp-flat-playlist",
                 "creator_subscriber_count": int(
@@ -357,12 +487,10 @@ class YouTubeDiscovery:
                     creator_name=creator["name"],
                     title=item.get("title", ""),
                     topic=(creator.get("topics") or ["followed"])[0],
-                    published_at=item.get("timestamp")
-                    and datetime.fromtimestamp(item["timestamp"], timezone.utc).isoformat()
-                    or "",
+                    published_at=ytdlp_published_at(item),
                     duration_seconds=int(item.get("duration") or 0),
                     views=int(item.get("view_count") or 0),
-                    thumbnail_url=item.get("thumbnail") or "",
+                    thumbnail_url=thumbnail,
                     license_status=LicenseStatus(creator.get("license_status", "unknown")),
                     authorization_ref=creator.get("authorization_ref", ""),
                     metadata=metadata,
@@ -403,6 +531,8 @@ class YouTubeDiscovery:
             thumbnail = item.get("thumbnail") or (
                 thumbnails[-1].get("url", "") if thumbnails else ""
             )
+            if not thumbnail:
+                thumbnail = f"https://i.ytimg.com/vi/{source_id}/hqdefault.jpg"
             channel_id = item.get("channel_id") or item.get("uploader_id") or ""
             output.append(
                 Candidate(
@@ -414,19 +544,19 @@ class YouTubeDiscovery:
                     creator_name=item.get("channel") or item.get("uploader") or "",
                     title=item.get("title", ""),
                     topic=topic,
-                    published_at=item.get("timestamp")
-                    and datetime.fromtimestamp(
-                        item["timestamp"], timezone.utc
-                    ).isoformat()
-                    or "",
+                    published_at=ytdlp_published_at(item),
                     duration_seconds=int(item.get("duration") or 0),
                     views=int(item.get("view_count") or 0),
                     thumbnail_url=thumbnail,
                     license_status=LicenseStatus.UNKNOWN,
                     metadata={
                         "channel_id": channel_id,
+                        "channel_url": item.get("channel_url")
+                        or item.get("uploader_url")
+                        or "",
                         "discovery": "yt-dlp-search-fallback",
                         "api_fallback": True,
+                        "source_description": item.get("description") or "",
                     },
                 )
             )

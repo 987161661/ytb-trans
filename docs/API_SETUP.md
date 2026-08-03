@@ -1,55 +1,77 @@
-# API 申请与安全配置
+# API、凭据与封面运行环境
+
+状态基线：**2026-08-01**。真实 Key、Cookie 和账号会话只保存在本机，不应写入本文、
+`config.toml`、日志、截图或 Git。
+
+## 凭据读取顺序
+
+YouTube 和 MiniMax 都优先读取配置所指向的环境变量，其次读取当前 Windows 用户的
+系统凭据库；主环境没有 `keyring` 时才使用当前用户绑定的 DPAPI 文件
+`data/credentials.dpapi.json`。
+
+状态和就绪接口只显示脱敏信息，不返回 Key 或 Cookie。保存凭据后应重新启动长期运行
+的 Web/Worker 进程，避免旧进程继续持有过期环境。
 
 ## YouTube Data API v3
 
-本项目当前只读取公开视频和频道元数据，使用 API Key 即可，不需要 OAuth。
+本项目只读取公开视频、频道和搜索元数据，API Key 即可；不代表项目获得了视频内容
+的转载权。
 
 官方入口：
 
-1. [YouTube Data API v3 入门](https://developers.google.com/youtube/v3/getting-started)
-2. [在 Google Cloud 启用 YouTube Data API v3](https://console.cloud.google.com/apis/library/youtube.googleapis.com)
-3. [创建 API Key](https://console.cloud.google.com/apis/credentials)
-4. [API 参考](https://developers.google.com/youtube/v3/docs)
+- [YouTube Data API 概览](https://developers.google.com/youtube/v3/getting-started)
+- [YouTube Data API 参考](https://developers.google.com/youtube/v3/docs)
+- [Google Cloud API Library](https://console.cloud.google.com/apis/library/youtube.googleapis.com)
+- [Google Cloud Credentials](https://console.cloud.google.com/apis/credentials)
 
-操作步骤：
+配置示例：
 
-1. 登录 Google Cloud Console，新建或选择项目。
-2. 在 API Library 中启用 `YouTube Data API v3`。
-3. 进入 Credentials，创建 API Key。
-4. 给 Key 增加 API 限制，只允许调用 YouTube Data API v3。
-5. 如果部署服务器有固定出口 IP，再增加 IP 地址限制。
-6. 使用项目命令将密钥保存到 Windows 凭据存储：
+```toml
+[youtube]
+api_key_env = "YOUTUBE_DATA_API_KEY"
+region_code = "US"
+relevance_language = "zh-Hans"
+max_results = 25
+```
+
+推荐保存与验证：
 
 ```powershell
 transfer-hub youtube-save-key
-```
-
-验证：
-
-```powershell
 transfer-hub youtube-status
 transfer-hub youtube-probe
 ```
 
-项目优先使用系统 `keyring`；当主环境尚未安装 `keyring` 时，使用当前 Windows
-用户绑定的 DPAPI 加密文件 `data/credentials.dpapi.json`。不要把 Key 写入
-`config.toml`、截图、日志或 Git 仓库。
+临时环境变量：
+
+```powershell
+$env:YOUTUBE_DATA_API_KEY = "你的 Key"
+```
+
+删除本机凭据：
+
+```powershell
+transfer-hub youtube-delete-key
+```
+
+主题发现和视频雷达需要官方 API。关注频道发现没有 Key 时可以尝试 `yt-dlp`，但这不是
+所有搜索功能的等价替代。
 
 ## MiniMax
 
+必须同时确认区域和 Key 产品：
+
+- `region = "cn"`：中国区；`region = "global"`：国际区；
+- `credential_product = "token_plan"` 或 `pay_as_you_go`；两类 Key 不可互换。
+
 官方入口：
 
-- [中国区 API Key 前置准备](https://platform.minimaxi.com/docs/guides/quickstart-preparation)
-- [中国区 Token Plan 快速接入](https://platform.minimaxi.com/docs/token-plan/quickstart)
-- [中国区 OpenAI 兼容对话接口](https://platform.minimaxi.com/docs/api-reference/text-chat-openai)
-- [国际区 OpenAI 兼容对话接口](https://platform.minimax.io/docs/api-reference/text-chat-openai)
+- [MiniMax API 前置准备](https://platform.minimaxi.com/docs/guides/quickstart-preparation)
+- [Token Plan 概要](https://platform.minimaxi.com/docs/token-plan/intro)
+- [中国区 OpenAI 兼容接口](https://platform.minimaxi.com/docs/api-reference/text-chat-openai)
+- [国际区 OpenAI 兼容接口](https://platform.minimax.io/docs/api-reference/text-chat-openai)
 
-接入前必须确认两个值：
-
-1. 账户区域：`cn`（中国区）或 `global`（国际区）。
-2. Key 产品：`token_plan` 或 `pay_as_you_go`。两类 Key 不互通。
-
-编辑本地 `config.toml`：
+配置示例：
 
 ```toml
 [minimax]
@@ -59,77 +81,57 @@ credential_product = "token_plan"
 api_key_env = "MINIMAX_API_KEY"
 model = "MiniMax-M3"
 timeout_seconds = 60
+max_transient_attempts = 6
 ```
 
-推荐使用 Windows 凭据库保存新密钥，命令会隐藏输入：
+保存、验证和删除：
 
 ```powershell
 transfer-hub minimax-save-key
+transfer-hub minimax-status
+transfer-hub minimax-probe
+transfer-hub minimax-delete-key
 ```
 
-也可以只在当前终端临时注入：
+临时注入：
 
 ```powershell
 $env:MINIMAX_API_KEY = "你的 Key"
 ```
 
-环境变量优先于凭据库。删除凭据库中的 Key：
+`minimax-probe` 会执行一个小型真实生成请求并验证结构契约，可能消耗少量额度。只
+保存 Key 或只成功获取模型列表不代表生产生成可用。
 
-```powershell
-transfer-hub minimax-delete-key
+MiniMax 当前用于：选题 Agent、候选标题/简介、视频雷达展示标题、字幕翻译、发音或
+语义配音计划、封面视觉理解和排版选择。各阶段有独立输入哈希，不能把一个阶段的结果
+当作另一个阶段的正式产物。
+
+## 视频雷达标题翻译
+
+`youtube.radar` 每批最多翻译 8 个标题。只有完整、顺序一致的批次才写入候选元数据：
+
+```text
+metadata.radar_title_translation
+  protocol = youtube-radar-title-zh-cn-v1
+  title_zh = ...
+  display_scope = youtube_radar_only
 ```
 
-先检查脱敏状态，再执行真实生成探针：
+失败批次记录错误并在后续扫描时重试。候选 `title` 不变；正常制作始终从原始 YouTube
+标题和完整字幕重新生成 B 站物料。
 
-```powershell
-transfer-hub minimax-status
-transfer-hub minimax-probe
-```
+## MiniMax + ComfyUI 封面链路
 
-探针通过后，才对候选运行智能体：
+AI 封面生产路径：
 
-```powershell
-transfer-hub enrich <candidate-id>
-transfer-hub prepare <candidate-id>
-```
+1. 下载原始缩略图为 `origin_cover.jpg`；
+2. MiniMax `understand_image` 识别文字、主体、构图和风格；
+3. 本机 ComfyUI/Flux 只清除需要替换的原文字；
+4. MiniMax 生成并选择三套中文排版；
+5. Pillow 使用本机中文字体确定性渲染；
+6. 校验尺寸、文件和输入指纹后注册正式 `cover`。
 
-`minimax-probe` 与生产使用同一个 `/v1/chat/completions` 适配器，发送一个小型真实
-生成请求，并要求结果满足 `OK` 契约。模型列表成功或仅保存配置不算接入成功。
-
-## MiniMax + Seedream 5.0 Pro 视频封面本地化
-
-封面工作流严格按以下顺序执行：
-
-1. 下载候选视频的原始缩略图并保存为 `origin_cover.jpg`；
-2. 调用 MiniMax Token Plan 官方 `understand_image` 工具查看原封面，识别图内文字、
-   主体、构图、配色和字体风格，并生成结构化中文本地化方案；
-3. 把原封面和 MiniMax 生成的编辑提示词一起提交给 Seedream 5.0 Pro；
-4. Seedream 输出包含中文文字的完整封面 `cover.png`；
-5. 将 `cover.png` 注册为候选的正式 `cover` 产物，后续视频制作和发布直接使用。
-
-这里不会再让 Seedream 只生成背景，也不会由 Pillow 在本地叠加标题。目标是尽量保留
-原封面的视觉设计，只替换和本地化图内文字。
-
-MiniMax 图片理解使用 Token Plan Key 和官方 `minimax-coding-plan-mcp`；
-Seedream 支持火山方舟中国区和 BytePlus 国际区。中国区使用
-`cn-beijing` + `doubao-seedream-5-0-pro-260628`；国际区使用
-`ap-southeast-1`/`eu-west-1` + `dola-seedream-5-0-pro-260628`。
-
-1. 在 BytePlus ModelArk 控制台启用模型并创建 API Key。
-2. 在启动服务的同一终端注入密钥：
-
-```powershell
-$env:MINIMAX_API_KEY = "你的 MiniMax Token Plan Key"
-$env:ARK_API_KEY = "你的 Key"
-```
-
-也可以把 Seedream Key 保存到操作系统凭据库，避免每次启动服务都设置环境变量：
-
-```powershell
-transfer-hub seedream-save-key
-```
-
-3. 编辑本地 `config.toml`：
+示例配置：
 
 ```toml
 [cover]
@@ -138,54 +140,63 @@ height = 1080
 brand = "知识译站"
 accent = "#00A1D6"
 ai_enabled = true
-api_key_env = "ARK_API_KEY"
-region = "cn-beijing"
-model = "doubao-seedream-5-0-pro-260628"
-request_size = "2K"
-timeout_seconds = 180
-watermark = false
+
+[cover_typography]
+comfyui_url = "http://127.0.0.1:8188"
+timeout_seconds = 1200
+unet = "flux-2-klein-base-4b.safetensors"
+clip = "qwen_3_4b.safetensors"
+vae = "flux2-vae.safetensors"
+steps = 20
 
 [minimax]
-enabled = true
-region = "cn"
-credential_product = "token_plan"
-api_key_env = "MINIMAX_API_KEY"
-model = "MiniMax-M3"
 vision_command = "uvx"
 vision_package = "minimax-coding-plan-mcp"
 vision_timeout_seconds = 120
 ```
 
-4. 对已入库候选生成或重新生成封面：
+生成：
 
 ```powershell
 transfer-hub generate-cover <candidate-id>
 transfer-hub generate-cover <candidate-id> `
   --reference "D:\references\style.png" `
-  --prompt "只做中文本地化，不改变人物、构图、配色和字体风格"
+  --prompt "只做中文本地化，不改变人物、构图和配色"
 ```
 
-智能体也可以调用本项目 API：
+API：
 
 ```http
 POST /candidates/{candidate_id}/cover
 Content-Type: application/json
 
 {
-  "prompt": "只做中文本地化，不改变人物、构图、配色和字体风格",
+  "prompt": "只做中文本地化，不改变人物、构图和配色",
   "reference_image": "D:\\references\\style.png"
 }
 ```
 
-不传 `reference_image` 时，系统使用候选记录中的 `thumbnail_url`；两者都为空时
-直接失败，不允许退化为文生图。最终产物包括 `origin_cover.jpg`、
-`cover_localization_plan.json`、`cover_prompt.final.txt`、`cover.png` 和
-`cover_generation.json`。MiniMax 方案和 Seedream 成图分别缓存；后一个阶段失败时
-不会重复调用前一个阶段。启用 AI 封面但缺少任一 Key、参考图下载失败或生成结果无效
-时，阶段会明确失败并写入运行回执，不会静默退回旧模板。
+没有显式参考图时使用候选 `thumbnail_url`；两者都不存在时明确失败，不允许退化成无关
+文生图。视觉理解、清底、排版和最终渲染分别缓存，后段失败不会重跑哈希匹配的前段。
 
-官方参考：
+## B 站会话
 
-- https://docs.byteplus.com/en/docs/ModelArk/1541523
-- https://docs.byteplus.com/api/docs/ModelArk/1824121
-- https://platform.minimaxi.com/docs/guides/token-plan-mcp-guide
+B 站登录不使用上述 API Key。控制台通过以下入口管理本机登录会话：
+
+- `GET /settings/bilibili-auth`；
+- `POST /settings/bilibili-auth/start`；
+- `GET /settings/bilibili-auth/qr`；
+- `GET /bilibili/publisher/status`；
+- `POST /bilibili/publisher/probe`。
+
+二维码和 Cookie 不应复制进文档。发布探针可能访问外部服务，真实投稿仍要求
+`app.publish_enabled=true` 和完整质量门禁。
+
+## 一次性就绪检查
+
+```powershell
+$env:PYTHONPATH = "src"
+.\.venv\Scripts\python.exe -m transfer_hub.cli readiness
+```
+
+同等 API 为 `GET /readiness`。就绪只说明技术依赖可用，不证明内容授权有效。

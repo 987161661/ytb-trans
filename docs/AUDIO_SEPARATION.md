@@ -1,5 +1,8 @@
 # 人声与背景声分离
 
+状态基线：**2026-08-03**。这是 YouToMe 本地化引擎的正式插件阶段
+`bs-roformer.audio-separator`；YouDub 引擎拥有自己的内部产物契约。
+
 ## 当前生产候选
 
 项目使用 `audio-separator==0.44.5`，首选 `instrumental_clean` 预设。该预设组合：
@@ -38,20 +41,24 @@ SAM Audio Base 的 Windows 兼容运行产生噪声音轨，完整 WSL 官方环
 
 ## 生产工作流
 
-`audio_separator` 现在是本地化流程中的固定阶段，不是可静默跳过的降级选项：
+启用 `[audio_separator].enabled=true` 时，该阶段是 YouToMe 本地化的固定阶段，不是可
+静默跳过的降级选项：
 
 ```text
 origin_video.mp4
   -> audio_separation/background_preserved.wav
-  -> MiniMax 中文 tts_final_audio.wav
+  -> VoxCPM 中文配音总轨
   -> FFmpeg amix + alimiter
   -> video_with_tts.mp4
   -> KrillinAI 中文字幕渲染
 ```
 
+中文字幕准备与音轨分离在同一候选内并行，但两者共享一次受候选锁保护的源视频下载，
+不会让两个 `yt-dlp` 同时争用 `.part` 文件。
+
 阶段版本为 `bs-roformer-instrumental-clean-v1`。输入视频 SHA-256、模型清单
 SHA-256、预设、CUDA 运行时、耗时和输出指标均记录在
-`audio_separator_receipt.json`。相同输入和阶段版本重试时复用完整输出；TTS 或字幕渲染
+`audio_separator_receipt.json`。相同输入和阶段版本重试时复用完整输出；配音或字幕渲染
 失败不会导致分离阶段重跑。
 
 FFmpeg shim 存放在共享的 `work/audio_separator_runtime/bin`，不再为每个候选
@@ -60,3 +67,7 @@ FFmpeg shim 存放在共享的 `work/audio_separator_runtime/bin`，不再为每
 后台把该环节记录为 `audio_separate`，产物类型为 `background_audio`、
 `removed_speech` 和 `audio_separation_receipt`。可通过
 `POST /jobs/candidates/{candidate_id}/audio-separation` 单独重试。
+
+生产子任务通过 SQLite 的 `gpu.primary` 加权租约申报默认 8 GiB，与配音渲染和封面
+共同受 20 GiB 总预算约束。预算足够时分轨可以与其他低占用 GPU 工作并行；预算不足时
+任务会延期而不是争抢显卡。独立手工调用底层脚本不受该队列租约保护。

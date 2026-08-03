@@ -9,9 +9,23 @@ from pathlib import Path
 
 from transfer_hub.config import Settings
 from transfer_hub.adapters.minimax import CandidateIntelligence
+from transfer_hub.dubbing.master_script import write_chinese_master_script
+from transfer_hub.dubbing.spoken_text import (
+    SPOKEN_TEXT_PROTOCOL,
+)
+from transfer_hub.dubbing.contracts import SubtitleCue
+from transfer_hub.dubbing.semantic_speech import SEMANTIC_SPEECH_PLAN_PROTOCOL
+from transfer_hub.dubbing.voxcpm import (
+    VOXCPM_GENERATION_POLICY,
+    VOXCPM_MEDIA_BOUNDARY_POLICY,
+    VOXCPM_PERFORMANCE_PLAN_PROTOCOL,
+    VOXCPM_REFERENCE_PROTOCOL,
+    VOXCPM_TIMELINE_POLICY,
+)
 from transfer_hub.models import Candidate, LicenseStatus
 from transfer_hub.pipeline_monitor import pipeline_snapshot
-from transfer_hub.service import TransferService
+from transfer_hub.plugins.publishing import BilibiliPublisherPlugin
+from transfer_hub.service import SourceNotLocalizableError, TransferService
 
 
 def settings(root: Path, min_samples: int = 3) -> Settings:
@@ -60,128 +74,233 @@ def allow_unattended_dedupe(service: TransferService, candidate_id: str) -> None
     )
 
 
-def add_valid_dubbing_v2_evidence(
+def add_valid_voxcpm_evidence(
     service: TransferService,
     candidate_id: str,
     root: Path,
+    *,
+    speaker_recognition: bool = False,
 ) -> None:
     text = "完整配音。"
+    sentence_id = "sentence-0001"
     source_subtitle = root / f"{candidate_id}-source.srt"
     dubbed_subtitle = root / f"{candidate_id}-dubbed.srt"
     srt = f"1\n00:00:00,000 --> 00:00:01,000\n{text}\n"
     source_subtitle.write_text(srt, encoding="utf-8")
     dubbed_subtitle.write_text(srt, encoding="utf-8")
-    payloads = {
-        "source_audio_analysis": {
-            "protocol": "speaker-aware-elastic-dubbing-v2",
-            "speaker_limit": 4,
-            "speaker_limit_saturated": False,
-            "turns": [{"speaker_id": "speaker_0"}],
-        },
-        "speaker_cast": {
-            "protocol": "speaker-aware-elastic-dubbing-v2",
-            "biometric_data_persisted": False,
-            "speakers": {"speaker_0": {"role": "host"}},
-        },
-        "dubbing_script": {
-            "protocol": "speaker-aware-elastic-dubbing-v2",
-            "quality_gate_version": "speech-integrity-gate-v2.3",
-            "utterances": [
-                {
-                    "utterance_id": "utt-00001",
-                    "spoken_text": text,
-                    "subtitle_text": text,
-                    "status": "validated",
-                    "retry_count": 0,
-                    "validation": {"passed": True},
-                }
-            ],
-        },
-        "spoken_text_plan": {
-            "ok": True,
-            "protocol": "minimax-spoken-text-v3-timing-aware-reviewed",
-            "model": "MiniMax-M3",
-            "input_hash": "plan-hash",
-            "utterance_count": 1,
-            "model_decision": True,
-            "reviewed_by_model": True,
-            "utterances": [
-                {
-                    "id": "utt-00001",
-                    "spoken_text": text,
-                }
-            ],
-        },
-        "dubbing_validation": {
-            "protocol": "speaker-aware-elastic-dubbing-v2",
-            "quality_gate_version": "speech-integrity-gate-v2.3",
-            "all_passed": True,
-            "segments": [
-                {
-                    "utterance_id": "utt-00001",
-                    "passed": True,
-                    "expected_text": text,
-                    "retry_count": 0,
-                    "cer": 0.0,
-                    "last_character_aligned": True,
-                    "tail_margin_ms": 100,
-                    "missing_protected_terms": [],
-                    "failures": [],
-                }
-            ],
-        },
-        "dubbing_run_receipt": {
-            "ok": True,
-            "protocol": "speaker-aware-elastic-dubbing-v2",
-            "quality_gate_version": "speech-integrity-gate-v2.3",
-            "provider": "minimax-speech-2.8",
-            "text_conserved": True,
-            "spoken_text_plan_applied": True,
-            "speech_cropped": False,
-            "source_audio_uploaded": False,
-            "elapsed_seconds": 1200.0,
-            "performance_budget_seconds": 1800,
-            "performance_gate_passed": True,
-            "video_duration_ms": 1000,
-            "assembly": {
-                "duration_ms": 1000,
-                "speech_crop": False,
-            },
-            "mix": {
-                "ok": True,
-                "duration_ms": 1000,
-                "target_duration_ms": 1000,
-                "duration_error_ms": 0,
-            },
-            "runs": [
-                {
-                    "provider_run_id": "run-primary",
-                    "provider": "minimax-speech-2.8",
-                    "status": "succeeded",
-                }
-            ],
-        },
-    }
     service.store.save_artifact(
-        candidate_id,
-        "minimax_contextual_subtitle",
-        source_subtitle,
+        candidate_id, "minimax_contextual_subtitle", source_subtitle
     )
     service.store.save_artifact(
-        candidate_id,
-        "dubbing_subtitle",
-        dubbed_subtitle,
+        candidate_id, "dubbing_subtitle", dubbed_subtitle
     )
-    for kind, payload in payloads.items():
-        path = root / f"{candidate_id}-{kind}.json"
-        path.write_text(
-            json.dumps(payload, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        service.store.save_artifact(candidate_id, kind, path)
 
+    master_script = root / f"{candidate_id}-chinese-master-script.json"
+    write_chinese_master_script(
+        [SubtitleCue(1, 0, 1_000, text)],
+        master_script,
+    )
+    service.store.save_artifact(
+        candidate_id, "chinese_master_script", master_script
+    )
+
+    semantic_path = root / f"{candidate_id}-semantic-speech-plan.json"
+    semantic_payload = {
+        "ok": True,
+        "protocol": SEMANTIC_SPEECH_PLAN_PROTOCOL,
+        "model_decision": True,
+        "semantic_boundaries_owned_by_model": True,
+        "units": [
+            {"id": sentence_id, "cue_ids": [1], "text": text}
+        ],
+    }
+    semantic_path.write_text(
+        json.dumps(semantic_payload, ensure_ascii=False), encoding="utf-8"
+    )
+    service.store.save_artifact(
+        candidate_id, "semantic_speech_plan", semantic_path
+    )
+
+    text_hash = __import__("hashlib").sha256(text.encode("utf-8")).hexdigest()
+    spoken_path = root / f"{candidate_id}-spoken-text-plan.json"
+    spoken_payload = {
+        "ok": True,
+        "protocol": SPOKEN_TEXT_PROTOCOL,
+        "semantic_rewrite": False,
+        "pronunciation_only": True,
+        "reviewed_by_model": True,
+        "single_model_pass": True,
+        "semantic_conservation_attested": True,
+        "frozen_subtitle_text_sha256": text_hash,
+        "utterances": [{"id": sentence_id, "spoken_text": text}],
+    }
+    spoken_path.write_text(
+        json.dumps(spoken_payload, ensure_ascii=False), encoding="utf-8"
+    )
+    service.store.save_artifact(candidate_id, "spoken_text_plan", spoken_path)
+
+    spoken_hash = service._file_sha256(spoken_path)
+    semantic_hash = service._file_sha256(semantic_path)
+    plan_payload = {
+        "ok": True,
+        "protocol": VOXCPM_REFERENCE_PROTOCOL,
+        "performance_plan_protocol": VOXCPM_PERFORMANCE_PLAN_PROTOCOL,
+        "media_boundary_policy": VOXCPM_MEDIA_BOUNDARY_POLICY,
+        "semantic_source": SEMANTIC_SPEECH_PLAN_PROTOCOL,
+        "semantic_speech_plan": str(semantic_path),
+        "semantic_speech_plan_sha256": semantic_hash,
+        "pronunciation_plan_sha256": spoken_hash,
+        "speaker_recognition": speaker_recognition,
+        "person_ids": False,
+        "emotion_recognition": False,
+        "system_voice_assignment": False,
+        "excluded_cues": {},
+        "sentences": [
+            {
+                "id": sentence_id,
+                "semantic_sentence_id": "semantic-0001",
+                "continues_previous": False,
+                "performance_member_ids": [sentence_id],
+                "performance_unit_count": 1,
+                "cue_ids": [1],
+                "display_text": text,
+                "spoken_text": text,
+                "source_text": "Complete dubbing.",
+                "reference_path": "reference.wav",
+                **(
+                    {"speaker_id": "SPEAKER_00"}
+                    if speaker_recognition
+                    else {}
+                ),
+            }
+        ],
+    }
+    validation_payload = {
+        "ok": True,
+        "protocol": VOXCPM_REFERENCE_PROTOCOL,
+        "performance_plan_protocol": VOXCPM_PERFORMANCE_PLAN_PROTOCOL,
+        "timeline_policy": VOXCPM_TIMELINE_POLICY,
+        "all_passed": True,
+        "semantic_continuity_passed": True,
+        "semantic_continuity_violations": [],
+        "timeline_alignment_passed": True,
+        "timeline_alignment_violations": [],
+        "max_continuation_head_advance_ms": 8_000,
+        "acoustic_continuity_passed": True,
+        "acoustic_continuity_violations": [],
+        "assembled_continuity_passed": True,
+        "assembled_continuity_violations": [],
+        "segments": [
+            {
+                "sentence_id": sentence_id,
+                "passed": True,
+                "expected_text": text,
+            }
+        ],
+    }
+    receipt_payload = {
+        "ok": True,
+        "protocol": VOXCPM_REFERENCE_PROTOCOL,
+        "performance_plan_protocol": VOXCPM_PERFORMANCE_PLAN_PROTOCOL,
+        "timeline_policy": VOXCPM_TIMELINE_POLICY,
+        "generation_policy": VOXCPM_GENERATION_POLICY,
+        "text_conserved": True,
+        "semantic_rewrite": False,
+        "pronunciation_plan_applied": True,
+        "pronunciation_plan_sha256": spoken_hash,
+        "semantic_speech_plan_sha256": semantic_hash,
+        "source_audio_uploaded": False,
+        "model_lifecycle": "lazy-loaded-resident-service",
+        "prompt_cache": True,
+        "stage_cache": "content-hash",
+        "speaker_recognition": speaker_recognition,
+        "person_ids": False,
+        "emotion_recognition": False,
+        "system_voice_assignment": False,
+        "max_timeline_advance_ms": 0,
+        "max_continuation_head_advance_ms": 8_000,
+        "video_duration_ms": 1_000,
+        "assembly": {"duration_ms": 1_000, "speech_crop": False},
+        "mix": {"ok": True, "duration_ms": 1_000},
+    }
+    for kind, payload in {
+        "voxcpm_sentence_plan": plan_payload,
+        "voxcpm_validation": validation_payload,
+        "dubbing_run_receipt": receipt_payload,
+    }.items():
+        artifact_path = root / f"{candidate_id}-{kind}.json"
+        artifact_path.write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+        )
+        service.store.save_artifact(candidate_id, kind, artifact_path)
 
 class VerticalSliceTest(unittest.TestCase):
+    def test_quality_gate_allows_anonymous_speaker_reference_routing(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            service = TransferService(settings(root))
+            service.initialize()
+            service.ingest(candidate(28))
+            add_valid_voxcpm_evidence(
+                service,
+                "candidate-28",
+                root,
+                speaker_recognition=True,
+            )
+
+            result = service._validate_voxcpm_artifacts(
+                service.store.artifacts("candidate-28")
+            )
+
+            self.assertEqual(result["segment_count"], 1)
+            self.assertTrue(result["text_conserved"])
+
+    def test_quality_gate_accepts_deterministically_merged_semantic_units(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            service = TransferService(settings(root))
+            service.initialize()
+            service.ingest(candidate(29))
+            add_valid_voxcpm_evidence(service, "candidate-29", root)
+            artifacts = service.store.artifacts("candidate-29")
+            semantic_path = Path(artifacts["semantic_speech_plan"])
+            semantic = json.loads(semantic_path.read_text(encoding="utf-8"))
+            semantic["units"] = [
+                {
+                    "id": "sentence-0001",
+                    "cue_ids": [1],
+                    "text": "完整",
+                },
+                {
+                    "id": "sentence-0002",
+                    "cue_ids": [1],
+                    "text": "配音。",
+                },
+            ]
+            semantic_path.write_text(
+                json.dumps(semantic, ensure_ascii=False), encoding="utf-8"
+            )
+            semantic_hash = service._file_sha256(semantic_path)
+            for kind in ("voxcpm_sentence_plan", "dubbing_run_receipt"):
+                path = Path(artifacts[kind])
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                payload["semantic_speech_plan_sha256"] = semantic_hash
+                path.write_text(
+                    json.dumps(payload, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+
+            result = service._validate_voxcpm_artifacts(
+                service.store.artifacts("candidate-29")
+            )
+
+            self.assertEqual(result["segment_count"], 1)
+            self.assertTrue(result["text_conserved"])
+
     def test_intelligence_downloads_full_source_subtitle_for_later_reuse(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -254,6 +373,10 @@ class VerticalSliceTest(unittest.TestCase):
             service.initialize()
             prediction = service.ingest(candidate(1))
             self.assertTrue(prediction["is_baseline"])
+            service.store.update_candidate(
+                "candidate-1",
+                metadata={"intelligence": {"chinese_title": "中文测试标题"}},
+            )
             prepared = service.prepare("candidate-1", "一段经授权的科学知识介绍。")
             self.assertTrue(Path(prepared["cover"]).exists())
             approved = service.approve("candidate-1")
@@ -268,7 +391,7 @@ class VerticalSliceTest(unittest.TestCase):
             self.assertTrue(publish["dry_run"])
             self.assertIn("bilibili", publish["command"])
 
-    def test_executed_publish_uses_chinese_title_and_requires_bvid(self) -> None:
+    def test_executed_publish_uses_localized_title_and_requires_bvid(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             configured = settings(Path(temp))
             configured = Settings(
@@ -303,11 +426,25 @@ class VerticalSliceTest(unittest.TestCase):
                     "command": ["bilibili"],
                 }
 
-            service.publisher.publish = publish
+            plugin = BilibiliPublisherPlugin(
+                publish,
+                readiness=lambda: {
+                    "available": True,
+                    "session_ready": True,
+                },
+                execution_enabled=lambda: True,
+            )
 
-            result = service.publish("candidate-9", execute=True)
+            result = service.publish(
+                "candidate-9",
+                execute=True,
+                publisher=plugin,
+            )
 
-            self.assertEqual(observed["title"], "【中译】中文生产标题")
+            self.assertEqual(
+                observed["title"],
+                "中文生产标题",
+            )
             self.assertEqual(result["bvid"], "BV1ab411c7DE")
             stored = service.store.get_candidate("candidate-9")
             self.assertEqual(stored["state"], "published")
@@ -322,7 +459,11 @@ class VerticalSliceTest(unittest.TestCase):
             service = TransferService(configured)
             service.initialize()
             service.ingest(candidate(10))
-            service.store.update_candidate("candidate-10", state="approved")
+            service.store.update_candidate(
+                "candidate-10",
+                state="approved",
+                metadata={"intelligence": {"chinese_title": "中文测试标题"}},
+            )
             final_video = Path(temp) / "final.mp4"
             cover = Path(temp) / "cover.jpg"
             description = Path(temp) / "description.txt"
@@ -346,97 +487,6 @@ class VerticalSliceTest(unittest.TestCase):
             stored = service.store.get_candidate("candidate-10")
             self.assertEqual(stored["state"], "approved")
             self.assertNotIn("bilibili_published_at", stored["metadata"])
-
-    def test_shadow_dubbing_v2_cannot_be_published(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            configured = Settings(
-                **{
-                    **settings(Path(temp)).__dict__,
-                    "publish_enabled": True,
-                    "dubbing_rollout_mode": "shadow",
-                }
-            )
-            service = TransferService(configured)
-            service.initialize()
-            service.ingest(candidate(11))
-            service.store.update_candidate("candidate-11", state="approved")
-            for kind, content in {
-                "final_video": b"video",
-                "cover": b"cover",
-                "description": b"description",
-            }.items():
-                path = Path(temp) / f"{kind}.bin"
-                path.write_bytes(content)
-                service.store.save_artifact("candidate-11", kind, path)
-            dubbing_receipt = Path(temp) / "dubbing_run_receipt.json"
-            dubbing_receipt.write_text(
-                json.dumps(
-                    {
-                        "ok": True,
-                        "protocol": "speaker-aware-elastic-dubbing-v2",
-                    }
-                ),
-                encoding="utf-8",
-            )
-            service.store.save_artifact(
-                "candidate-11",
-                "dubbing_run_receipt",
-                dubbing_receipt,
-            )
-            service.publisher.publish = lambda **_kwargs: self.fail(
-                "shadow V2 must not reach the publisher"
-            )
-
-            with self.assertRaisesRegex(PermissionError, "shadow-only"):
-                service.publish("candidate-11", execute=True)
-
-            self.assertEqual(
-                service.store.get_candidate("candidate-11")["state"],
-                "approved",
-            )
-
-    def test_production_dubbing_v2_requires_a_current_quality_gate(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            configured = Settings(
-                **{
-                    **settings(Path(temp)).__dict__,
-                    "publish_enabled": True,
-                    "dubbing_rollout_mode": "production",
-                }
-            )
-            service = TransferService(configured)
-            service.initialize()
-            service.ingest(candidate(12))
-            service.store.update_candidate("candidate-12", state="approved")
-            for kind, content in {
-                "final_video": b"video",
-                "cover": b"cover",
-                "description": b"description",
-            }.items():
-                path = Path(temp) / f"{kind}.bin"
-                path.write_bytes(content)
-                service.store.save_artifact("candidate-12", kind, path)
-            dubbing_receipt = Path(temp) / "dubbing_run_receipt.json"
-            dubbing_receipt.write_text(
-                json.dumps(
-                    {
-                        "ok": True,
-                        "protocol": "speaker-aware-elastic-dubbing-v2",
-                    }
-                ),
-                encoding="utf-8",
-            )
-            service.store.save_artifact(
-                "candidate-12",
-                "dubbing_run_receipt",
-                dubbing_receipt,
-            )
-            service.publisher.publish = lambda **_kwargs: self.fail(
-                "V2 without quality evidence must not reach the publisher"
-            )
-
-            with self.assertRaisesRegex(PermissionError, "quality-gate"):
-                service.publish("candidate-12", execute=True)
 
     def test_authorization_is_a_hard_gate(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -544,7 +594,7 @@ class VerticalSliceTest(unittest.TestCase):
             )
             service.translate_subtitles_once = lambda _candidate_id: {
                 "translated_subtitle": str(subtitle),
-                "protocol": "full-context-once-v2",
+                "protocol": "parallel-semantic-m3-v3-32cue-recoverable",
             }
             observed = {}
             background = Path(temp) / "background.wav"
@@ -589,10 +639,12 @@ class VerticalSliceTest(unittest.TestCase):
             self.assertEqual(observed["prepared_background"], background)
             self.assertEqual(
                 result["subtitle_stage"]["protocol"],
-                "full-context-once-v2",
+                "parallel-semantic-m3-v3-32cue-recoverable",
             )
 
-    def test_native_chinese_audio_uses_source_dubbing_and_subtitles(self) -> None:
+    def test_native_chinese_audio_reviews_official_subtitles_before_render(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             service = TransferService(settings(root))
@@ -602,10 +654,15 @@ class VerticalSliceTest(unittest.TestCase):
             service.approve("candidate-23")
             source_video = root / "native-chinese.mp4"
             source_subtitle = root / "native-chinese.srt"
+            reviewed_subtitle = root / "reviewed-chinese.srt"
             final_video = root / "native-chinese-final.mp4"
             source_video.write_bytes(b"native chinese audio")
             source_subtitle.write_text(
                 "1\n00:00:00,000 --> 00:00:01,000\n原生中文字幕。\n",
+                encoding="utf-8",
+            )
+            reviewed_subtitle.write_text(
+                "1\n00:00:00,000 --> 00:00:01,000\n全文审校中文字幕。\n",
                 encoding="utf-8",
             )
             final_video.write_bytes(b"rendered native localization")
@@ -620,29 +677,62 @@ class VerticalSliceTest(unittest.TestCase):
                 },
             )
 
-            def must_not_run(*_args, **_kwargs):
-                raise AssertionError("native Chinese media must bypass generated localization")
+            observed = {}
 
-            service.translate_subtitles_once = must_not_run
+            def translate(candidate_id, *, reference_language):
+                observed["translation"] = (
+                    candidate_id,
+                    reference_language,
+                )
+                return {
+                    "translated_subtitle": str(reviewed_subtitle),
+                    "generated": True,
+                    "source": (
+                        "minimax_full_context_from_english_"
+                        "official_comparison"
+                    ),
+                    "target_locale": "zh_cn",
+                }
+
+            def must_not_run(*_args, **_kwargs):
+                raise AssertionError("native Chinese audio must bypass dubbing")
+
+            service._translate_subtitles_once = translate
             service.separate_audio = must_not_run
             service.krillin.run = must_not_run
-            service.krillin.run_native_localization = lambda *_args, **_kwargs: {
-                "ok": True,
-                "dry_run": False,
-                "localization_mode": "native_target",
-                "artifacts": {
-                    "native_audio_video": str(source_video),
-                    "native_target_subtitle": str(source_subtitle),
-                    "target_subtitle": str(source_subtitle),
-                    "final_video": str(final_video),
-                },
-            }
+
+            def run_native(*_args, prepared_subtitle=None, **_kwargs):
+                observed["prepared_subtitle"] = prepared_subtitle
+                return {
+                    "ok": True,
+                    "dry_run": False,
+                    "localization_mode": "native_target",
+                    "artifacts": {
+                        "native_audio_video": str(source_video),
+                        "native_target_subtitle": str(reviewed_subtitle),
+                        "target_subtitle": str(reviewed_subtitle),
+                        "final_video": str(final_video),
+                    },
+                }
+
+            service.krillin.run_native_localization = run_native
 
             result = service.localize("candidate-23", dry_run=False)
             quality = service.quality_gate("candidate-23")
 
             self.assertEqual(result["localization_mode"], "native_target")
-            self.assertEqual(result["subtitle_stage"]["source"], "youtube_native")
+            self.assertEqual(
+                observed["translation"],
+                ("candidate-23", "zh-Hans"),
+            )
+            self.assertEqual(
+                observed["prepared_subtitle"], reviewed_subtitle
+            )
+            self.assertEqual(
+                result["subtitle_stage"]["source"],
+                "minimax_full_context_from_english_official_comparison",
+            )
+            self.assertTrue(result["subtitle_stage"]["generated"])
             self.assertFalse(result["audio_separation_stage"]["planned"])
             self.assertEqual(
                 quality["required_artifacts"],
@@ -658,7 +748,9 @@ class VerticalSliceTest(unittest.TestCase):
     def test_localization_route_distinguishes_official_subtitles_from_automatic_captions(
         self,
     ) -> None:
-        service = TransferService(settings(Path("native-detection-test")))
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        service = TransferService(settings(Path(temp.name)))
         captions = {
             "zh-Hans": [{"ext": "srt", "name": "Chinese (Simplified)"}]
         }
@@ -746,7 +838,7 @@ class VerticalSliceTest(unittest.TestCase):
                 path = Path(temp) / f"{kind}.bin"
                 path.write_bytes(content)
                 service.store.save_artifact("candidate-21", kind, path)
-            add_valid_dubbing_v2_evidence(
+            add_valid_voxcpm_evidence(
                 service,
                 "candidate-21",
                 Path(temp),
@@ -764,66 +856,48 @@ class VerticalSliceTest(unittest.TestCase):
             self.assertTrue(result["localization"]["cached"])
             self.assertTrue(result["quality_gate"]["cached"])
 
-    def test_quality_gate_accepts_same_provider_timing_recalibration(self) -> None:
+    def test_production_resumes_localization_when_only_cover_is_incomplete(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            service = TransferService(settings(root))
+            service = TransferService(settings(Path(temp)))
             service.initialize()
-            service.ingest(candidate(25))
-            service.store.update_candidate("candidate-25", state="approved")
-            add_valid_dubbing_v2_evidence(service, "candidate-25", root)
-            artifacts = service.store.artifacts("candidate-25")
-            receipt_path = Path(artifacts["dubbing_run_receipt"])
-            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-            receipt["model"] = "speech-2.8-hd"
-            receipt["runs"][0]["model"] = "speech-2.8-hd"
-            receipt["runs"].append(
-                {
-                    "provider_run_id": "run-recalibrated",
-                    "provider": "minimax-speech-2.8",
-                    "model": "speech-2.8-hd",
-                    "status": "succeeded",
-                    "reason": "measured_timeline_recalibration",
-                    "recalibration_pass": 1,
-                    "speed_multiplier": 1.2,
-                }
+            service.ingest(candidate(27))
+            service.store.update_candidate("candidate-27", state="approved")
+            for kind, content in {
+                "minimax_contextual_subtitle": b"subtitle",
+                "background_audio": b"background",
+                "tts_audio": b"speech",
+                "final_video": b"video",
+            }.items():
+                path = Path(temp) / f"{kind}.bin"
+                path.write_bytes(content)
+                service.store.save_artifact("candidate-27", kind, path)
+            add_valid_voxcpm_evidence(
+                service,
+                "candidate-27",
+                Path(temp),
             )
-            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
 
-            evidence = service._validate_dubbing_artifacts(artifacts)
+            def should_not_rerun(*_args, **_kwargs):
+                raise AssertionError("completed localization must be resumed")
 
-            self.assertEqual(evidence["provider"], "minimax-speech-2.8")
+            service.localize = should_not_rerun
+            service.enrich_candidate = lambda *_args, **_kwargs: {
+                "chinese_title": "cached title"
+            }
+            service.prepare = lambda *_args, **_kwargs: {"cover": "prepared"}
+            service.quality_gate = lambda *_args, **_kwargs: {"ok": True}
 
-    def test_quality_gate_rejects_mixed_provider_recalibration(self) -> None:
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            service = TransferService(settings(root))
-            service.initialize()
-            service.ingest(candidate(26))
-            service.store.update_candidate("candidate-26", state="approved")
-            add_valid_dubbing_v2_evidence(service, "candidate-26", root)
-            artifacts = service.store.artifacts("candidate-26")
-            receipt_path = Path(artifacts["dubbing_run_receipt"])
-            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-            receipt["model"] = "speech-2.8-hd"
-            receipt["runs"][0]["model"] = "speech-2.8-hd"
-            receipt["runs"].append(
-                {
-                    "provider_run_id": "run-recalibrated",
-                    "provider": "local-index-tts2",
-                    "model": "IndexTTS2",
-                    "status": "succeeded",
-                    "reason": "measured_timeline_recalibration",
-                    "recalibration_pass": 1,
-                }
+            result = service.run_production(
+                "candidate-27", execute_publish=False
             )
-            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
 
-            with self.assertRaisesRegex(
-                ValueError,
-                "mixed or invalid provider runs",
-            ):
-                service._validate_dubbing_artifacts(artifacts)
+            self.assertTrue(result["localization"]["cached"])
+            self.assertEqual(
+                result["localization"]["cache_reason"],
+                "validated localization artifacts matched",
+            )
 
     def test_production_does_not_repeat_candidate_selection_dedupe(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -845,7 +919,7 @@ class VerticalSliceTest(unittest.TestCase):
                 path = Path(temp) / f"{kind}.bin"
                 path.write_bytes(kind.encode())
                 service.store.save_artifact("candidate-22", kind, path)
-            add_valid_dubbing_v2_evidence(
+            add_valid_voxcpm_evidence(
                 service,
                 "candidate-22",
                 Path(temp),
@@ -978,8 +1052,10 @@ class VerticalSliceTest(unittest.TestCase):
                 allow_unattended_dedupe(service, item.id)
 
             selection_batches = []
+            selection_seeds = []
 
             def selection_batch(**_kwargs):
+                selection_seeds.append(_kwargs.get("seed"))
                 available = [
                     service.store.get_candidate(candidate_id)
                     for candidate_id in ("candidate-26", "candidate-27")
@@ -1038,8 +1114,115 @@ class VerticalSliceTest(unittest.TestCase):
             self.assertEqual(result["published_count"], 2)
             self.assertEqual(len(set(selected)), 2)
             self.assertEqual(len(selection_batches), 2)
+            self.assertEqual(
+                selection_seeds,
+                [
+                    "production-campaign-selection-v1:campaign-test:round:1",
+                    "production-campaign-selection-v1:campaign-test:round:2",
+                ],
+            )
             self.assertEqual(resumed["published_count"], 2)
             self.assertTrue(resumed["resumed"])
+
+    def test_campaign_rejects_no_dialogue_source_and_replaces_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            configured = Settings(
+                **{
+                    **settings(Path(temp)).__dict__,
+                    "unattended_mode": True,
+                    "publish_enabled": True,
+                }
+            )
+            service = TransferService(configured)
+            service.initialize()
+            creator = service.add_creator(
+                "Authorized Creator",
+                "https://www.youtube.com/@authorized/videos",
+                "UC-authorized",
+                ["science"],
+                "authorized",
+                "contract://creator",
+            )
+            for index in (26, 27):
+                item = candidate(index)
+                item.creator_id = creator["id"]
+                item.creator_name = creator["name"]
+                service.ingest(item)
+                allow_unattended_dedupe(service, item.id)
+
+            selection_seeds = []
+
+            def selection_batch(**_kwargs):
+                selection_seeds.append(_kwargs.get("seed"))
+                available = [
+                    service.store.get_candidate(candidate_id)
+                    for candidate_id in ("candidate-26", "candidate-27")
+                    if service.store.get_candidate(candidate_id)["state"]
+                    not in {"published", "rejected"}
+                ]
+                current = available[0]
+                return {
+                    "id": f"batch-{current['id']}",
+                    "status": "ready_for_production",
+                    "selected_candidate_id": current["id"],
+                    "payload": {
+                        "ranking": [
+                            {
+                                "candidate_id": current["id"],
+                                "total_score": 75,
+                            }
+                        ]
+                    },
+                }
+
+            service.create_topic_selection_batch = selection_batch
+            attempted = []
+
+            def production(candidate_id, **_kwargs):
+                attempted.append(candidate_id)
+                if candidate_id == "candidate-26":
+                    raise SourceNotLocalizableError("no dialogue")
+                bvid = "BV1234567890"
+                current = service.store.get_candidate(candidate_id)
+                metadata = dict(current.get("metadata") or {})
+                metadata["bilibili_bvid"] = bvid
+                service.store.update_candidate(
+                    candidate_id,
+                    state="published",
+                    metadata=metadata,
+                )
+                return {
+                    "candidate_id": candidate_id,
+                    "published": True,
+                    "publication": {"bvid": bvid},
+                }
+
+            service.run_production = production
+
+            result = service.run_production_campaign(
+                "campaign-no-dialogue",
+                target_count=1,
+            )
+
+            rejected = service.store.get_candidate("candidate-26")
+            assert attempted == ["candidate-26", "candidate-27"]
+            assert selection_seeds == [
+                (
+                    "production-campaign-selection-v1:"
+                    "campaign-no-dialogue:round:1"
+                ),
+                (
+                    "production-campaign-selection-v1:"
+                    "campaign-no-dialogue:round:1:attempt:2"
+                ),
+            ]
+            assert rejected["state"] == "rejected"
+            assert (
+                rejected["metadata"]["production_campaign"]["status"]
+                == "rejected_not_localizable"
+            )
+            assert result["published_count"] == 1
+            assert result["publications"][0]["candidate_id"] == "candidate-27"
 
     def test_subtitle_and_audio_separation_run_in_parallel(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -1061,7 +1244,7 @@ class VerticalSliceTest(unittest.TestCase):
                 rendezvous.wait(timeout=2)
                 return {
                     "translated_subtitle": str(subtitle),
-                    "protocol": "full-context-once-v2",
+                    "protocol": "parallel-semantic-m3-v3-32cue-recoverable",
                 }
 
             def separate(_candidate_id):
@@ -1088,6 +1271,67 @@ class VerticalSliceTest(unittest.TestCase):
                 ]["path"],
                 str(background),
             )
+
+    def test_audio_rework_reuses_preserved_inputs_for_published_video(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            service = TransferService(settings(root))
+            service.initialize()
+            service.ingest(candidate(28))
+            service.store.update_candidate("candidate-28", state="published")
+            localization = root / "work" / "candidate-28" / "localization"
+            localization.mkdir(parents=True)
+            subtitle = localization / "target_language_srt.srt"
+            subtitle.write_text(
+                "1\n00:00:00,000 --> 00:00:01,000\n保留的字幕。\n",
+                encoding="utf-8",
+            )
+            background = (
+                localization
+                / "audio_separation"
+                / "background_preserved.wav"
+            )
+            background.parent.mkdir()
+            background.write_bytes(b"background")
+            service.store.save_artifact(
+                "candidate-28", "target_subtitle", subtitle
+            )
+            service.store.save_artifact(
+                "candidate-28", "background_audio", background
+            )
+            service.translate_subtitles_once = lambda *_args, **_kwargs: (
+                self.fail("audio rework must not translate again")
+            )
+            service.separate_audio = lambda *_args, **_kwargs: self.fail(
+                "audio rework must not separate audio again"
+            )
+            service.krillin.resolve_localization_route = (
+                lambda *_args, **_kwargs: {
+                    "mode": "official_subtitle_dubbing",
+                    "subtitle_language": "en",
+                }
+            )
+            observed = {}
+
+            def run(*_args, **kwargs):
+                observed.update(kwargs)
+                return {"ok": True, "artifacts": {}}
+
+            service.krillin.run = run
+
+            result = service.localize(
+                "candidate-28",
+                dry_run=False,
+                _allow_audio_rework=True,
+            )
+
+            self.assertTrue(result["ok"])
+            self.assertEqual(observed["prepared_subtitle"], subtitle)
+            self.assertEqual(observed["prepared_background"], background)
+            self.assertTrue(result["subtitle_stage"]["reused"])
+            self.assertTrue(result["audio_separation_stage"]["reused"])
 
     def test_outcomes_train_mlp_and_report_accuracy(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

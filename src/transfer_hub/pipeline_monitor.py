@@ -8,24 +8,48 @@ from pathlib import Path
 from typing import Any
 
 from .config import Settings
+from .runtime.resources import PRIMARY_GPU_RESOURCE
 from .storage import Store
 
 
 STAGES = (
     ("acquire", "自动获取", ("youtube.radar", "radar.scan", "discovery.followed", "discovery.topic")),
     ("screen", "预测筛选", ("dedupe.all",)),
-    ("preprocess", "标题制作", ("candidate.preprocess",)),
-    ("cover", "封面生成", ()),
-    ("description", "简介与转载声明", ()),
-    ("approval", "自动门禁", ()),
+    (
+        "preprocess",
+        "标题制作",
+        ("candidate.preprocess", "candidate.production.stage.intelligence"),
+    ),
+    ("cover", "封面生成", ("candidate.production.stage.cover",)),
+    (
+        "description",
+        "简介与原作声明",
+        ("candidate.production.stage.description",),
+    ),
+    (
+        "approval",
+        "自动门禁",
+        (
+            "candidate.production.stage.approval",
+            "candidate.production.stage.final_approval",
+        ),
+    ),
     ("subtitle", "中文字幕", ("candidate.subtitle_compare",)),
     ("separation", "音轨分离", ("candidate.audio_separate",)),
-    ("dubbing", "中文配音", ("candidate.localize",)),
+    (
+        "dubbing",
+        "中文配音",
+        ("candidate.localize", "candidate.production.stage.localization"),
+    ),
     ("mix", "音轨混音", ()),
     ("render", "成片渲染", ()),
-    ("quality", "成片质检", ()),
-    ("publish", "B站发布", ()),
-    ("feedback", "下一轮搜索选题", ("production.campaign",)),
+    ("quality", "成片质检", ("candidate.production.stage.quality",)),
+    ("publish", "B站发布", ("candidate.production.stage.publish",)),
+    (
+        "feedback",
+        "下一轮搜索选题",
+        ("production.campaign", "production.campaign.selection"),
+    ),
 )
 
 ARTIFACT_STAGE = {
@@ -43,7 +67,6 @@ ARTIFACT_STAGE = {
     "audio_separation_receipt": "separation",
     "tts_audio": "dubbing",
     "tts_receipt": "dubbing",
-    "tts_chunk_plan": "dubbing",
     "dubbed_video": "mix",
     "final_video": "render",
 }
@@ -115,6 +138,24 @@ def pipeline_snapshot(
     readiness: dict[str, Any],
 ) -> dict[str, Any]:
     jobs = store.list_jobs(limit=200)
+    production_faults = store.list_production_faults(limit=100)
+    active_candidate_jobs = [
+        job
+        for job in jobs
+        if str(job.get("kind") or "").startswith("candidate.production")
+        and job.get("status") in {"queued", "running"}
+        and (job.get("payload") or {}).get("candidate_id")
+    ]
+    active_candidate_ids = {
+        str((job.get("payload") or {}).get("candidate_id") or "")
+        for job in active_candidate_jobs
+    }
+    resource_leases = store.list_resource_leases()
+    gpu_memory_in_use_gib = sum(
+        int(lease.get("units") or 1)
+        for lease in resource_leases
+        if lease.get("resource") == PRIMARY_GPU_RESOURCE
+    )
     receipts = store.list_stage_receipts(limit=300)
     candidates = store.list_candidates()
     readiness_by_name = {
@@ -141,13 +182,14 @@ def pipeline_snapshot(
         }
         if any(event["status"] == "running" for event in manual_events):
             focus_runs.append(manual_run)
+            active_candidate_ids.add(str(manual_run.get("candidate_id") or ""))
         else:
             failed_runs.append(manual_run)
 
     for job in jobs:
         internal_stage_events = (
             _production_stage_events(store, settings, job)
-            if job["kind"] == "candidate.production"
+            if str(job["kind"]).startswith("candidate.production")
             else []
         )
         if internal_stage_events:
@@ -181,13 +223,17 @@ def pipeline_snapshot(
             "duration_ms": _duration_ms(job["created_at"], job["updated_at"]),
             "attempt": job["attempts"],
             "max_attempts": job["max_attempts"],
+            "candidate_id": str(
+                (job.get("payload") or {}).get("candidate_id") or ""
+            ),
+            "run_id": str(job["id"]),
             "trace_id": job["id"],
             "error": _safe_error(job.get("last_error")),
         }
         evidence[stage].append(event)
         events.append(event)
 
-    if not focus_runs and failed_runs:
+    if not focus_runs and not active_candidate_ids and failed_runs:
         focus_runs.append(max(failed_runs, key=lambda item: item["at"]))
 
     for receipt in receipts:
@@ -211,18 +257,60 @@ def pipeline_snapshot(
         }
         evidence[stage].append(event)
         events.append(event)
+
+    for candidate_id in sorted(active_candidate_ids):
+        candidate_jobs = [
+            job
+            for job in active_candidate_jobs
+            if str((job.get("payload") or {}).get("candidate_id") or "")
+            == candidate_id
+        ]
+        candidate_job_ids = {
+            str(job.get("id") or "")
+            for job in jobs
+            if str(job.get("kind") or "").startswith("candidate.production")
+            and str((job.get("payload") or {}).get("candidate_id") or "")
+            == candidate_id
+        }
+        candidate_events = [
+            event
+            for event in events
+            if str(event.get("candidate_id") or "") == candidate_id
+            and str(event.get("run_id") or "") in candidate_job_ids
+        ]
+        latest_job = max(
+            candidate_jobs,
+            key=lambda item: str(item.get("updated_at") or ""),
+            default=None,
+        )
+        if candidate_events or latest_job:
+            focus_runs.append(
+                {
+                    "events": candidate_events,
+                    "at": max(
+                        [str(event.get("at") or "") for event in candidate_events]
+                        + [str((latest_job or {}).get("updated_at") or "")]
+                    ),
+                    "run_id": _candidate_run_id(candidate_jobs),
+                    "trace_id": _candidate_run_id(candidate_jobs)[:12],
+                    "candidate_id": candidate_id,
+                }
+            )
     artifact_counts = {key: 0 for key, _, _ in STAGES}
+    inventory = store.candidate_evidence_inventory()
+    artifact_kinds_by_candidate = inventory["artifact_kinds_by_candidate"]
     published = 0
-    outcomes = 0
     for candidate in candidates:
-        artifacts = store.artifacts(candidate["id"])
-        seen_stages = {ARTIFACT_STAGE[kind] for kind in artifacts if kind in ARTIFACT_STAGE}
+        artifact_kinds = artifact_kinds_by_candidate.get(candidate["id"], set())
+        seen_stages = {
+            ARTIFACT_STAGE[kind]
+            for kind in artifact_kinds
+            if kind in ARTIFACT_STAGE
+        }
         for stage in seen_stages:
             artifact_counts[stage] += 1
         if candidate["state"] == "published":
             published += 1
-        if store.has_outcome(candidate["id"]):
-            outcomes += 1
 
     dependencies = {
         "acquire": ("youtube_api", "tool_yt-dlp"),
@@ -233,7 +321,7 @@ def pipeline_snapshot(
         "approval": (),
         "subtitle": ("minimax_m3", "krillinai", "tool_yt-dlp", "tool_ffmpeg"),
         "separation": ("audio_separator", "tool_ffmpeg"),
-        "dubbing": ("minimax_tts",),
+        "dubbing": ("voxcpm", "dubbing_analysis_v2"),
         "mix": ("tool_ffmpeg",),
         "render": ("krillinai", "tool_ffmpeg"),
         "quality": ("tool_ffmpeg",),
@@ -242,7 +330,7 @@ def pipeline_snapshot(
     }
     counts = {
         "acquire": len(candidates),
-        "screen": sum(store.latest_prediction(c["id"]) is not None for c in candidates),
+        "screen": len(inventory["prediction_candidate_ids"]),
         "preprocess": artifact_counts["preprocess"],
         "cover": artifact_counts["cover"],
         "description": artifact_counts["description"],
@@ -257,7 +345,7 @@ def pipeline_snapshot(
         "render": artifact_counts["render"],
         "quality": artifact_counts["quality"],
         "publish": published,
-        "feedback": outcomes,
+        "feedback": len(inventory["outcome_candidate_ids"]),
     }
     stage_rows = []
     for order, (key, label, _) in enumerate(STAGES, start=1):
@@ -334,6 +422,12 @@ def pipeline_snapshot(
         )
 
     events.sort(key=lambda item: item["at"], reverse=True)
+    video_queue = _video_queue_rows(
+        active_candidate_jobs,
+        active_candidate_ids,
+        candidates,
+        events,
+    )
     all_events = events[:100]
     focus_events = (
         sorted(
@@ -368,7 +462,7 @@ def pipeline_snapshot(
     active_rows = [row for row in stage_rows if row["status"] == "running"]
     active = active_rows[0] if active_rows else None
     return {
-        "version": "pipeline-monitor-v2",
+        "version": "pipeline-monitor-v3",
         "generated_at": datetime.now().astimezone().isoformat(),
         "overall": (
             "failed"
@@ -395,7 +489,53 @@ def pipeline_snapshot(
         "focus_trace_id": focus_run and focus_run["trace_id"],
         "focus_candidate_id": focus_run and focus_run["candidate_id"],
         "focus_trace_ids": [run["trace_id"] for run in focus_runs],
+        "parallelism": {
+            "worker_concurrency": settings.worker_concurrency,
+            "campaign_wip": settings.production_campaign_wip,
+            "prepared_buffer_target": max(
+                0, settings.production_campaign_wip - 1
+            ),
+            "active_candidate_jobs": len(
+                {
+                    str(job.get("payload", {}).get("candidate_id") or "")
+                    for job in jobs
+                    if str(job["kind"]).startswith("candidate.production")
+                    and job["status"] in {"queued", "running"}
+                    and job.get("payload", {}).get("candidate_id")
+                }
+            ),
+            "gpu_memory_budget_gib": settings.gpu_memory_budget_gib,
+            "gpu_memory_in_use_gib": gpu_memory_in_use_gib,
+            "gpu_memory_available_gib": max(
+                0, settings.gpu_memory_budget_gib - gpu_memory_in_use_gib
+            ),
+            "gpu_stage_budgets_gib": {
+                "audio_separation": settings.gpu_audio_separation_gib,
+                "dubbing_render": settings.gpu_dubbing_render_gib,
+                "dubbing_resident": settings.gpu_dubbing_resident_gib,
+                "cover_generation": settings.gpu_cover_generation_gib,
+            },
+            "resource_leases": resource_leases,
+        },
         "projects": project_rows,
+        "video_queue": video_queue,
+        "fault_library": [
+            {
+                "id": fault["id"],
+                "candidate_id": fault["candidate_id"],
+                "campaign_id": fault["campaign_id"],
+                "campaign_round": fault["campaign_round"],
+                "failed_stage": fault["failed_stage"],
+                "error": _safe_error(fault["error"]),
+                "status": fault["status"],
+                "created_at": fault["created_at"],
+                "updated_at": fault["updated_at"],
+                "artifact_count": len(
+                    (fault.get("snapshot") or {}).get("artifacts") or []
+                ),
+            }
+            for fault in production_faults
+        ],
         "first_failure": first_failure,
         "stages": stage_rows,
         "events": focus_events,
@@ -403,53 +543,148 @@ def pipeline_snapshot(
     }
 
 
-def _scope_stage_rows_to_focus(
-    stage_rows: list[dict[str, Any]],
-    focus_run: dict[str, Any],
-) -> None:
-    """Project aggregate evidence onto one active production execution."""
-    focus_by_stage = {
-        str(event["stage"]): event for event in focus_run.get("events", [])
-    }
-    reached_phase = max(
-        (STAGE_PHASE.get(stage, 0) for stage in focus_by_stage),
-        default=0,
+def _candidate_run_id(jobs: list[dict[str, Any]]) -> str:
+    for job in jobs:
+        dag_job_id = str((job.get("payload") or {}).get("dag_job_id") or "")
+        if dag_job_id:
+            return dag_job_id
+    root = next(
+        (
+            job
+            for job in jobs
+            if job.get("kind")
+            in {"candidate.production", "candidate.production.dag"}
+        ),
+        None,
     )
-    for row in stage_rows:
-        historical_status = str(row["status"])
-        row["historical_status"] = historical_status
-        event = focus_by_stage.get(str(row["key"]))
-        if event:
-            status = str(event.get("status") or "")
-            row["status"] = (
-                "failed"
-                if _is_failure(status)
-                else "running"
-                if status == "running"
-                else "succeeded"
-                if status == "succeeded"
-                else "waiting"
-            )
-            row["latest_at"] = event.get("at")
-            row["last_duration_ms"] = event.get("duration_ms")
-            row["last_trace_id"] = event.get("trace_id")
-            row["last_error"] = event.get("error", "")
-            row["active_detail"] = (
-                event.get("detail") if row["status"] == "running" else None
-            )
-            row["active_candidate_id"] = (
-                event.get("candidate_id") if row["status"] == "running" else None
-            )
-            continue
-        phase = STAGE_PHASE.get(str(row["key"]), 0)
-        row["status"] = (
-            "reused"
-            if phase < reached_phase and historical_status == "succeeded"
-            else "waiting"
+    if root:
+        return str(root.get("id") or "")
+    latest = max(
+        jobs,
+        key=lambda item: str(item.get("updated_at") or ""),
+        default=None,
+    )
+    return str((latest or {}).get("id") or "")
+
+
+def _job_monitor_stage(job: dict[str, Any]) -> str:
+    stage = _stage_for_job(str(job.get("kind") or ""))
+    if stage:
+        return stage
+    stage_id = str((job.get("payload") or {}).get("stage_id") or "")
+    return {
+        "approval": "approval",
+        "localization": "dubbing",
+        "intelligence": "preprocess",
+        "cover": "cover",
+        "description": "description",
+        "final_approval": "approval",
+        "quality": "quality",
+        "publish": "publish",
+    }.get(stage_id, "approval")
+
+
+def _video_queue_rows(
+    active_jobs: list[dict[str, Any]],
+    candidate_ids: set[str],
+    candidates: list[dict[str, Any]],
+    events: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    candidate_by_id = {str(item["id"]): item for item in candidates}
+    colors = _allocate_project_colors(candidate_ids)
+    labels = {key: label for key, label, _ in STAGES}
+    rows: list[dict[str, Any]] = []
+    now = datetime.now().astimezone().isoformat()
+    for candidate_id in sorted(value for value in candidate_ids if value):
+        candidate = candidate_by_id.get(candidate_id) or {}
+        jobs = [
+            job
+            for job in active_jobs
+            if str((job.get("payload") or {}).get("candidate_id") or "")
+            == candidate_id
+        ]
+        candidate_events = [
+            event
+            for event in events
+            if str(event.get("candidate_id") or "") == candidate_id
+        ]
+        current_event = next(
+            (
+                event
+                for event in candidate_events
+                if str(event.get("status") or "") == "running"
+            ),
+            next(
+                (
+                    event
+                    for event in candidate_events
+                    if str(event.get("status") or "")
+                    in {"blocked", "failed", "dead"}
+                ),
+                None,
+            ),
         )
-        row["active_detail"] = None
-        row["active_candidate_id"] = None
-        row["last_error"] = ""
+        if current_event:
+            current_stage = str(current_event.get("stage") or "approval")
+        else:
+            current_job = min(
+                jobs,
+                key=lambda item: (
+                    {"running": 0, "blocked": 1, "queued": 2}.get(
+                        str(item.get("status") or ""), 3
+                    ),
+                    -int(item.get("priority") or 0),
+                    str(item.get("created_at") or ""),
+                ),
+                default=None,
+            )
+            current_stage = _job_monitor_stage(current_job or {})
+        statuses = {str(job.get("status") or "") for job in jobs}
+        status = (
+            "running"
+            if "running" in statuses
+            else "blocked"
+            if "blocked" in statuses
+            else "queued"
+        )
+        timestamps = [
+            str(job.get("updated_at") or "") for job in jobs if job.get("updated_at")
+        ] + [
+            str(event.get("at") or "")
+            for event in candidate_events
+            if event.get("at")
+        ]
+        starts = [
+            str(job.get("created_at") or "") for job in jobs if job.get("created_at")
+        ] or [
+            str(event.get("at") or "")
+            for event in candidate_events
+            if event.get("at")
+        ]
+        updated_at = max(timestamps, default="")
+        started_at = min(starts, default=updated_at)
+        rows.append(
+            {
+                "candidate_id": candidate_id,
+                "run_id": _candidate_run_id(jobs),
+                "title": str(candidate.get("title") or f"候选 {candidate_id[:8]}"),
+                "creator": str(candidate.get("creator_name") or ""),
+                "thumbnail_url": str(candidate.get("thumbnail_url") or ""),
+                "views": int(candidate.get("views") or 0),
+                "color": colors.get(candidate_id, PROJECT_COLORS[0]),
+                "status": status,
+                "current_stage": current_stage,
+                "current_stage_label": labels.get(current_stage, current_stage),
+                "progress": min(100, round(STAGE_PHASE.get(current_stage, 0) / 12 * 100)),
+                "started_at": started_at,
+                "updated_at": updated_at,
+                "elapsed_ms": _duration_ms(started_at, now),
+            }
+        )
+    status_order = {"running": 0, "blocked": 1, "queued": 2}
+    rows.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+    rows.sort(key=lambda item: status_order.get(str(item["status"]), 3))
+    return rows
 
 
 def _allocate_project_colors(candidate_ids: Any) -> dict[str, str]:
@@ -470,14 +705,33 @@ def _allocate_project_colors(candidate_ids: Any) -> dict[str, str]:
 def _latest_run_per_candidate(
     runs: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    latest: dict[str, dict[str, Any]] = {}
+    merged: dict[str, dict[str, Any]] = {}
     for run in runs:
         candidate_id = str(run.get("candidate_id") or "")
         key = candidate_id or str(run.get("trace_id") or "")
-        current = latest.get(key)
-        if current is None or str(run.get("at") or "") > str(current.get("at") or ""):
-            latest[key] = run
-    return list(latest.values())
+        current = merged.get(key)
+        if current is None:
+            merged[key] = {**run, "events": list(run.get("events", []))}
+            continue
+        events = [*current.get("events", []), *run.get("events", [])]
+        latest_by_stage: dict[str, dict[str, Any]] = {}
+        for event in events:
+            stage = str(event.get("stage") or "")
+            previous = latest_by_stage.get(stage)
+            if previous is None or str(event.get("at") or "") > str(
+                previous.get("at") or ""
+            ):
+                latest_by_stage[stage] = event
+        if str(run.get("at") or "") > str(current.get("at") or ""):
+            current.update(
+                {
+                    "at": run.get("at"),
+                    "run_id": run.get("run_id"),
+                    "trace_id": run.get("trace_id"),
+                }
+            )
+        current["events"] = list(latest_by_stage.values())
+    return list(merged.values())
 
 
 def _scope_stage_rows_to_runs(
@@ -803,9 +1057,9 @@ def _manual_stage_label(stage: str) -> str:
         "dedupe": "B站去重验证",
         "semantic_enrichment": "MiniMax 候选内容分析",
         "cover_generation": "封面重绘与生成",
-        "description_generation": "简介与转载声明",
+        "description_generation": "简介与原作声明",
         "approval_gate": "无人值守自动门禁",
-        "subtitle_full_context": "MiniMax 全文字幕翻译",
+        "subtitle_full_context": "MiniMax 并行语义字幕翻译",
         "audio_separation": "BS-RoFormer 音轨分离",
         "dubbing": "中文配音合成",
         "mix": "背景音与中文配音混合",
@@ -824,11 +1078,17 @@ def _manual_stage_detail(stage: str, localization_dir: Path) -> str:
     if stage == "cover_generation":
         return "正在理解原封面并生成中文封面"
     if stage == "description_generation":
-        return "正在生成中文简介与转载来源声明"
+        return "正在生成中文简介与原作来源声明"
     if stage == "approval_gate":
         return "正在核验授权、去重结果与预制作产物"
     if stage == "subtitle_full_context":
-        return "正在进行一次全文流式翻译"
+        batch_dir = localization_dir.parent / "subtitle-comparison" / "parallel_semantic"
+        plan = _read_json_file(batch_dir / "global_plan.json")
+        total = len((plan.get("plan") or {}).get("semantic_sections") or [])
+        completed = len(list(batch_dir.glob("batch-*.json")))
+        if total:
+            return f"正在并行翻译语义批次 · {completed}/{total} 批已落盘"
+        return "正在生成全文语义计划"
     if stage == "audio_separation":
         partials = list(localization_dir.glob("origin_video*.part"))
         partial_bytes = sum(path.stat().st_size for path in partials)
@@ -841,10 +1101,7 @@ def _manual_stage_detail(stage: str, localization_dir: Path) -> str:
             return "正在分离人声与背景音"
         return "正在准备原视频"
     if stage in {"dubbing", "dubbing_mix_render"}:
-        segment_dirs = (
-            localization_dir / "minimax_tts_segments",
-            localization_dir / "index_tts2_segments",
-        )
+        segment_dirs = (localization_dir / "voxcpm_segments",)
         segment_count = sum(
             len(list(directory.glob("*.receipt.json")))
             for directory in segment_dirs
@@ -862,6 +1119,14 @@ def _manual_stage_detail(stage: str, localization_dir: Path) -> str:
     if stage == "publish":
         return "正在提交B站并等待发布回执"
     return "正在处理"
+
+
+def _read_json_file(path: Path) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 def _file_size(value: int) -> str:

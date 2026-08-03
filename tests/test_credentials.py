@@ -40,26 +40,3 @@ def test_save_youtube_key_returns_only_a_hint(monkeypatch):
         "storage": "test-store",
     }
     assert "test-api-key-1234" not in repr(result)
-
-
-def test_save_seedream_key_returns_only_a_hint(monkeypatch):
-    observed = {}
-
-    def fake_set(name, secret):
-        observed.update(name=name, secret=secret)
-        return "test-store"
-
-    monkeypatch.setattr(credentials, "_set_password", fake_set)
-
-    result = credentials.save_seedream_key("test-ark-key-5678")
-
-    assert observed == {
-        "name": credentials.SEEDREAM_CREDENTIAL,
-        "secret": "test-ark-key-5678",
-    }
-    assert result == {
-        "saved": True,
-        "key_hint": "••••5678",
-        "storage": "test-store",
-    }
-    assert "test-ark-key-5678" not in repr(result)

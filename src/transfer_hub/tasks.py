@@ -6,10 +6,8 @@ import socket
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable, Mapping, Sequence
 
-from .radar import HotTopicRadar
-from .service import TransferService
 from .storage import Store
 
 
@@ -26,6 +24,7 @@ class TaskQueue:
         priority: int = 0,
         max_attempts: int = 3,
         available_at: str | None = None,
+        depends_on: Sequence[str] = (),
     ) -> dict[str, Any]:
         canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True)
         key = idempotency_key or hashlib.sha256(
@@ -39,105 +38,55 @@ class TaskQueue:
             priority=priority,
             max_attempts=max_attempts,
             available_at=available_at,
+            depends_on=tuple(dict.fromkeys(depends_on)),
+        )
+
+    def enqueue_production_slot(
+        self,
+        kind: str,
+        payload: dict[str, Any],
+        *,
+        queue_limit: int,
+        idempotency_key: str,
+        priority: int = 0,
+        max_attempts: int = 3,
+        replace_selection_job_id: str = "",
+    ) -> dict[str, Any] | None:
+        return self.store.enqueue_job_with_production_limit(
+            job_id=str(uuid.uuid4()),
+            kind=kind,
+            payload=payload,
+            idempotency_key=idempotency_key,
+            queue_limit=queue_limit,
+            priority=priority,
+            max_attempts=max_attempts,
+            replace_selection_job_id=replace_selection_job_id,
         )
 
 
 class TaskExecutor:
-    def __init__(self, service: TransferService, radar: HotTopicRadar):
-        self.service = service
-        self.radar = radar
+    """Dispatch durable jobs through an injected handler catalog."""
+
+    def __init__(
+        self,
+        handlers: Mapping[str, Callable[[dict[str, Any]], dict[str, Any]]],
+    ) -> None:
+        self._handlers = dict(handlers)
+        if any(not kind.strip() for kind in self._handlers):
+            raise ValueError("job kind must not be empty")
+        if any(not callable(handler) for handler in self._handlers.values()):
+            raise TypeError("every job handler must be callable")
+
+    @property
+    def registered_kinds(self) -> tuple[str, ...]:
+        return tuple(sorted(self._handlers))
 
     def execute(self, job: dict[str, Any]) -> dict[str, Any]:
-        payload, kind = job["payload"], job["kind"]
-        if kind == "radar.scan":
-            return self.radar.scan(
-                list(payload.get("topics") or []), int(payload.get("limit") or 100)
-            )
-        if kind == "discovery.followed":
-            return self.service.discover_followed()
-        if kind == "discovery.topic":
-            return self.service.discover_topic(str(payload["topic"]))
-        if kind == "youtube.radar":
-            return self.service.youtube_video_radar(
-                list(payload.get("categories") or []),
-                include_followed=bool(payload.get("include_followed", True)),
-                dedupe=bool(payload.get("dedupe", True)),
-            )
-        if kind == "dedupe.all":
-            return self.service.dedupe_all()
-        if kind == "selection.batch":
-            return self.service.create_topic_selection_batch(
-                seed=str(payload.get("seed") or "") or None
-            )
-        if kind == "candidate.preprocess":
-            return self.service.agent_preprocess(
-                str(payload["candidate_id"]),
-                require_dedupe=bool(payload.get("require_dedupe", True)),
-            )
-        if kind == "candidate.localize":
-            return self.service.localize(
-                str(payload["candidate_id"]),
-                dry_run=not bool(payload.get("execute", True)),
-            )
-        if kind == "production.campaign":
-            campaign_id = str(payload["campaign_id"])
-
-            def record_campaign_stage(
-                stage: str, status: str, stage_payload: dict[str, Any]
-            ) -> None:
-                safe_payload = {"campaign_id": campaign_id}
-                for key in ("round", "candidate_id", "source_id"):
-                    if key in stage_payload:
-                        safe_payload[key] = stage_payload[key]
-                error = stage_payload.get("error")
-                if error:
-                    safe_payload["error"] = str(error)[-3000:]
-                self.service.store.add_job_stage_event(
-                    job["id"], stage, status, safe_payload
-                )
-
-            return self.service.run_production_campaign(
-                campaign_id,
-                target_count=int(payload.get("target_count") or 10),
-                stage_callback=record_campaign_stage,
-            )
-        if kind == "candidate.production":
-            candidate_id = str(payload["candidate_id"])
-
-            def record_stage(
-                stage: str, status: str, stage_payload: dict[str, Any]
-            ) -> None:
-                safe_payload = {"candidate_id": candidate_id}
-                error = stage_payload.get("error")
-                if error:
-                    safe_payload["error"] = str(error)[-3000:]
-                self.service.store.add_job_stage_event(
-                    job["id"], stage, status, safe_payload
-                )
-
-            result = self.service.run_production(
-                candidate_id,
-                execute_publish=payload.get("execute_publish"),
-                stage_callback=record_stage,
-            )
-            if result.get("published"):
-                TaskQueue(self.service.store).enqueue(
-                    "discovery.followed",
-                    {"after_candidate_id": candidate_id},
-                    idempotency_key=f"post-publish-discovery:v1:{candidate_id}",
-                    priority=15,
-                    max_attempts=3,
-                )
-            return result
-        if kind == "candidate.subtitle_compare":
-            return self.service.translate_subtitles_once(
-                str(payload["candidate_id"])
-            )
-        if kind == "candidate.audio_separate":
-            return self.service.separate_audio(str(payload["candidate_id"]))
-        if kind == "monitor.once":
-            return self.service.monitor_once()
-        raise ValueError(f"unsupported job kind: {kind}")
+        kind = str(job["kind"])
+        handler = self._handlers.get(kind)
+        if handler is None:
+            raise ValueError(f"unsupported job kind: {kind}")
+        return handler(job)
 
 
 class Worker:
@@ -222,3 +171,63 @@ class Worker:
         finally:
             heartbeat_stop.set()
             heartbeat.join(timeout=max(1.0, min(self.lease_seconds, 5.0)))
+
+
+class WorkerPool:
+    """Run a bounded set of independent durable queue consumers."""
+
+    def __init__(
+        self,
+        worker_factory: Callable[[str], Worker],
+        *,
+        concurrency: int,
+        poll_seconds: float = 2.0,
+        pool_id: str | None = None,
+    ) -> None:
+        self._worker_factory = worker_factory
+        self.concurrency = max(1, min(8, int(concurrency)))
+        self.poll_seconds = max(0.2, min(float(poll_seconds), 30.0))
+        self.pool_id = pool_id or (
+            f"{socket.gethostname()}-pool-{uuid.uuid4().hex[:6]}"
+        )
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+        self.worker_ids = tuple(
+            f"{self.pool_id}-{slot + 1}" for slot in range(self.concurrency)
+        )
+
+    def start(self) -> None:
+        if any(thread.is_alive() for thread in self._threads):
+            return
+        self._stop.clear()
+        self._threads = [
+            threading.Thread(
+                target=self._run,
+                args=(worker_id,),
+                name=f"transfer-hub-worker-{slot + 1}",
+                daemon=True,
+            )
+            for slot, worker_id in enumerate(self.worker_ids)
+        ]
+        for thread in self._threads:
+            thread.start()
+
+    def stop(self, *, timeout: float = 5.0) -> None:
+        self._stop.set()
+        deadline = datetime.now(timezone.utc).timestamp() + max(0.0, timeout)
+        for thread in self._threads:
+            remaining = max(
+                0.0, deadline - datetime.now(timezone.utc).timestamp()
+            )
+            thread.join(timeout=remaining)
+        self._threads = []
+
+    def _run(self, worker_id: str) -> None:
+        runner = self._worker_factory(worker_id)
+        while not self._stop.is_set():
+            try:
+                result = runner.run_once()
+                if not result.get("claimed"):
+                    self._stop.wait(self.poll_seconds)
+            except Exception:
+                self._stop.wait(min(self.poll_seconds, 2.0))

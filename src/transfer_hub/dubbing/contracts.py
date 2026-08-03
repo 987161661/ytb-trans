@@ -6,11 +6,12 @@ import re
 import unicodedata
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Protocol, runtime_checkable
+from typing import Any, Mapping
 
 
-PROTOCOL = "speaker-aware-elastic-dubbing-v2"
-QUALITY_GATE_VERSION = "speech-integrity-gate-v2.3"
+DUBBING_SCRIPT_PROTOCOL = "voxcpm-dubbing-script-v1"
+QUALITY_GATE_VERSION = "speech-integrity-gate-v3.0"
+SEMANTIC_SEGMENTATION_VERSION = "semantic-segmentation-v9-model-boundaries"
 
 
 def normalize_spoken_text(value: str) -> str:
@@ -139,6 +140,7 @@ class DubbingUtterance:
     local_voice_ref: str
     sound_tags: tuple[str, ...] = ()
     source_overlap: bool = False
+    continues_previous: bool = False
     input_hash: str = ""
     status: str = "planned"
     retry_count: int = 0
@@ -168,6 +170,7 @@ class CueReconciliation:
 class DubbingScript:
     protocol: str
     quality_gate_version: str
+    semantic_segmentation_version: str
     source_text_sha256: str
     source_cue_count: int
     speaker_limit: int
@@ -212,6 +215,9 @@ class DubbingScript:
             quality_gate_version=str(
                 payload.get("quality_gate_version") or ""
             ),
+            semantic_segmentation_version=str(
+                payload.get("semantic_segmentation_version") or ""
+            ),
             source_text_sha256=str(payload.get("source_text_sha256") or ""),
             source_cue_count=int(payload.get("source_cue_count") or 0),
             speaker_limit=int(payload.get("speaker_limit") or 0),
@@ -239,19 +245,6 @@ class ScheduledUtterance:
 
 
 @dataclass(frozen=True)
-class SynthesisRequest:
-    utterance_id: str
-    spoken_text: str
-    voice_id: str
-    speed: float
-    pitch: int
-    volume: float
-    emotion: str
-    sound_tags: tuple[str, ...] = ()
-    local_voice_ref: str = ""
-
-
-@dataclass(frozen=True)
 class SynthesisResult:
     output: Path
     duration_ms: int
@@ -276,20 +269,6 @@ class SpeechValidation:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
-
-
-@runtime_checkable
-class TTSProvider(Protocol):
-    provider_name: str
-    model_name: str
-
-    def preflight(self, voice_ids: tuple[str, ...]) -> Mapping[str, Any]:
-        ...
-
-    def synthesize_request(
-        self, request: SynthesisRequest, output: Path
-    ) -> SynthesisResult:
-        ...
 
 
 def stable_hash(payload: Mapping[str, Any]) -> str:

@@ -1,23 +1,45 @@
+const CONSOLE_UI_VERSION = "v38";
+const EXPECTED_PIPELINE_API_VERSION = "pipeline-monitor-v3";
+
 const state = {
   data: null,
+  playback: null,
+  playbackAnalysis: null,
+  playbackAnalysisBusy: false,
+  playbackFilter: "all",
+  playbackMetric: "views",
+  playbackQuery: "",
+  playbackSort: "published",
+  playbackPage: 1,
+  playbackPageSize: 8,
+  moduleReport: null,
+  moduleTests: null,
+  moduleTestFilter: "all",
+  selectedModuleTestFaultIds: new Set(),
   busy: false,
-  jobFilter: "all",
-  selectedJobId: null,
-  lastFocused: null,
-  pipelineStageFilter: "all",
-  pipelineEventScope: "focus",
+  selectedModuleId: null,
+  renderedModuleId: null,
+  pipelineStageFilter: null,
+  pipelineCandidateId: null,
+  pipelineDetailRequest: 0,
+  pipelineDetailKey: null,
+  pipelineDetail: null,
+  pipelineDetailPending: null,
+  refreshPending: null,
   creatorSearchResults: [],
   activePage: "overview",
+  radarShuffleSeed: `${Date.now()}-${Math.random()}`,
 };
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
 const pageMeta = {
   overview: ["CONTROL ROOM", "运行总览", "从热点到成片，掌握当前系统脉搏。"],
   "pipeline-monitor": ["END-TO-END TRACE", "链路监控", "沿生产顺序定位阻断，并检查每一步运行证据。"],
-  radar: ["YOUTUBE VIDEO RADAR", "视频雷达", "扫描关注博主和热门品类，寻找值得本地化的新视频。"],
+  playback: ["PLAYBACK FEEDBACK LAB", "播放数据", "观察发布后的增长、互动和采样覆盖，给后续选题与包装优化提供证据。"],
+  radar: ["YOUTUBE VIDEO RADAR", "视频雷达", "每次换一批未关注频道，挑选值得制作的新视频。"],
   creators: ["CREATOR WATCHLIST", "博主管理", "维护固定观察频道和授权状态。"],
-  candidates: ["SELECTION & PREPROCESS", "候选预加工", "完成去重、预测、文案与生产前检查。"],
-  jobs: ["LEASED EXECUTION", "任务控制", "查看队列、重试失败任务并追踪执行收据。"],
+  modules: ["INTERNAL MODULE PATCHBAY", "模块插件", "检查内部模块接口、版本与精确依赖，冲突时阻断相关链路。"],
+  "module-tests": ["FAULT-DRIVEN REGRESSION LAB", "模块测试", "从故障库冻结黄金样例，隔离回放升级后的单个模块。"],
   readiness: ["LAUNCH CLEARANCE", "运行依赖", "核对凭据、组件和发布链路的就绪状态。"],
   settings: ["LOCAL ACCOUNT VAULT", "账号配置", "管理本机 B 站登录会话和投稿运行时。"],
 };
@@ -60,6 +82,12 @@ function fmtTime(value) {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString("zh-CN", { hour12: false });
 }
+function fmtPublishedDate(value) {
+  if (!value) return "发布日期未知";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return `发布日期：${String(value)}`;
+  return `发布日期：${date.toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" })}`;
+}
 function shortId(value) { return value ? String(value).slice(0, 8) : "—"; }
 function externalUrl(value) {
   return /^https?:\/\//i.test(String(value || "")) ? String(value) : "#";
@@ -89,6 +117,28 @@ async function optionalRequest(url) {
   try { return await request(url); } catch (_) { return null; }
 }
 async function refresh() {
+  if (state.refreshPending) return state.refreshPending;
+  optionalRequest("/modules").then(moduleReport => {
+    if (!moduleReport) return;
+    state.moduleReport = moduleReport;
+    renderModules(moduleReport);
+  });
+  optionalRequest("/module-tests").then(moduleTests => {
+    if (!moduleTests) return;
+    state.moduleTests = moduleTests;
+    renderModuleTests(moduleTests);
+  });
+  optionalRequest("/playback").then(playback => {
+    if (!playback) return;
+    state.playback = playback;
+    renderPlayback(playback);
+  });
+  optionalRequest("/playback/analysis").then(analysis => {
+    if (!analysis) return;
+    state.playbackAnalysis = analysis;
+    renderPlaybackAnalysis(analysis);
+  });
+  const pending = (async () => {
   try {
     const [dashboard, pipeline, bilibiliAuth] = await Promise.all([
       request("/dashboard"),
@@ -97,6 +147,7 @@ async function refresh() {
     ]);
     dashboard.pipeline = pipeline;
     dashboard.bilibiliAuth = bilibiliAuth;
+    dashboard.playback = state.playback || dashboard.playback;
     if (!dashboard.readiness) dashboard.readiness = await optionalRequest("/readiness");
     state.data = dashboard;
     render();
@@ -105,11 +156,17 @@ async function refresh() {
     $("#system-copy").textContent = "主控在线";
     const lastUpdated = $("#last-updated");
     if (lastUpdated) lastUpdated.textContent = `SYNC ${new Date().toLocaleTimeString("zh-CN", { hour12: false })}`;
-    if (state.selectedJobId) await refreshJobDetail(state.selectedJobId, true);
   } catch (error) {
     $("#system-dot").className = "status-dot";
     $("#system-copy").textContent = "主控连接失败";
     showPageError(error.message);
+  }
+  })();
+  state.refreshPending = pending;
+  try {
+    return await pending;
+  } finally {
+    if (state.refreshPending === pending) state.refreshPending = null;
   }
 }
 function render() {
@@ -122,23 +179,317 @@ function render() {
   const youtubeRadar = state.data?.youtube_radar || {};
   const accuracy = status.prediction_accuracy || {};
   const running = byStatus.running ?? jobs.filter(j => j.status === "running").length;
-  const dead = byStatus.dead ?? jobs.filter(j => j.status === "dead").length;
-  const prepared = candidates.filter(c => ["prepared", "approved"].includes(c.state)).length;
-  const rejected = candidates.filter(c => c.state === "rejected").length;
+  const dead = (byStatus.dead ?? jobs.filter(j => j.status === "dead").length)
+    + (byStatus.blocked ?? jobs.filter(j => j.status === "blocked").length);
+  const activeCampaign = jobs.find(job => job.kind === "production.campaign" && ["queued", "running"].includes(job.status));
+  const productionPaused = Boolean(state.data?.production_control?.paused);
+  const activeProduction = jobs.some(job =>
+    (String(job.kind || "").startsWith("production.campaign") || String(job.kind || "").startsWith("candidate.production"))
+    && ["queued", "running", "blocked"].includes(job.status)
+  );
+  const pipelineStart = $("#pipeline-start-button");
+  if (pipelineStart) {
+    pipelineStart.disabled = Boolean(activeCampaign) || productionPaused;
+    pipelineStart.textContent = productionPaused ? "生产已暂停" : activeCampaign ? "持续产出运行中" : "启动持续产出";
+    pipelineStart.title = productionPaused
+      ? "先点击继续生产运作，再启动持续产出循环"
+      : activeCampaign
+      ? `生产活动 #${shortId(activeCampaign.id)} 正在${activeCampaign.status === "running" ? "执行" : "排队"}`
+      : "持续运行选题、翻译、配音、渲染、质检和发布循环，直到取消或遇到必须人工处理的阻断";
+  }
+  const pipelinePause = $("#pipeline-pause-button");
+  if (pipelinePause) {
+    pipelinePause.textContent = productionPaused ? "继续生产运作" : "暂停生产运作";
+    pipelinePause.classList.toggle("primary", productionPaused);
+    pipelinePause.classList.toggle("ghost", !productionPaused);
+    pipelinePause.setAttribute("aria-pressed", String(productionPaused));
+    pipelinePause.title = productionPaused
+      ? "恢复 Worker 对生产任务的领取"
+      : "停止领取新的生产阶段；当前执行中的阶段会安全结束";
+  }
+  const pipelineClear = $("#pipeline-clear-button");
+  if (pipelineClear) pipelineClear.disabled = !activeProduction;
+  const queuedCandidates = candidates.filter(isCandidateQueued);
+  const prepared = queuedCandidates.filter(c => ["prepared", "approved"].includes(c.state)).length;
   $("#metrics").innerHTML = [
     ["观察博主", `${creators.filter(c => c.enabled).length} / ${creators.length}`, "启用 / 全部"],
-    ["待选视频", fmt(candidates.length - rejected), `${rejected} 条已剔除`],
+    ["制作候选", fmt(queuedCandidates.length), `${prepared} 条已完成预加工`],
     ["运行任务", fmt(running), `${dead} 条死信`],
     ["预测样本", fmt(accuracy.evaluated), accuracy.success_rate == null ? "尚未形成闭环" : `成功率 ${Math.round(accuracy.success_rate * 100)}%`],
   ].map(([label, value, note], index) => `<article class="metric"><small>${label}</small><strong class="${index === 1 ? "good" : ""}">${value}</strong><small>${note}</small></article>`).join("");
   renderReadiness(state.data.readiness);
   renderPipeline(state.data.pipeline);
-  renderYouTubeRadar(candidates, youtubeRadar, jobs);
+  renderPlayback(state.playback || state.data?.playback || {});
+  renderYouTubeRadar(candidates, creators, youtubeRadar, jobs);
   renderCreators(creators);
-  renderCandidates(candidates);
-  renderJobs(jobs);
+  renderModules(state.moduleReport || state.data?.modules || {});
+  renderModuleTests(state.moduleTests || {});
   renderBilibiliAuth(state.data?.bilibiliAuth);
   renderPublisher(state.data?.publisher);
+}
+
+function playbackStatus(status = "") {
+  return {
+    visible: ["公开可见", "visible"],
+    not_visible: ["审核中 / 不可见", "unavailable"],
+    scheduled: ["等待采集", "scheduled"],
+    not_collected: ["尚未排程", "missing"],
+    error: ["采集异常", "error"],
+  }[status] || [status || "未知", "missing"];
+}
+
+function playbackVideoStats(video = {}) {
+  const latest = video.latest || {};
+  const views = Number(latest.views) || 0;
+  const interactions = ["likes", "comments", "coins", "favorites", "danmaku", "shares"]
+    .reduce((total, key) => total + (Number(latest[key]) || 0), 0);
+  return {
+    views,
+    interactions,
+    engagement: views > 0 ? interactions / views : 0,
+    growth: Number(video.view_growth) || 0,
+  };
+}
+
+function playbackPolyline(points, metric = "views", width = 760, height = 238) {
+  if (!points.length) return { path: "", area: "", dots: "", labels: "", ticks: "" };
+  const values = points.map(point => metric === "samples" ? Number(point.samples) || 0 : Number(point.average_views) || 0);
+  const rawMax = Math.max(...values, 1);
+  const max = Math.max(1, Math.ceil(rawMax * 1.12));
+  const left = 58;
+  const right = 728;
+  const top = 28;
+  const bottom = 196;
+  const plotWidth = right - left;
+  const plotHeight = bottom - top;
+  const coordinates = points.map((point, index) => {
+    const x = points.length === 1 ? (left + right) / 2 : left + plotWidth * index / (points.length - 1);
+    const y = bottom - (values[index] / max) * plotHeight;
+    return { ...point, value: values[index], x, y };
+  });
+  const path = coordinates.map((point, index) => `${index ? "L" : "M"}${point.x.toFixed(1)},${point.y.toFixed(1)}`).join(" ");
+  const unit = metric === "samples" ? "个样本" : "平均播放";
+  const ticks = [1, .66, .33, 0].map(ratio => {
+    const y = bottom - ratio * plotHeight;
+    const value = Math.round(max * ratio);
+    return `<line x1="${left}" y1="${y.toFixed(1)}" x2="${right}" y2="${y.toFixed(1)}"></line><text x="48" y="${(y + 3).toFixed(1)}" text-anchor="end">${fmt(value)}</text>`;
+  }).join("");
+  return {
+    path,
+    area: `${path} L${coordinates.at(-1).x.toFixed(1)},${bottom} L${coordinates[0].x.toFixed(1)},${bottom} Z`,
+    dots: coordinates.map(point => `<circle cx="${point.x.toFixed(1)}" cy="${point.y.toFixed(1)}" r="4"><title>${escapeHtml(point.window)}：${fmt(point.value)} ${unit}；${fmt(point.samples)} 个样本</title></circle>`).join(""),
+    labels: coordinates.map(point => `<text x="${point.x.toFixed(1)}" y="224" text-anchor="middle">${escapeHtml(point.window)}</text>`).join(""),
+    ticks,
+  };
+}
+
+function playbackSparkline(series = []) {
+  const points = series.filter(item => item.views != null);
+  if (!points.length) return `<span class="playback-spark-empty">等待曲线</span>`;
+  const width = 150;
+  const height = 42;
+  const max = Math.max(...points.map(item => Number(item.views) || 0), 1);
+  const coords = points.map((point, index) => {
+    const x = points.length === 1 ? width / 2 : 4 + (width - 8) * index / (points.length - 1);
+    const y = height - 5 - ((Number(point.views) || 0) / max) * (height - 10);
+    return { x, y };
+  });
+  const path = coords.map((point, index) => `${index ? "L" : "M"}${point.x.toFixed(1)},${point.y.toFixed(1)}`).join(" ");
+  return `<svg class="playback-spark" viewBox="0 0 ${width} ${height}" role="img" aria-label="播放增长微型曲线"><path d="${path}"></path>${coords.map(point => `<circle cx="${point.x.toFixed(1)}" cy="${point.y.toFixed(1)}" r="2"></circle>`).join("")}</svg>`;
+}
+
+function renderPlaybackLedger(playback = {}) {
+  const videos = Array.isArray(playback.videos) ? playback.videos : [];
+  const query = state.playbackQuery.trim().toLocaleLowerCase("zh-CN");
+  const filtered = videos.filter(video => {
+    if (query && !`${video.title || ""} ${video.source_title || ""} ${video.bvid || ""}`.toLocaleLowerCase("zh-CN").includes(query)) return false;
+    if (state.playbackFilter === "visible") return video.status === "visible";
+    if (state.playbackFilter === "attention") return ["not_visible", "error"].includes(video.status);
+    if (state.playbackFilter === "pending") return ["scheduled", "not_collected"].includes(video.status);
+    return true;
+  });
+  const timestamp = value => {
+    const parsed = new Date(value || 0).getTime();
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  const sorters = {
+    published: (a, b) => timestamp(b.published_at) - timestamp(a.published_at),
+    views: (a, b) => playbackVideoStats(b).views - playbackVideoStats(a).views,
+    growth: (a, b) => playbackVideoStats(b).growth - playbackVideoStats(a).growth,
+    engagement: (a, b) => playbackVideoStats(b).engagement - playbackVideoStats(a).engagement,
+    sampled: (a, b) => timestamp(b.latest_observation?.observed_at) - timestamp(a.latest_observation?.observed_at),
+  };
+  filtered.sort(sorters[state.playbackSort] || sorters.published);
+  const pages = Math.max(1, Math.ceil(filtered.length / state.playbackPageSize));
+  state.playbackPage = Math.min(Math.max(1, state.playbackPage), pages);
+  const start = (state.playbackPage - 1) * state.playbackPageSize;
+  const pageVideos = filtered.slice(start, start + state.playbackPageSize);
+  $("#playback-list-count").textContent = `${fmt(filtered.length)} / ${fmt(videos.length)} 条`;
+  $$("[data-playback-filter]").forEach(button => button.classList.toggle("active", button.dataset.playbackFilter === state.playbackFilter));
+  const pagination = $("#playback-pagination");
+  pagination.hidden = filtered.length <= state.playbackPageSize;
+  $("#playback-page-copy").textContent = `第 ${state.playbackPage} / ${pages} 页`;
+  const previous = pagination.querySelector('[data-playback-page="previous"]');
+  const next = pagination.querySelector('[data-playback-page="next"]');
+  previous.disabled = state.playbackPage <= 1;
+  next.disabled = state.playbackPage >= pages;
+  const list = $("#playback-video-list");
+  if (!videos.length) {
+    list.className = "playback-video-list empty-state";
+    list.textContent = "尚无带 BVID 的已发布视频。";
+    return;
+  }
+  if (!pageVideos.length) {
+    list.className = "playback-video-list empty-state";
+    list.textContent = "没有符合当前筛选条件的视频。调整关键词或状态后重试。";
+    return;
+  }
+  list.className = "playback-video-list";
+  list.innerHTML = pageVideos.map((video, index) => {
+    const latest = video.latest || {};
+    const observation = video.latest_observation || {};
+    const stats = playbackVideoStats(video);
+    const [statusLabel, statusTone] = playbackStatus(video.status);
+    const interactionRate = stats.views ? `${(stats.engagement * 100).toFixed(2)}%` : "—";
+    const nextPlan = video.plan?.available_at ? `${video.plan.window} · ${fmtTime(video.plan.available_at)}` : "无后续采样节点";
+    const planOverdue = video.plan?.available_at && timestamp(video.plan.available_at) <= Date.now() && video.plan?.status === "queued";
+    const bilibiliUrl = /^BV[0-9A-Za-z]{10}$/.test(String(video.bvid || "")) ? `https://www.bilibili.com/video/${video.bvid}` : "#";
+    const thumbnail = externalUrl(video.thumbnail_url);
+    const growth = video.view_growth == null ? "首个样本" : `${video.view_growth >= 0 ? "+" : ""}${fmt(video.view_growth)}`;
+    return `<article class="playback-video-row">
+      <div class="playback-rank mono">${String(start + index + 1).padStart(2, "0")}</div>
+      <a class="playback-video-thumb" href="${escapeHtml(bilibiliUrl)}" target="_blank" rel="noreferrer">${thumbnail !== "#" ? `<img src="${escapeHtml(thumbnail)}" alt="" loading="lazy">` : `<span>BV</span>`}</a>
+      <div class="playback-video-identity"><span class="playback-status ${statusTone}"><i></i>${escapeHtml(statusLabel)}</span><h4 title="${escapeHtml(video.title)}">${escapeHtml(video.title)}</h4><p>${escapeHtml(video.bvid)} · 发布 ${escapeHtml(fmtTime(video.published_at))}</p><small>最近采样 ${escapeHtml(observation.window || "—")} · ${escapeHtml(fmtTime(observation.observed_at))}</small></div>
+      <div class="playback-video-metrics"><span class="primary"><small>播放</small><b>${latest.views == null ? "—" : fmt(latest.views)}</b></span><span><small>较上次</small><b>${growth}</b></span><span><small>总互动</small><b>${latest.views == null ? "—" : fmt(stats.interactions)}</b></span><span><small>互动率</small><b>${interactionRate}</b></span><span><small>赞 / 评</small><b>${latest.likes == null ? "—" : `${fmt(latest.likes)} / ${fmt(latest.comments)}`}</b></span><span><small>币 / 藏</small><b>${latest.coins == null ? "—" : `${fmt(latest.coins)} / ${fmt(latest.favorites)}`}</b></span><span><small>弹幕</small><b>${latest.danmaku == null ? "—" : fmt(latest.danmaku)}</b></span><span><small>分享</small><b>${latest.shares == null ? "—" : fmt(latest.shares)}</b></span></div>
+      <div class="playback-video-trend">${playbackSparkline(video.series)}<span>${escapeHtml(growth === "首个样本" ? growth : `播放增长 ${growth}`)}</span><small class="${planOverdue ? "overdue" : ""}">${planOverdue ? "采集待执行：" : "下一节点："}${escapeHtml(nextPlan)}</small></div>
+    </article>`;
+  }).join("");
+}
+
+function renderPlayback(playback = {}) {
+  const summary = playback.summary || {};
+  const videos = Array.isArray(playback.videos) ? playback.videos : [];
+  const lifecycle = Array.isArray(playback.lifecycle) ? playback.lifecycle : [];
+  const windows = Array.isArray(playback.windows) ? playback.windows : [];
+  const summaryNode = $("#playback-summary");
+  if (!summaryNode) return;
+  const sampledVideos = videos.filter(video => video.latest);
+  const totalInteractions = sampledVideos.reduce((total, video) => total + playbackVideoStats(video).interactions, 0);
+  const latestObservedAt = videos.reduce((latest, video) => {
+    const value = video.latest_observation?.observed_at || "";
+    return value > latest ? value : latest;
+  }, "");
+  summaryNode.innerHTML = [
+    ["当前累计播放", fmt(summary.total_views), "每条稿件取最新公开快照", "primary"],
+    ["累计互动", fmt(totalInteractions), "点赞、评论、币、藏、弹幕与分享", ""],
+    ["采集覆盖", `${Math.round((Number(summary.coverage_rate) || 0) * 100)}%`, `${fmt(summary.covered)} / ${fmt(summary.published)} 条已有快照`, ""],
+    ["最近同步", latestObservedAt ? fmtTime(latestObservedAt).split(" ").at(-1) : "—", latestObservedAt ? fmtTime(latestObservedAt) : "等待首个快照", ""],
+  ].map(([label, value, note, tone]) => `<article class="playback-kpi ${tone}"><small>${label}</small><strong>${value}</strong><span>${note}</span></article>`).join("");
+
+  const sampled = lifecycle.filter(item => item.samples && item.average_views != null);
+  const chartNode = $("#playback-lifecycle-chart");
+  if (sampled.length) {
+    const curve = playbackPolyline(sampled, state.playbackMetric);
+    const chartLabel = state.playbackMetric === "samples" ? "各时间窗样本量" : "发布后平均播放轨迹";
+    $("#playback-chart-title").textContent = chartLabel;
+    $$("[data-playback-metric]").forEach(button => button.classList.toggle("active", button.dataset.playbackMetric === state.playbackMetric));
+    chartNode.innerHTML = `<svg viewBox="0 0 760 238" role="img" aria-label="${chartLabel}">
+      <defs><linearGradient id="playback-area" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#56e3d3" stop-opacity=".28"></stop><stop offset="1" stop-color="#56e3d3" stop-opacity="0"></stop></linearGradient></defs>
+      <g class="playback-grid">${curve.ticks}</g>
+      <path class="playback-area" d="${curve.area}"></path>
+      <path class="playback-line" d="${curve.path}"></path>
+      <g class="playback-dots">${curve.dots}</g><g class="playback-labels">${curve.labels}</g>
+    </svg>`;
+  } else {
+    chartNode.innerHTML = `<div class="playback-chart-empty"><i></i><b>增长曲线尚未形成</b><span>首个公开快照写入后，这里会按发布后时间窗汇总平均播放。</span></div>`;
+  }
+
+  const lifecycleByWindow = Object.fromEntries(lifecycle.map(item => [item.window, item]));
+  const sampledWindowCount = windows.filter(window => Number(lifecycleByWindow[window]?.samples) > 0).length;
+  $("#playback-window-rail").innerHTML = windows.map(window => {
+    const point = lifecycleByWindow[window] || {};
+    const active = Number(point.samples) > 0;
+    return `<span class="${active ? "sampled" : ""}"><i></i><b>${escapeHtml(window)}</b><small>${active ? `${fmt(point.samples)} 样本` : "待采"}</small></span>`;
+  }).join("");
+  $("#playback-window-copy").textContent = `${sampledWindowCount} / ${windows.length}`;
+  const coveragePercent = Math.round((Number(summary.coverage_rate) || 0) * 100);
+  $("#playback-health-score").textContent = `${coveragePercent}%`;
+  $("#playback-health-fill").style.width = `${Math.min(100, coveragePercent)}%`;
+  const overdue = videos.filter(video => video.plan?.status === "queued" && new Date(video.plan.available_at || 0).getTime() <= Date.now()).length;
+  const notCollected = videos.filter(video => video.status === "not_collected").length;
+  const errors = videos.filter(video => video.status === "error").length;
+  $("#playback-health-facts").innerHTML = [
+    ["公开可见", fmt(summary.visible), "ok"],
+    ["暂不可见", fmt(summary.not_visible), summary.not_visible ? "warn" : "ok"],
+    ["逾期 / 未排程", `${fmt(overdue)} / ${fmt(notCollected)}`, overdue || notCollected ? "warn" : "ok"],
+    ["采集异常", fmt(errors), errors ? "bad" : "ok"],
+  ].map(([label, value, tone]) => `<span class="${tone}"><small>${label}</small><b>${value}</b></span>`).join("");
+
+  const visible = videos.filter(video => video.latest);
+  const topViews = [...visible].sort((a, b) => playbackVideoStats(b).views - playbackVideoStats(a).views)[0];
+  const topGrowth = [...visible].filter(video => playbackVideoStats(video).growth > 0).sort((a, b) => playbackVideoStats(b).growth - playbackVideoStats(a).growth)[0];
+  const topEngagement = [...visible].filter(video => playbackVideoStats(video).views >= 5).sort((a, b) => playbackVideoStats(b).engagement - playbackVideoStats(a).engagement)[0];
+  const signals = [
+    ["播放领先", topViews, topViews ? `${fmt(playbackVideoStats(topViews).views)} 播放` : "等待样本"],
+    ["增长信号", topGrowth, topGrowth ? `较上次 +${fmt(playbackVideoStats(topGrowth).growth)}` : "暂无正增长"],
+    ["互动效率", topEngagement, topEngagement ? `${(playbackVideoStats(topEngagement).engagement * 100).toFixed(2)}%` : "样本不足"],
+  ];
+  $("#playback-signal-strip").innerHTML = signals.map(([label, video, value]) => `<article><small>${label}</small><strong>${escapeHtml(value)}</strong><p title="${escapeHtml(video?.title || "")}">${escapeHtml(video?.title || "尚未形成可比较信号")}</p></article>`).join("");
+  renderPlaybackLedger(playback);
+}
+
+function renderPlaybackAnalysis(analysis = {}) {
+  const meta = $("#playback-analysis-meta");
+  if (!meta) return;
+  const result = analysis.result || {};
+  const findings = Array.isArray(result.findings) ? result.findings : [];
+  const recommendations = Array.isArray(result.recommendations) ? result.recommendations : [];
+  const limitations = Array.isArray(result.sample_assessment?.limitations) ? result.sample_assessment.limitations : [];
+  const button = $('[data-action="playback-analysis"]');
+  if (button) {
+    button.disabled = state.playbackAnalysisBusy;
+    button.textContent = state.playbackAnalysisBusy ? "MiniMax 分析中…" : "运行 MiniMax 分析";
+  }
+  if (analysis.status === "not_run") {
+    meta.textContent = "尚未运行分析 · 不会自动改变策略";
+    return;
+  }
+  if (analysis.status === "failed") {
+    meta.textContent = `最近运行失败 · ${fmtTime(analysis.finished_at)}`;
+    $("#playback-analysis-summary").textContent = analysis.error || "MiniMax 分析未生成有效回执。";
+    $("#playback-analysis-findings").innerHTML = "<p>没有可审阅的观察信号。</p>";
+    $("#playback-analysis-recommendations").innerHTML = "<p>策略保持不变。</p>";
+    return;
+  }
+  meta.textContent = `${fmt(result.case_count)} 条样本 · ${result.model || analysis.model || "MiniMax"} · ${fmtTime(analysis.finished_at)} · 策略未改变`;
+  $("#playback-analysis-summary").textContent = result.summary || "分析已经完成，等待操作员审阅。";
+  const findingLabels = { selection: "选题", title: "标题", cover: "封面", data_quality: "数据质量" };
+  $("#playback-analysis-findings").innerHTML = findings.length ? findings.map(item => `
+    <article class="playback-analysis-item ${escapeHtml(item.area)}"><b>${escapeHtml(findingLabels[item.area] || item.area)} · 置信度 ${Math.round((Number(item.confidence) || 0) * 100)}%</b><p>${escapeHtml(item.signal)}</p><small>${escapeHtml((item.evidence_refs || []).join(" · "))}</small></article>
+  `).join("") : "<p>当前证据不足以形成观察信号。</p>";
+  $("#playback-analysis-recommendations").innerHTML = recommendations.length ? recommendations.map(item => `
+    <article class="playback-analysis-item ${escapeHtml(item.lever)}"><b>${escapeHtml(findingLabels[item.lever] || item.lever)} · 仅建议实验</b><p>${escapeHtml(item.action)}</p><small>${escapeHtml(item.reason)} · 置信度 ${Math.round((Number(item.confidence) || 0) * 100)}%</small></article>
+  `).join("") : "<p>MiniMax没有提出可验证方向，策略保持不变。</p>";
+  $("#playback-analysis-limitations").textContent = limitations.length ? `局限：${limitations.join("；")}` : "所有结论均为只读观察，必须经过实验才能影响策略。";
+}
+
+async function runPlaybackAnalysis() {
+  if (state.playbackAnalysisBusy) return;
+  state.playbackAnalysisBusy = true;
+  renderPlaybackAnalysis(state.playbackAnalysis || { status: "not_run", result: {} });
+  try {
+    const analysis = await request("/playback/analysis", {
+      method: "POST",
+      body: JSON.stringify({ force: false }),
+    });
+    state.playbackAnalysis = analysis;
+    toast("MiniMax只读策略分析已完成，未改变任何策略");
+  } catch (error) {
+    toast(`MiniMax分析失败：${error.message}`, true);
+  } finally {
+    state.playbackAnalysisBusy = false;
+    renderPlaybackAnalysis(state.playbackAnalysis || { status: "not_run", result: {} });
+  }
 }
 function pipelineTone(status = "") {
   if (["succeeded", "ready"].includes(status)) return "ready";
@@ -157,6 +508,7 @@ function pipelineStatusLabel(status = "") {
   return {
     succeeded: "已完成",
     ready: "就绪",
+    queued: "排队中",
     running: "正在执行",
     failed: "失败",
     blocked: "阻断",
@@ -230,7 +582,7 @@ const pipelineStageDescriptions = {
   screen: "执行 B 站去重与 12 小时表现预测",
   preprocess: "正片渲染后通读完整原字幕，生成面向 B 站点击的最终中文标题",
   cover: "理解原始封面并生成中文封面",
-  description: "生成中文简介、标签与转载来源声明",
+  description: "生成中文简介、标签与原作来源声明",
   approval: "在制作前核验授权与去重结果",
   subtitle: "获取字幕并执行全文上下文翻译",
   separation: "下载原视频并分离人声与背景音轨",
@@ -241,42 +593,115 @@ const pipelineStageDescriptions = {
   publish: "提交 B 站并等待投稿回执",
   feedback: "投稿成功后跳过数据验证，立即搜索并选择下一条不同视频",
 };
-function pipelineProjectFill(projects = []) {
-  const colors = projects
-    .filter(project => project.status !== "waiting")
-    .map(project => String(project.color || ""))
-    .filter(color => /^#[0-9a-f]{6}$/i.test(color));
-  if (!colors.length) return "";
-  const width = 100 / colors.length;
-  const stops = colors.flatMap((color, index) => [
-    `${color} ${(index * width).toFixed(2)}%`,
-    `${color} ${((index + 1) * width).toFixed(2)}%`,
-  ]);
-  return `linear-gradient(90deg, ${stops.join(", ")})`;
+function pipelineStageForCandidate(stage, candidateId) {
+  if (!candidateId) return stage;
+  const project = (Array.isArray(stage.projects) ? stage.projects : [])
+    .find(item => item.candidate_id === candidateId);
+  if (!project) {
+    return { ...stage, status: "waiting", latest_at: null, last_duration_ms: null, active_detail: "等待该视频进入此节点", project: null };
+  }
+  return {
+    ...stage,
+    status: project.status || "waiting",
+    latest_at: project.at || null,
+    last_duration_ms: project.duration_ms ?? null,
+    active_detail: project.detail || "",
+    last_trace_id: project.trace_id || stage.last_trace_id,
+    project,
+  };
+}
+function pipelineProjectColor(candidateId) {
+  const palette = ["#4d9fff", "#ff6577", "#a879ff", "#24c8a5", "#f2a84b", "#e968c4", "#4fc3e8", "#91be55"];
+  const hash = [...String(candidateId || "")].reduce((value, character) => ((value * 31) + character.charCodeAt(0)) >>> 0, 7);
+  return palette[hash % palette.length];
+}
+function pipelineJobStage(job, pipeline) {
+  const stageId = String(job?.payload?.stage_id || "");
+  const mapped = {
+    approval: "approval", localization: "dubbing", intelligence: "preprocess",
+    cover: "cover", description: "description", final_approval: "approval",
+    quality: "quality", publish: "publish",
+  }[stageId];
+  if (mapped) return mapped;
+  const project = (pipeline?.projects || []).find(item => item.candidate_id === job?.payload?.candidate_id);
+  const running = (pipeline?.stages || []).find(stage => (stage.projects || []).some(item => item.candidate_id === project?.candidate_id && item.status === "running"));
+  return running?.key || "approval";
+}
+function pipelineQueueData(pipeline) {
+  const nativeQueue = Array.isArray(pipeline?.video_queue) ? pipeline.video_queue : [];
+  if (nativeQueue.length) return nativeQueue;
+  const jobs = Array.isArray(state.data?.jobs) ? state.data.jobs : [];
+  const candidates = Array.isArray(state.data?.candidates) ? state.data.candidates : [];
+  const active = jobs.filter(job => String(job.kind || "").startsWith("candidate.production") && ["queued", "running"].includes(job.status));
+  const candidateIds = [...new Set(active.map(job => job.payload?.candidate_id).filter(Boolean))];
+  const queue = candidateIds.map(candidateId => {
+    const candidate = candidates.find(item => item.id === candidateId) || {};
+    const activeJobs = active.filter(job => job.payload?.candidate_id === candidateId);
+    const allJobs = jobs.filter(job => String(job.kind || "").startsWith("candidate.production") && job.payload?.candidate_id === candidateId);
+    const currentJob = activeJobs.find(job => job.status === "running") || activeJobs.find(job => job.status === "blocked") || activeJobs[0];
+    const currentStage = pipelineJobStage(currentJob, pipeline);
+    const project = (pipeline?.projects || []).find(item => item.candidate_id === candidateId) || {};
+    const startedAt = allJobs.map(job => job.created_at).filter(Boolean).sort()[0] || currentJob?.created_at;
+    const updatedAt = activeJobs.map(job => job.updated_at).filter(Boolean).sort().at(-1) || currentJob?.updated_at;
+    const statuses = new Set(activeJobs.map(job => job.status));
+    return {
+      candidate_id: candidateId,
+      run_id: project.run_id || currentJob?.payload?.dag_job_id || currentJob?.id || "",
+      title: candidate.title || project.title || `候选 ${shortId(candidateId)}`,
+      creator: candidate.creator_name || "作者未知",
+      thumbnail_url: candidate.thumbnail_url || "",
+      views: Number(candidate.views) || 0,
+      color: project.color || pipelineProjectColor(candidateId),
+      status: statuses.has("running") ? "running" : statuses.has("blocked") ? "blocked" : "queued",
+      current_stage: currentStage,
+      current_stage_label: pipelineStageLabels[currentStage] || (pipeline?.stages || []).find(stage => stage.key === currentStage)?.label || "等待调度",
+      progress: Math.min(100, Math.round(((pipelineColumns.findIndex(column => column.stages.includes(currentStage)) + 1) / pipelineColumns.length) * 100)),
+      started_at: startedAt,
+      updated_at: updatedAt,
+      elapsed_ms: startedAt ? Math.max(0, Date.now() - new Date(startedAt).getTime()) : null,
+    };
+  });
+  if (queue.length) return queue;
+  const campaign = jobs.find(job => job.kind === "production.campaign" && ["queued", "running", "blocked"].includes(job.status));
+  if (!campaign) return [];
+  return [{
+    candidate_id: `campaign:${campaign.id}`,
+    run_id: campaign.id,
+    title: "正在获取并筛选下一条视频",
+    creator: `持续产出活动 · ${campaign.payload?.campaign_id || shortId(campaign.id)}`,
+    thumbnail_url: "",
+    views: 0,
+    color: "#56e3d3",
+    status: campaign.status,
+    current_stage: "acquire",
+    current_stage_label: "自动获取与本轮选片",
+    progress: 4,
+    started_at: campaign.created_at,
+    updated_at: campaign.updated_at,
+    elapsed_ms: campaign.created_at ? Math.max(0, Date.now() - new Date(campaign.created_at).getTime()) : null,
+    is_campaign: true,
+  }];
 }
 function pipelineStageCard(stage) {
   const tone = pipelineTone(stage.status);
   const selected = state.pipelineStageFilter === stage.key;
   const running = stage.status === "running";
   const longRunning = running && Number(stage.last_duration_ms) > 15 * 60 * 1000;
-  const projects = Array.isArray(stage.projects)
-    ? stage.projects.filter(project => project.status !== "waiting")
-    : [];
   const evidence = running
     ? stage.active_detail || "正在处理"
     : stage.status === "reused"
-      ? "沿用本候选已有产物"
+      ? "已由该视频前序产物确认"
     : stage.status === "not_wired"
       ? "尚未接入运行遥测"
-      : projects.length > 1
-        ? `${fmt(projects.length)} 个视频 · ${fmt(stage.trace_count)} 证据`
-        : `${fmt(stage.count)} 产物 · ${fmt(stage.trace_count)} 证据`;
-  const projectFill = pipelineProjectFill(projects);
-  const projectNames = projects.map(project => project.title).join("、");
+      : stage.status === "waiting"
+        ? "等待上游信号"
+        : `${fmt(stage.trace_count)} 条运行证据`;
+  const projectColor = String(stage.project?.color || "");
+  const projectFill = /^#[0-9a-f]{6}$/i.test(projectColor) ? projectColor : "";
   return `<button class="topology-node ${tone}${stage.status === "not_wired" ? " unwired" : ""}${selected ? " selected" : ""}${longRunning ? " long-running" : ""}" type="button"
       data-pipeline-stage="${escapeHtml(stage.key)}" aria-pressed="${selected}"${running ? ' aria-current="step"' : ""}
       ${projectFill ? `style="--project-fill:${escapeHtml(projectFill)}"` : ""}
-      ${projectNames ? `title="${escapeHtml(projectNames)}"` : ""}>
+      title="${escapeHtml(pipelineStageDescriptions[stage.key] || stage.label)}">
     <i class="topology-node-port" aria-hidden="true"></i>
     <span class="topology-node-order">${escapeHtml(pipelineStageOrder[stage.key] || String(stage.order).padStart(2, "0"))}</span>
     <strong>${escapeHtml(pipelineStageLabels[stage.key] || stage.label)}</strong>
@@ -350,116 +775,202 @@ function renderPipelineEdges(stageByKey) {
       marker-end="url(#${marker})"></path>${returnLabel}`;
   }).join("");
 }
-function renderPipelineInspector(pipeline, stages, events) {
-  const fault = pipeline.first_failure;
-  const selected = state.pipelineStageFilter === "all"
-    ? null
-    : stages.find(stage => stage.key === state.pipelineStageFilter);
-  const active = stages.filter(stage => stage.status === "running");
-  const focus = selected || active[0] || null;
-  const panel = $("#fault-panel");
-  if (focus) {
-    const blockers = Array.isArray(focus.blockers) ? focus.blockers : [];
-    const projects = Array.isArray(focus.projects)
-      ? focus.projects.filter(project => project.status !== "waiting")
-      : [];
-    panel.className = `fault-panel stage-inspector ${["failed", "blocked"].includes(focus.status) ? "active" : ""}`;
-    panel.innerHTML = `
-      <div class="inspector-heading">
-        <p class="eyebrow">${focus.status === "running" ? "CURRENT NODE" : "STAGE INSPECTOR"}</p>
-        <span class="pill ${escapeHtml(focus.status)}">${escapeHtml(pipelineStatusLabel(focus.status))}</span>
-      </div>
-      <h3>${escapeHtml(focus.label)}</h3>
-      <p>${escapeHtml(pipelineStageDescriptions[focus.key] || "该阶段暂无说明。")}</p>
-      ${projects.length ? `<div class="inspector-projects">${projects.map(project =>
-        `<span><i style="--project-color:${escapeHtml(project.color)}"></i>${escapeHtml(project.title)} · ${escapeHtml(pipelineStatusLabel(project.status))}</span>`
-      ).join("")}</div>` : ""}
-      ${focus.active_detail ? `<div class="inspector-live"><i></i>${escapeHtml(focus.active_detail)}</div>` : ""}
-      <dl>
-        <div><dt>产物</dt><dd>${fmt(focus.count)}</dd></div>
-        <div><dt>证据</dt><dd>${fmt(focus.trace_count)}</dd></div>
-        <div><dt>最近耗时</dt><dd>${durationLabel(focus.last_duration_ms)}</dd></div>
-        <div><dt>最近更新</dt><dd>${escapeHtml(fmtTime(focus.latest_at))}</dd></div>
-        <div><dt>追踪编号</dt><dd class="mono">${escapeHtml(focus.last_trace_id || "—")}</dd></div>
-      </dl>
-      ${blockers.length ? `<div class="inspector-blockers">${blockers.map(item =>
-        `<p><b>${escapeHtml(item.detail || item.name)}</b><span>${escapeHtml(item.remediation || "检查对应运行依赖。")}</span></p>`
-      ).join("")}</div>` : ""}`;
-    return;
-  }
-  if (fault) {
-    panel.className = "fault-panel active";
-    panel.innerHTML = `<div class="inspector-heading"><p class="eyebrow">FIRST FAULT · ${escapeHtml(fault.stage_label)}</p><span class="pill dead">优先处理</span></div>
-      <h3>${escapeHtml(fault.error || "该阶段被运行依赖阻断")}</h3>
-      <dl>
-        <div><dt>阶段</dt><dd>${escapeHtml(fault.stage)}</dd></div>
-        <div><dt>证据</dt><dd class="mono">${escapeHtml(fault.trace_id || "依赖快照")}</dd></div>
-      </dl>
-      <p class="fault-action">${escapeHtml(fault.remediation || "打开对应任务收据检查。")}</p>`;
-    return;
-  }
-  const latest = events[0];
-  panel.className = "fault-panel";
-  panel.innerHTML = `<div class="inspector-heading"><p class="eyebrow">SYSTEM CLEAR</p><span class="pill succeeded">无阻断</span></div>
-    <h3>链路处于可用状态</h3>
-    <p>${latest ? `最近一次信号来自“${escapeHtml(latest.label)}”，没有留下失败证据。` : "下一项任务进入队列后，可在拓扑中观察它的移动路径。"}</p>`;
+function renderPipelineQueue(queue) {
+  const faultCount = Array.isArray(state.data?.pipeline?.fault_library)
+    ? state.data.pipeline.fault_library.length
+    : 0;
+  $("#pipeline-queue-count").textContent = `${fmt(queue.length)} ACTIVE · ${fmt(faultCount)} FAULTS`;
+  $("#pipeline-video-queue-list").innerHTML = queue.length ? queue.map(project => {
+    const selected = project.candidate_id === state.pipelineCandidateId;
+    return `<button class="pipeline-video-card${selected ? " selected" : ""}" type="button"
+      data-pipeline-candidate="${escapeHtml(project.candidate_id)}" aria-pressed="${selected}"
+      style="--project-color:${escapeHtml(project.color || "#56e3d3")}">
+      ${project.thumbnail_url
+        ? `<img src="${escapeHtml(externalUrl(project.thumbnail_url))}" alt="" loading="lazy">`
+        : `<span class="pipeline-video-placeholder" aria-hidden="true">${project.is_campaign ? "SCAN" : "VIDEO"}</span>`}
+      <span class="pipeline-video-copy">
+        <strong>${escapeHtml(project.title)}</strong>
+        <small>${escapeHtml(project.creator || "作者未知")} · ${fmt(project.views)} 播放</small>
+        <span><b>${escapeHtml(project.current_stage_label || "等待调度")}</b><i>${escapeHtml(pipelineStatusLabel(project.status))}</i></span>
+        <span class="pipeline-video-progress"><i style="width:${Math.max(2, Number(project.progress) || 0)}%"></i></span>
+        <time>已生产 ${durationLabel(project.elapsed_ms)} · ${escapeHtml(fmtTime(project.updated_at))} 更新</time>
+      </span>
+    </button>`;
+  }).join("") : `<div class="pipeline-queue-empty"><b>当前队列空闲</b><span>持续产出启动后，正在加工的视频会出现在这里。</span></div>`;
 }
+
+function segmentTime(ms) {
+  const value = Math.max(0, Number(ms) || 0);
+  const minutes = Math.floor(value / 60000);
+  const seconds = Math.floor((value % 60000) / 1000);
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+function pipelineSourcePreview(source = {}) {
+  return `<article class="pipeline-source-preview">
+    <img src="${escapeHtml(externalUrl(source.thumbnail_url))}" alt="视频封面">
+    <div>
+      <p class="eyebrow">SOURCE VIDEO</p>
+      <h4>${escapeHtml(source.title || "标题尚未获取")}</h4>
+      <p>${escapeHtml(source.creator || "作者未知")}</p>
+      <dl>
+        <div><dt>当前播放量</dt><dd>${fmt(source.views)}</dd></div>
+        <div><dt>发布日期</dt><dd>${escapeHtml(fmtTime(source.published_at))}</dd></div>
+        <div><dt>视频时长</dt><dd>${durationLabel((Number(source.duration_seconds) || 0) * 1000)}</dd></div>
+      </dl>
+      ${source.source_url ? `<a href="${escapeHtml(externalUrl(source.source_url))}" target="_blank" rel="noopener">打开原视频 ↗</a>` : ""}
+    </div>
+  </article>`;
+}
+
+function renderPipelineInformation(detail, project, stage) {
+  const content = $("#pipeline-information-content");
+  const liveDetail = detail.kind === "subtitles" && Number(detail.progress?.total_batches) > 0
+    ? `正在并行翻译语义批次 · ${fmt(detail.progress?.completed_batches)}/${fmt(detail.progress?.total_batches)} 批已落盘`
+    : stage.active_detail;
+  const issue = ["failed", "blocked"].includes(stage.status)
+    ? `<div class="pipeline-evidence-alert"><b>${escapeHtml(stage.last_error || "该节点被阻断")}</b><span>保留已完成产物，修复后只需重试这个节点。</span></div>`
+    : liveDetail
+      ? `<div class="pipeline-evidence-live"><i></i>${escapeHtml(liveDetail)}</div>`
+      : "";
+  const metrics = `<div class="pipeline-evidence-metrics">
+    <span><small>节点状态</small><b>${escapeHtml(pipelineStatusLabel(stage.status))}</b></span>
+    <span><small>节点耗时</small><b>${durationLabel(stage.last_duration_ms)}</b></span>
+    <span><small>生产总耗时</small><b>${durationLabel(project.elapsed_ms)}</b></span>
+    <span><small>最近更新</small><b>${escapeHtml(fmtTime(stage.latest_at || project.updated_at))}</b></span>
+  </div>`;
+  let body = "";
+  if (detail.kind === "campaign") {
+    body = `<article class="pipeline-campaign-bootstrap">
+      <span class="campaign-radar" aria-hidden="true"><i></i></span>
+      <div><p class="eyebrow">ROUND SELECTION</p><h4>正在获取并筛选下一条制作视频</h4>
+      <p>系统正在扫描关注来源和同主题扩展视频，完成去重、授权与评分后，入选视频会自动替换这张启动卡，并显示自己的彩色生产拓扑。</p>
+      <span class="mono">Campaign ${escapeHtml(project.run_id || "—")}</span></div>
+    </article>`;
+  } else if (detail.kind === "source") {
+    body = pipelineSourcePreview(detail.source);
+  } else if (detail.kind === "subtitles") {
+    const cues = Array.isArray(detail.cues) ? detail.cues : [];
+    const batches = Number(detail.progress?.total_batches) > 0
+      ? ` · 批次 ${fmt(detail.progress?.completed_batches)}/${fmt(detail.progress?.total_batches)}`
+      : "";
+    const totalCues = Number(detail.progress?.total_cues) || Number(detail.cue_count) || 0;
+    body = `<div class="pipeline-preview-head"><div><b>${detail.completed ? "中文字幕已完成" : "中文字幕分批生成中"}</b><span>已翻译 ${fmt(detail.progress?.translated_cues)} / ${fmt(totalCues)} 条${batches}</span></div></div>
+      <div class="pipeline-subtitle-list">${cues.length ? cues.map(cue => `<article><time>${escapeHtml(cue.start)} → ${escapeHtml(cue.end)}</time><p>${escapeHtml(cue.text)}</p></article>`).join("") : `<div class="empty-state">字幕文件尚未写出；这里会随生产刷新显示已完成内容。</div>`}</div>`;
+  } else if (detail.kind === "dubbing") {
+    const segments = Array.isArray(detail.segments) ? detail.segments : [];
+    const fullAudio = detail.full_audio_url ? `<div class="pipeline-master-audio"><b>完整中文配音</b><audio controls preload="metadata" src="${escapeHtml(detail.full_audio_url)}"></audio></div>` : "";
+    const phaseLabel = detail.phase_label || (detail.completed ? "中文配音已完成" : "中文配音分段生成中");
+    body = `${fullAudio}<div class="pipeline-preview-head"><div><b>${escapeHtml(phaseLabel)}</b><span>${fmt(detail.progress?.completed)} / ${fmt(detail.progress?.total)} 段可试听 · ${fmt(detail.progress?.validated)} 段已校验</span></div></div>
+      <div class="pipeline-dubbing-segments">${segments.length ? segments.map(segment => `<article class="${["completed", "validated"].includes(segment.status) ? "completed" : "waiting"}">
+        <header><b>第 ${fmt(segment.chunk)} 段</b><time>${segmentTime(segment.start_ms)} — ${segmentTime(segment.end_ms)}</time></header>
+        <p>${escapeHtml(segment.text)}</p>
+        ${segment.audio_url ? `<audio controls preload="none" src="${escapeHtml(segment.audio_url)}"></audio><span class="segment-waiting">${segment.validated ? "已通过发音与时间轴校验" : "录音已写出，等待校验"}</span>` : `<span class="segment-waiting">等待录音写出</span>`}
+      </article>`).join("") : `<div class="empty-state">${escapeHtml(phaseLabel)}</div>`}</div>`;
+  } else if (detail.kind === "media") {
+    const media = Array.isArray(detail.media) ? detail.media : [];
+    body = `<div class="pipeline-media-grid">${media.length ? media.map(item => `<article><header><b>${escapeHtml(item.label)}</b><span>${item.type === "video" ? "VIDEO PREVIEW" : "AUDIO PREVIEW"}</span></header>${item.type === "video" ? `<video controls preload="metadata" src="${escapeHtml(item.url)}"></video>` : `<audio controls preload="metadata" src="${escapeHtml(item.url)}"></audio>`}</article>`).join("") : `<div class="empty-state">可预览媒体尚未写出；节点运行时会自动显示最新中间产物。</div>`}</div>`;
+  } else if (detail.kind === "title") {
+    body = `<div class="pipeline-copy-preview"><small>原生标题</small><p>${escapeHtml(detail.original_title || "—")}</p><small>制作标题</small><h4>${escapeHtml(detail.chinese_title || "标题正在生成")}</h4>${detail.selection_reason ? `<blockquote>${escapeHtml(detail.selection_reason)}</blockquote>` : ""}${(detail.tags || []).length ? `<div>${detail.tags.map(tag => `<span class="pill">${escapeHtml(tag)}</span>`).join("")}</div>` : ""}</div>`;
+  } else if (detail.kind === "cover") {
+    body = detail.image_url ? `<figure class="pipeline-cover-preview"><img src="${escapeHtml(detail.image_url)}" alt="中文封面预览"><figcaption>${escapeHtml(detail.cover_text || "最终封面")}</figcaption></figure>` : `<div class="empty-state">封面尚未生成。</div>`;
+  } else if (detail.kind === "description") {
+    body = detail.text ? `<pre class="pipeline-description-preview">${escapeHtml(detail.text)}</pre>` : `<div class="empty-state">简介尚未写出。</div>`;
+  } else {
+    body = pipelineSourcePreview(detail.source);
+  }
+  content.innerHTML = `${issue}${metrics}${body}`;
+}
+
+async function loadPipelineInformation(project, stage) {
+  if (!project || !stage) return;
+  const key = `${project.candidate_id}:${stage.key}`;
+  if (project.is_campaign) {
+    state.pipelineDetailKey = key;
+    state.pipelineDetail = { kind: "campaign" };
+    state.pipelineDetailPending = null;
+    renderPipelineInformation(state.pipelineDetail, project, stage);
+    return;
+  }
+  if (state.pipelineDetailKey !== key) {
+    state.pipelineDetailKey = key;
+    state.pipelineDetail = null;
+    $("#pipeline-information-content").innerHTML = `<div class="pipeline-evidence-loading"><i></i><span>正在读取该节点的生产证据</span></div>`;
+  } else if (state.pipelineDetail) {
+    renderPipelineInformation(state.pipelineDetail, project, stage);
+  }
+  if (state.pipelineDetailPending?.key === key) return;
+
+  const requestId = ++state.pipelineDetailRequest;
+  const pending = { key, requestId };
+  state.pipelineDetailPending = pending;
+  try {
+    const detail = await request(`/pipeline/candidates/${encodeURIComponent(project.candidate_id)}/stages/${encodeURIComponent(stage.key)}`);
+    if (requestId !== state.pipelineDetailRequest || state.pipelineDetailKey !== key) return;
+    state.pipelineDetail = detail;
+    renderPipelineInformation(detail, project, stage);
+  } catch (error) {
+    if (requestId !== state.pipelineDetailRequest || state.pipelineDetailKey !== key) return;
+    $("#pipeline-information-content").innerHTML = `<div class="empty-state">无法读取节点证据：${escapeHtml(error.message)}</div>`;
+  } finally {
+    if (state.pipelineDetailPending === pending) state.pipelineDetailPending = null;
+  }
+}
+
 function renderPipeline(pipeline) {
+  renderConsoleVersion(pipeline);
   const stages = Array.isArray(pipeline?.stages) ? pipeline.stages : [];
-  const focusEvents = Array.isArray(pipeline?.events) ? pipeline.events : [];
-  const allEvents = Array.isArray(pipeline?.all_events)
-    ? pipeline.all_events
-    : focusEvents;
-  const events = state.pipelineEventScope === "all"
-    ? allEvents
-    : focusEvents;
+  const queue = pipelineQueueData(pipeline);
   const mark = $("#pipeline-mark");
   const copy = $("#pipeline-copy");
-  const allStageButton = document.querySelector('.trace-console [data-pipeline-stage="all"]');
-  const allEventsButton = document.querySelector('[data-pipeline-events-scope="all"]');
-  allStageButton?.classList.toggle("active", state.pipelineStageFilter === "all");
-  if (allEventsButton) {
-    const showingAllEvents = state.pipelineEventScope === "all";
-    allEventsButton.classList.toggle("active", showingAllEvents);
-    allEventsButton.textContent = showingAllEvents ? "仅看当前任务" : "查看全部历史";
+  if (!queue.some(project => project.candidate_id === state.pipelineCandidateId)) {
+    state.pipelineCandidateId = queue[0]?.candidate_id || null;
+    state.pipelineStageFilter = queue[0]?.current_stage || null;
+    state.pipelineDetailKey = null;
+    state.pipelineDetail = null;
   }
+  renderPipelineQueue(queue);
+  const project = queue.find(item => item.candidate_id === state.pipelineCandidateId) || null;
   if (!stages.length) {
-    mark.className = "clearance-mark";
+    mark.className = "clearance-mark blocked";
     mark.textContent = "离线";
     copy.textContent = "链路监控接口暂不可用";
     $("#pipeline-stages").innerHTML = `<div class="empty-state">无法读取链路快照；其他后台功能不受影响。</div>`;
-    $("#pipeline-events").innerHTML = `<div class="empty-state">等待监控服务恢复。</div>`;
-    $("#pipeline-focus-title").textContent = "监控接口离线";
-    $("#pipeline-live-id").textContent = "Candidate — · Run —";
-    $("#pipeline-live-stage").textContent = "OFFLINE";
-    $("#pipeline-live-copy").textContent = "等待后台恢复链路快照。";
-    $("#pipeline-live-time").textContent = "—";
-    renderPipelineInspector({}, [], []);
+    $("#pipeline-information-content").innerHTML = `<div class="empty-state">等待监控服务恢复。</div>`;
     return;
   }
-  const overall = pipeline.overall || "ready";
-  mark.className = `clearance-mark ${["failed", "blocked"].includes(overall) ? "blocked" : overall === "ready" ? "ready" : ""}`;
-  mark.textContent = overall.toUpperCase();
-  const failed = stages.filter(stage => ["failed", "blocked"].includes(stage.status)).length;
-  const complete = stages.filter(stage => stage.status === "succeeded").length;
-  const active = stages.filter(stage => stage.status === "running");
-  mark.classList.toggle("running", active.length > 0);
-  mark.textContent = active.length ? "运行中" : pipelineStatusLabel(overall);
-  copy.textContent = active.length
-    ? `正在并行执行：${active.map(stage => stage.label).join("、")}`
-    : failed
-      ? `${failed} 个环节需要处理`
-      : `${complete} / ${stages.length} 个环节已有运行证据`;
-  const stageByKey = Object.fromEntries(stages.map(stage => [stage.key, stage]));
-  const projects = Array.isArray(pipeline.projects) ? pipeline.projects : [];
-  const projectLegend = $("#pipeline-project-legend");
-  projectLegend.hidden = !projects.length;
-  projectLegend.innerHTML = projects.map(project => `
-    <span title="${escapeHtml(project.title)}">
-      <i style="--project-color:${escapeHtml(project.color)}"></i>
-      <b>${escapeHtml(project.title)}</b>
-      <small class="mono">Candidate #${escapeHtml(shortId(project.candidate_id))} · Run ${escapeHtml(project.run_id || project.trace_id || "—")}</small>
-    </span>`).join("");
+  if (!project) {
+    mark.className = "clearance-mark ready";
+    mark.textContent = "空闲";
+    copy.textContent = "当前没有正在加工的视频";
+    $("#pipeline-focus-title").textContent = "等待下一条视频进入生产队列";
+    $("#pipeline-live-id").textContent = "Candidate — · Run —";
+    $("#pipeline-live-stage").textContent = "IDLE";
+    $("#pipeline-live-copy").textContent = "启动持续产出后，可在左侧选择视频查看独立拓扑。";
+    $("#pipeline-live-time").textContent = "—";
+    $("#pipeline-information-status").className = "pill";
+    $("#pipeline-information-status").textContent = "等待视频";
+    $("#pipeline-information-duration").textContent = "—";
+    $("#pipeline-information-updated").textContent = "—";
+    $("#pipeline-information-content").innerHTML = `<div class="empty-state">当前没有正在加工的视频。</div>`;
+  }
+  const visibleStages = stages.map(stage => {
+    const scoped = project?.is_campaign
+      ? {
+          ...stage,
+          status: stage.key === "acquire" ? project.status : "waiting",
+          latest_at: stage.key === "acquire" ? project.updated_at : null,
+          last_duration_ms: stage.key === "acquire" ? project.elapsed_ms : null,
+          active_detail: stage.key === "acquire" ? "正在扫描来源、去重并执行本轮评分" : "等待本轮选片完成",
+          project,
+        }
+      : project
+        ? pipelineStageForCandidate(stage, project.candidate_id)
+        : { ...stage, status: "waiting", project: null };
+    return { ...scoped, project: scoped.project || project };
+  });
+  const stageByKey = Object.fromEntries(visibleStages.map(stage => [stage.key, stage]));
+  if (project && !stageByKey[state.pipelineStageFilter]) state.pipelineStageFilter = project.current_stage || "acquire";
   $("#pipeline-stages").innerHTML = pipelineColumns.map(column => {
     const rows = column.stages.map(key => stageByKey[key]).filter(Boolean);
     const blocked = rows.some(stage => ["failed", "blocked"].includes(stage.status));
@@ -470,43 +981,48 @@ function renderPipeline(pipeline) {
     </section>`;
   }).join("");
   renderPipelineEdges(stageByKey);
-  const liveEvents = focusEvents.filter(event => event.status === "running");
-  const focusEvent = liveEvents[0] || focusEvents[0];
-  const focusStage = active[0] || (focusEvent && stageByKey[focusEvent.stage]);
+  if (!project) return;
+  const focusStage = stageByKey[state.pipelineStageFilter] || stageByKey[project.current_stage];
   const liveStrip = $(".pipeline-live-strip");
-  liveStrip.classList.toggle("is-live", liveEvents.length > 0);
-  liveStrip.classList.toggle("is-fault", Boolean(focusEvent && ["failed", "dead", "blocked"].includes(String(focusEvent.status))));
-  $("#pipeline-focus-title").textContent = pipeline.focus_title
-    || projects.find(project => project.candidate_id === pipeline.focus_candidate_id)?.title
-    || "等待生产事件";
-  const focusCandidateId = pipeline.focus_candidate_id || focusEvent?.candidate_id;
-  const focusRunId = pipeline.focus_run_id || focusEvent?.run_id || pipeline.focus_trace_id;
-  $("#pipeline-live-id").textContent = (
-    `Candidate ${focusCandidateId ? `#${shortId(focusCandidateId)}` : "—"}`
-    + ` · Run ${focusRunId || "—"}`
-  );
-  $("#pipeline-live-stage").textContent = focusStage
-    ? `${focusStage.label} · ${pipelineStatusLabel(focusStage.status)}`
-    : "IDLE";
-  $("#pipeline-live-copy").textContent = focusEvent
-    ? focusEvent.error || focusEvent.detail || focusEvent.label || "已有运行证据"
-    : "下一项任务进入队列后，信号会在拓扑中开始流动。";
-  $("#pipeline-live-time").textContent = focusEvent ? fmtTime(focusEvent.at) : "—";
-  renderPipelineInspector(pipeline, stages, focusEvents);
-  const visible = state.pipelineStageFilter === "all"
-    ? events
-    : events.filter(event => event.stage === state.pipelineStageFilter);
-  $("#pipeline-events").innerHTML = visible.length ? visible.slice(0, 24).map(event => `
-    <article class="pipeline-event ${pipelineTone(event.status)}">
-      <i aria-hidden="true"></i>
-      <div>
-        <b>${escapeHtml(event.label)}</b>
-        <span>${escapeHtml(event.stage)} · ${durationLabel(event.duration_ms)} · Candidate ${escapeHtml(event.candidate_id ? `#${shortId(event.candidate_id)}` : "—")} · Run ${escapeHtml(event.run_id || event.trace_id || "—")}</span>
-        ${event.error ? `<p>${escapeHtml(event.error)}</p>` : ""}
-      </div>
-      <time class="mono">${escapeHtml(fmtTime(event.at))}</time>
-    </article>`).join("") : `<div class="empty-state">该阶段尚无任务或运行收据。</div>`;
+  liveStrip.classList.toggle("is-live", project.status === "running");
+  liveStrip.classList.toggle("is-fault", project.status === "blocked");
+  $("#pipeline-focus-title").textContent = project.title;
+  $("#pipeline-live-id").textContent = `Candidate #${shortId(project.candidate_id)} · Run ${project.run_id || "—"}`;
+  $("#pipeline-live-stage").textContent = `${project.current_stage_label || focusStage?.label || "等待调度"} · ${pipelineStatusLabel(project.status)}`;
+  $("#pipeline-live-copy").textContent = focusStage?.key === "subtitle"
+    ? "正在并行生成并校验中文字幕批次"
+    : focusStage?.active_detail || pipelineStageDescriptions[project.current_stage] || "正在等待生产信号";
+  $("#pipeline-live-time").textContent = fmtTime(project.updated_at);
+  mark.className = `clearance-mark ${project.status === "blocked" ? "blocked" : project.status === "running" ? "running" : "ready"}`;
+  mark.textContent = pipelineStatusLabel(project.status);
+  copy.textContent = `${queue.length} 条视频在制 · 当前查看 ${project.current_stage_label || "生产队列"}`;
+  $("#pipeline-information-title").textContent = `${pipelineStageOrder[focusStage.key]} · ${pipelineStageLabels[focusStage.key] || focusStage.label}`;
+  $("#pipeline-information-status").className = `pill ${escapeHtml(focusStage.status)}`;
+  $("#pipeline-information-status").textContent = pipelineStatusLabel(focusStage.status);
+  $("#pipeline-information-duration").textContent = durationLabel(project.elapsed_ms);
+  $("#pipeline-information-updated").textContent = fmtTime(focusStage.latest_at || project.updated_at);
+  loadPipelineInformation(project, focusStage);
 }
+
+function renderConsoleVersion(pipeline) {
+  const badge = $("#console-version");
+  const api = $("#console-api-version");
+  if (!badge || !api) return;
+  const apiVersion = String(pipeline?.version || "offline");
+  const matches = apiVersion === EXPECTED_PIPELINE_API_VERSION;
+  badge.classList.toggle("version-mismatch", !matches);
+  badge.classList.toggle("version-current", matches);
+  badge.querySelector("span").textContent = `UI ${CONSOLE_UI_VERSION}`;
+  api.textContent = matches
+    ? `API ${apiVersion.replace("pipeline-monitor-", "")}`
+    : apiVersion === "offline"
+      ? "API 离线"
+      : `API ${apiVersion.replace("pipeline-monitor-", "")} · 旧服务`;
+  badge.title = matches
+    ? `页面 ${CONSOLE_UI_VERSION}，监控接口 ${apiVersion}，版本一致`
+    : `页面 ${CONSOLE_UI_VERSION}，监控接口 ${apiVersion}；当前后台仍是旧版本，待生产空闲后重启`;
+}
+
 function normalizeReadiness(raw) {
   if (!raw) return [];
   const source = raw.components || raw.checks || raw.dependencies || raw;
@@ -535,13 +1051,10 @@ function renderReadiness(raw) {
     bilibili_account: "B站账号会话",
     trend_radar: "TrendRadar 信号源",
     task_storage: "任务持久化",
-    audio_cpp_index_tts2: "IndexTTS2 整视频备用",
-    indextts2_fallback: "IndexTTS2 整视频备用",
     dubbing_analysis_v2: "配音 V2 本地分析与回验",
-    minimax_tts: "MiniMax Speech 2.8 语音",
+    voxcpm: "VoxCPM 本地配音",
     "tool_yt-dlp": "yt-dlp 下载器",
     "tool_ffmpeg": "FFmpeg 渲染器",
-    "tool_edge-tts": "中文语音引擎",
   };
   const mark = $("#readiness-mark");
   const copy = $("#readiness-copy");
@@ -570,15 +1083,60 @@ function renderReadiness(raw) {
     </article>`;
   }).join("");
 }
-function renderYouTubeRadar(candidates, config, jobs) {
+function isCandidateQueued(candidate) {
+  const metadata = candidate?.metadata || {};
+  const artifacts = candidate?.artifacts || {};
+  return Boolean(
+    metadata.candidate_queue?.added_at ||
+    metadata.topic_selection ||
+    metadata.production_campaign ||
+    Object.keys(artifacts).length ||
+    ["prepared", "approved", "published", "failed"].includes(candidate?.state)
+  );
+}
+function stableRadarRank(seed, value) {
+  let hash = 2166136261;
+  const input = `${seed}:${value}`;
+  for (let index = 0; index < input.length; index += 1) {
+    hash ^= input.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+function radarDiscoveryCandidates(candidates, creators) {
+  const followedIds = new Set(creators.map(creator => String(creator.id || "")));
+  const followedChannels = new Set(
+    creators.map(creator => String(creator.channel_id || "")).filter(Boolean),
+  );
   const priorityOf = item => Number(item.dedupe?.priority ?? item.metadata?.selection_priority ?? 0);
-  const items = [...candidates].sort((a, b) => priorityOf(b) - priorityOf(a) || (Number(b.views) || 0) - (Number(a.views) || 0));
+  const qualityPool = candidates
+    .filter(item => {
+      const metadata = item.metadata || {};
+      const channelId = String(metadata.channel_id || "");
+      const followed = followedIds.has(String(item.creator_id || "")) || followedChannels.has(channelId);
+      const followedSource = item.topic === "followed" || metadata.discovery === "yt-dlp-flat-playlist";
+      const unsafeDedupe = ["duplicate", "error"].includes(item.dedupe?.status);
+      const terminal = ["rejected", "published", "failed"].includes(item.state);
+      const titleTranslation = metadata.radar_title_translation || {};
+      const translatedForRadar = titleTranslation.status === "complete" && Boolean(titleTranslation.title_zh);
+      const hasPublishedDate = Boolean(item.published_at);
+      return !followed && !followedSource && !unsafeDedupe && !terminal && !isCandidateQueued(item) && translatedForRadar && hasPublishedDate;
+    })
+    .sort((a, b) => priorityOf(b) - priorityOf(a) || (Number(b.views) || 0) - (Number(a.views) || 0))
+    .slice(0, 48);
+  return qualityPool.sort(
+    (a, b) => stableRadarRank(state.radarShuffleSeed, a.id) - stableRadarRank(state.radarShuffleSeed, b.id),
+  );
+}
+
+function renderYouTubeRadar(candidates, creators, config, jobs) {
+  const items = radarDiscoveryCandidates(candidates, creators);
   const categories = Array.isArray(config.categories) ? config.categories : [];
   if (!$("#youtube-categories").dataset.initialized && categories.length) {
     $("#youtube-categories").value = categories.join(",");
     $("#youtube-categories").dataset.initialized = "true";
   }
-  const followed = items.filter(item => item.topic === "followed" || item.metadata?.discovery === "yt-dlp-flat-playlist").length;
   const clear = items.filter(item => item.dedupe?.status === "clear").length;
   const localizationOpportunities = items.filter(item => item.dedupe?.status === "localization_opportunity").length;
   const activeJob = jobs.find(job => job.kind === "youtube.radar" && ["queued", "running"].includes(job.status));
@@ -592,29 +1150,35 @@ function renderYouTubeRadar(candidates, config, jobs) {
     ? activeJob.last_error
       ? `扫描任务 <span class="mono">#${escapeHtml(shortId(activeJob.id))}</span> 请求失败后正在自动重试（${fmt(activeJob.attempts)} / ${fmt(activeJob.max_attempts)}）：${escapeHtml(activeJob.last_error)}`
       : `扫描任务 <span class="mono">#${escapeHtml(shortId(activeJob.id))}</span> 正在${activeJob.status === "running" ? "执行" : "排队"}；结果会自动刷新到下方。`
-    : `已接入 <strong>关注博主 + 热门品类</strong> 两路 YouTube 视频源 · 第一优先 ${clear} 条 · 第二优先 ${localizationOpportunities} 条`;
+    : `本次为你洗牌了 <strong>${items.length} 条未关注频道视频</strong> · 可直接加入制作候选，或关注频道并授权 · 第一优先 ${clear} 条 · 第二优先 ${localizationOpportunities} 条`;
   const grid = $("#radar-grid");
   if (!items.length) {
     grid.className = "radar-grid empty-state";
-    grid.textContent = "等待第一批 YouTube 视频候选。";
+    grid.textContent = "还没有可探索的新频道视频。调整主题并扫描，或点击“换一批”。";
     return;
   }
   grid.className = "radar-grid";
   grid.innerHTML = items.slice(0, 12).map(item => {
     const sourceUrl = externalUrl(item.source_url);
     const thumbnailUrl = externalUrl(item.thumbnail_url);
+    const topic = item.topic && item.topic !== "followed" ? item.topic : "新频道";
+    const radarTitle = String(item.metadata?.radar_title_translation?.title_zh || "").trim();
     return `
-    <article class="radar-card video-card">
-      ${thumbnailUrl !== "#" ? `<a class="video-thumb" href="${escapeHtml(sourceUrl)}" target="_blank" rel="noreferrer"><img src="${escapeHtml(thumbnailUrl)}" alt="" loading="lazy"></a>` : ""}
+    <article class="radar-card video-card" data-radar-card="${escapeHtml(item.id)}">
+      ${thumbnailUrl !== "#" ? `<a class="video-thumb" href="${escapeHtml(sourceUrl)}" target="_blank" rel="noreferrer"><img src="${escapeHtml(thumbnailUrl)}" alt="${escapeHtml(radarTitle)}" loading="lazy"></a>` : `<div class="video-thumb video-thumb-missing"><span>暂无封面</span></div>`}
       <div class="video-card-body">
-        <span class="rank">${escapeHtml(item.topic === "followed" ? "关注博主" : item.topic || "热门品类")} · ${fmt(item.views)} 播放</span>
-        <h3>${escapeHtml(item.title)}</h3>
+        <div class="radar-card-kicker"><span class="rank">${escapeHtml(topic)}</span><span>${fmt(item.views)} 播放</span></div>
+        <h3 title="原始标题：${escapeHtml(item.title)}">${escapeHtml(radarTitle)}</h3>
         <div class="video-signals">
           <span>${escapeHtml(item.creator_name)}</span>
           <span>12h 预测 ${fmt(item.prediction?.predicted_views_12h)}</span>
           <span class="dedupe-${escapeHtml(item.dedupe?.status || "pending")}">B站去重：${escapeHtml(dedupeLabel(item.dedupe?.status))}</span>
         </div>
-        <footer><span>${escapeHtml(fmtTime(item.published_at))}</span>${sourceUrl !== "#" ? `<a href="${escapeHtml(sourceUrl)}" target="_blank" rel="noreferrer">打开 YouTube ↗</a>` : ""}</footer>
+        <div class="radar-card-meta"><span>${escapeHtml(fmtPublishedDate(item.published_at))}</span>${sourceUrl !== "#" ? `<a href="${escapeHtml(sourceUrl)}" target="_blank" rel="noreferrer">查看原片 ↗</a>` : ""}</div>
+        <footer class="radar-card-actions">
+          <button class="button small radar-queue" type="button" data-radar-queue="${escapeHtml(item.id)}">加入制作候选</button>
+          <button class="button small radar-follow" type="button" data-radar-follow="${escapeHtml(item.id)}">关注并授权</button>
+        </footer>
       </div>
     </article>`;
   }).join("");
@@ -777,139 +1341,347 @@ async function addCreator(creator, topics = []) {
   }
 }
 
-function renderCandidates(candidates) {
-  const body = $("#candidate-body");
-  if (!candidates.length) {
-    body.innerHTML = `<tr><td colspan="6" class="empty-state">尚无候选。先抓取关注博主或从雷达检索视频。</td></tr>`;
+function renderModules(report = {}) {
+  const modules = Array.isArray(report.modules) ? report.modules : [];
+  const conflicts = Array.isArray(report.conflicts) ? report.conflicts : [];
+  const moduleById = new Map(modules.map(module => [module.module_id, module]));
+  const clearance = $("#module-clearance");
+  if (clearance) {
+    const ready = Boolean(report.runnable) && modules.length > 0;
+    clearance.className = `module-clearance ${ready ? "ready" : "blocked"}`;
+    clearance.querySelector("strong").textContent = ready
+      ? "全部依赖匹配 · 可运行"
+      : modules.length
+      ? `${conflicts.length} 个依赖冲突 · 已阻断`
+      : "模块目录不可用";
+  }
+
+  const summary = $("#module-summary");
+  if (summary) {
+    const runnable = modules.filter(module => module.runnable).length;
+    summary.innerHTML = [
+      ["已安装", fmt(report.installed_count ?? modules.length), "内部模块"],
+      ["可运行", fmt(runnable), "契约匹配"],
+      ["冲突", fmt(report.conflict_count ?? conflicts.length), conflicts.length ? "禁止执行" : "无阻断"],
+      ["能力契约", fmt(modules.filter(module => module.agent_contract).length), "Agent 可读"],
+    ].map(([label, value, note]) => `<article><small>${label}</small><strong>${value}</strong><span>${note}</span></article>`).join("");
+  }
+
+  const reportVersion = $("#module-report-version");
+  if (reportVersion) reportVersion.textContent = `CATALOG v${escapeHtml(report.report_version || "—")}`;
+  const list = $("#module-list");
+  const detail = $("#module-detail");
+  if (!list || !detail) return;
+  if (!modules.length) {
+    list.innerHTML = `<div class="module-list-empty">没有已安装模块。</div>`;
+    detail.className = "module-detail empty-state";
+    detail.textContent = "模块目录尚未加载。";
+    state.selectedModuleId = null;
     return;
   }
-  body.innerHTML = candidates.map(candidate => {
-    const prediction = candidate.prediction;
-    const artifacts = Object.keys(candidate.artifacts || {});
-    const canPreprocess = !["rejected", "published", "failed"].includes(candidate.state);
-    const canProduce = canPreprocess && ["owned", "authorized", "cc_allowed"].includes(candidate.license_status) && Boolean(candidate.authorization_ref);
-    const canPublishPlan = candidate.state === "approved" && ["final_video", "cover", "description"].every(kind => artifacts.includes(kind));
-    return `<tr>
-      <td><div class="candidate-title">${escapeHtml(candidate.title)}<small>${escapeHtml(candidate.topic || "未分类")}</small></div></td>
-      <td>${escapeHtml(candidate.creator_name)}</td>
-      <td><span class="pill ${escapeHtml(candidate.state)}">${escapeHtml(candidate.state)}</span></td>
-      <td>${prediction ? `${fmt(prediction.predicted_views_12h)} 播放${prediction.is_baseline ? " · baseline" : ""}` : "未预测"}</td>
-      <td>${artifacts.length ? artifacts.map(x => `<span class="pill">${escapeHtml(x)}</span>`).join(" ") : "—"}</td>
-      <td><div class="candidate-actions"><button class="button small" type="button" data-production="${escapeHtml(candidate.id)}" ${canProduce ? "" : "disabled"}>无人值守生产</button><button class="button small" type="button" data-preprocess="${escapeHtml(candidate.id)}" ${canPreprocess ? "" : "disabled"}>智能预加工</button>${canPublishPlan ? `<button class="button small" type="button" data-publish-plan="${escapeHtml(candidate.id)}">发布预检</button>` : ""}</div></td>
-    </tr>`;
+
+  if (!state.selectedModuleId || !modules.some(module => module.module_id === state.selectedModuleId)) {
+    state.selectedModuleId = (modules.find(module => !module.runnable) || modules[0]).module_id;
+  }
+  const categoryLabels = {
+    orchestration: "生产编排",
+    "localization-engine": "本地化引擎",
+    localization: "本地化模块",
+    quality: "质量门禁",
+    selection: "候选与选题",
+    production: "生产能力",
+    publication: "发布",
+    intelligence: "内容智能",
+    feedback: "反馈调权",
+    runtime: "运行时",
+  };
+  const categoryOrder = [
+    "orchestration", "localization-engine", "localization", "quality",
+    "selection", "production", "publication", "intelligence", "feedback", "runtime",
+  ];
+  const orderOf = module => {
+    const position = categoryOrder.indexOf(module.category);
+    return position < 0 ? categoryOrder.length : position;
+  };
+  const roots = modules
+    .filter(module => !module.parent_module_id || !moduleById.has(module.parent_module_id))
+    .sort((a, b) => orderOf(a) - orderOf(b) || a.display_name.localeCompare(b.display_name, "zh-CN"));
+  const childrenOf = parentId => modules
+    .filter(module => module.parent_module_id === parentId)
+    .sort((a, b) => a.display_name.localeCompare(b.display_name, "zh-CN"));
+  const moduleButton = (module, depth = 0) => {
+    const active = module.module_id === state.selectedModuleId;
+    const warning = module.runnable
+      ? ""
+      : `<span class="module-list-warning" aria-label="存在依赖冲突" title="存在依赖冲突">!</span>`;
+    const selectedEngine = Boolean(module.runtime?.selected);
+    return `<button class="module-list-item ${depth ? "nested" : ""} ${active ? "active" : ""} ${selectedEngine ? "selected-engine" : ""} ${module.runnable ? "" : "conflicted"}"
+      type="button"
+      role="option"
+      aria-selected="${active}"
+      aria-label="${escapeHtml(module.display_name)}，版本 ${escapeHtml(module.version)}${selectedEngine ? "，当前默认引擎" : ""}"
+      data-module-select="${escapeHtml(module.module_id)}">
+      <strong>${escapeHtml(module.display_name)}</strong>
+      <span>v${escapeHtml(module.version)}</span>
+      ${warning}
+    </button>`;
+  };
+  let activeCategory = "";
+  list.innerHTML = roots.map(module => {
+    const group = module.category !== activeCategory
+      ? `<div class="module-list-group">${escapeHtml(categoryLabels[module.category] || module.category || "其他模块")}</div>`
+      : "";
+    activeCategory = module.category;
+    const children = childrenOf(module.module_id).map(child => moduleButton(child, 1)).join("");
+    return `${group}${moduleButton(module)}${children}`;
   }).join("");
-}
-function filteredJobs(jobs) {
-  if (state.jobFilter === "active") return jobs.filter(job => ["queued", "running"].includes(job.status));
-  if (state.jobFilter === "failed") return jobs.filter(job => ["dead", "cancelled"].includes(job.status));
-  return jobs;
-}
-function renderJobs(jobs) {
-  const list = $("#job-list");
-  const visible = filteredJobs(jobs);
-  if (!jobs.length) {
-    list.className = "job-list empty-state";
-    list.textContent = "任务队列为空。先从雷达、抓取或去重操作发起任务。";
-    return;
-  }
-  if (!visible.length) {
-    list.className = "job-list empty-state";
-    list.textContent = "当前筛选下没有任务。切换到“全部”查看完整队列。";
-    return;
-  }
-  list.className = "job-list";
-  list.innerHTML = visible.slice(0, 30).map(job => {
-    const failed = job.last_error;
-    const summary = failed || safeJson(job.payload);
-    const canRetry = ["dead", "cancelled"].includes(job.status);
-    const canCancel = ["queued", "dead"].includes(job.status);
-    return `<article class="job">
-      <button class="job-open" type="button" data-job-open="${escapeHtml(job.id)}" aria-label="查看 ${escapeHtml(job.kind)} 任务详情">
-        <strong class="mono">${escapeHtml(job.kind)}</strong>
-        <small class="mono">#${escapeHtml(shortId(job.id))}</small>
-      </button>
-      <span class="pill ${escapeHtml(job.status)}">${escapeHtml(job.status)}</span>
-      <span class="${failed ? "error" : "job-summary"}" title="${escapeHtml(summary)}">${escapeHtml(summary)}</span>
-      <span class="mono">${fmt(job.attempts)} / ${fmt(job.max_attempts)} 次</span>
-      <span class="job-actions">
-        ${canRetry ? `<button class="button small" type="button" data-retry="${escapeHtml(job.id)}">重试</button>` : ""}
-        ${canCancel ? `<button class="button small" type="button" data-cancel="${escapeHtml(job.id)}">取消</button>` : ""}
-      </span>
-    </article>`;
+
+  const module = modules.find(item => item.module_id === state.selectedModuleId);
+  if (!module) return;
+  const selectionChanged = state.renderedModuleId !== module.module_id;
+  const capability = module.capability || {};
+  const responsibilities = Array.isArray(capability.responsibilities) ? capability.responsibilities : [];
+  const exclusions = Array.isArray(capability.non_responsibilities) ? capability.non_responsibilities : [];
+  const verification = Array.isArray(capability.verification) ? capability.verification : [];
+  const agentContract = module.agent_contract || {};
+  const relations = Array.isArray(module.relations) ? module.relations : [];
+  const relationLabels = {
+    contains: "包含",
+    implements: "实现",
+    orchestrates: "调度",
+    selects: "可选择",
+  };
+
+  const bulletList = (items, emptyText) => items.length
+    ? `<ul>${items.map(item => `<li>${escapeHtml(item)}</li>`).join("")}</ul>`
+    : `<p class="module-empty-copy">${emptyText}</p>`;
+  const contractEntries = values => {
+    const entries = Object.entries(values || {});
+    return entries.length
+      ? entries.map(([id, version]) => `<span><code>${escapeHtml(id)}</code><b>v${escapeHtml(version)}</b></span>`).join("")
+      : `<span class="module-empty-copy">无</span>`;
+  };
+  const dependencyRows = (module.dependencies || []).map(dependency => {
+    const conflict = (module.conflicts || []).find(item => item.dependency_id === dependency.module_id);
+    const installed = modules.find(item => item.module_id === dependency.module_id);
+    const matched = !conflict && installed?.version === dependency.version;
+    return `<li class="${matched ? "matched" : "conflicted"}">
+      <i aria-hidden="true"></i>
+      <span><b>${escapeHtml(dependency.module_id)}</b><small>${escapeHtml(dependency.reason)}</small></span>
+      <code>要求 v${escapeHtml(dependency.version)}</code>
+      <em>${installed ? `已装 v${escapeHtml(installed.version)}` : "未安装"}</em>
+    </li>`;
   }).join("");
-}
-function openDrawer() {
-  state.lastFocused = document.activeElement;
-  $("#drawer-scrim").hidden = false;
-  $("#job-drawer").classList.add("open");
-  $("#job-drawer").setAttribute("aria-hidden", "false");
-  document.body.style.overflow = "hidden";
-  $("#drawer-close").focus();
-}
-function closeDrawer() {
-  state.selectedJobId = null;
-  $("#drawer-scrim").hidden = true;
-  $("#job-drawer").classList.remove("open");
-  $("#job-drawer").setAttribute("aria-hidden", "true");
-  document.body.style.overflow = "";
-  state.lastFocused?.focus?.();
-}
-async function openJob(jobId) {
-  state.selectedJobId = jobId;
-  $("#drawer-content").innerHTML = `<div class="empty-state">正在读取执行证据…</div>`;
-  openDrawer();
-  await refreshJobDetail(jobId);
-}
-async function refreshJobDetail(jobId, silent = false) {
-  try {
-    const receipt = await request(`/jobs/${encodeURIComponent(jobId)}`);
-    const job = receipt.job
-      ? { ...receipt.job, summary: receipt.summary || {}, events: receipt.events || [] }
-      : receipt;
-    if (state.selectedJobId !== jobId) return;
-    renderJobDetail(job);
-  } catch (error) {
-    if (state.selectedJobId !== jobId) return;
-    const fallback = (state.data?.jobs || []).find(job => job.id === jobId);
-    if (fallback) renderJobDetail({ ...fallback, events: [], detail_error: error.message });
-    else if (!silent) $("#drawer-content").innerHTML = `<div class="empty-state">无法读取任务：${escapeHtml(error.message)}</div>`;
-  }
-}
-function renderJobDetail(job) {
-  const events = Array.isArray(job.events) ? job.events : [];
-  const summary = job.summary || {};
-  const canRetry = ["dead", "cancelled"].includes(job.status);
-  const canCancel = ["queued", "dead"].includes(job.status);
-  $("#drawer-title").textContent = job.kind || "任务详情";
-  $("#drawer-content").innerHTML = `
-    ${job.detail_error ? `<div class="provider-banner">事件接口暂不可用：${escapeHtml(job.detail_error)}。下方仍展示队列快照。</div>` : ""}
-    <div class="drawer-status">
-      <span class="pill ${escapeHtml(job.status)}">${escapeHtml(job.status)}</span>
-      <div class="drawer-actions">
-        ${canRetry ? `<button class="button small" type="button" data-retry="${escapeHtml(job.id)}">重新入队</button>` : ""}
-        ${canCancel ? `<button class="button small" type="button" data-cancel="${escapeHtml(job.id)}">取消任务</button>` : ""}
+  const relationRows = relations.map(relation => {
+    const target = moduleById.get(relation.module_id);
+    return `<li data-relation="${escapeHtml(relation.type)}">
+      <b>${escapeHtml(relationLabels[relation.type] || relation.type)}</b>
+      <span><strong>${escapeHtml(target?.display_name || relation.module_id)}</strong><small>${escapeHtml(relation.reason)}</small></span>
+      <code>${escapeHtml(relation.module_id)}</code>
+    </li>`;
+  }).join("");
+  const verificationCards = verification.map(check => `<article class="module-verification-card">
+    <header><span>VERIFY</span><code>${escapeHtml(check.check_id || "check")}</code></header>
+    <dl>
+      <div><dt>怎么验证</dt><dd>${escapeHtml(check.method)}</dd></div>
+      <div><dt>通过标准</dt><dd>${escapeHtml(check.success_criteria)}</dd></div>
+      <div><dt>查看证据</dt><dd><code>${escapeHtml(check.evidence)}</code></dd></div>
+    </dl>
+  </article>`).join("");
+
+  detail.className = `module-detail ${module.runnable ? "ready" : "blocked"}`;
+  detail.innerHTML = `
+    <article class="module-capability-card">
+      <header class="module-detail-head">
+        <div>
+          <span class="module-detail-category">${escapeHtml(categoryLabels[module.category] || module.category || "内部模块")} · ${escapeHtml(module.module_kind || "processor")}</span>
+          <h3>${escapeHtml(module.display_name)}</h3>
+          <code>${escapeHtml(module.module_id)}</code>
+        </div>
+        <div class="module-detail-status">
+          <b>v${escapeHtml(module.version)}</b>
+          <span class="${module.runnable ? "ready" : "blocked"}">${module.runtime?.selected ? "当前默认引擎" : module.runnable ? "可运行" : "已阻断"}</span>
+        </div>
+      </header>
+      <p class="module-capability-summary">${escapeHtml(module.description || responsibilities[0] || "内部生产模块")}</p>
+      <div class="module-capability-columns">
+        <section class="module-capability-do">
+          <header><span>CAN</span><h4>模块负责什么</h4></header>
+          ${bulletList(responsibilities, "尚未声明职责。")}
+        </section>
+        <section class="module-capability-dont">
+          <header><span>BOUNDARY</span><h4>模块不能做什么</h4></header>
+          ${bulletList(exclusions, "尚未声明职责边界。")}
+        </section>
       </div>
-    </div>
-    <div class="receipt-grid">
-      <div class="receipt-field"><small>任务 ID</small><strong class="mono">${escapeHtml(job.id)}</strong></div>
-      <div class="receipt-field"><small>优先级</small><strong>${fmt(job.priority)}</strong></div>
-      <div class="receipt-field"><small>尝试次数</small><strong>${fmt(job.attempts)} / ${fmt(job.max_attempts)}</strong></div>
-      <div class="receipt-field"><small>更新时间</small><strong>${escapeHtml(fmtTime(job.updated_at))}</strong></div>
-      <div class="receipt-field"><small>租约心跳</small><strong>${fmt(summary.heartbeats)}</strong></div>
-      <div class="receipt-field"><small>经过时间</small><strong>${summary.elapsed_seconds == null ? "—" : `${Number(summary.elapsed_seconds).toFixed(1)} 秒`}</strong></div>
-    </div>
-    ${job.last_error ? `<div class="provider-banner"><strong>最近错误</strong><br>${escapeHtml(job.last_error)}</div>` : ""}
-    <section class="receipt-block"><h3>输入载荷</h3><pre class="code-block">${escapeHtml(safeJson(job.payload))}</pre></section>
-    ${job.result && Object.keys(job.result).length ? `<section class="receipt-block"><h3>执行结果</h3><pre class="code-block">${escapeHtml(safeJson(job.result))}</pre></section>` : ""}
-    <section class="receipt-block">
-      <h3>事件时间线 · ${events.length}</h3>
-      ${events.length ? `<div class="event-list">${events.map(event => `
-        <article class="event">
-          <b>${escapeHtml(event.event || "event")}</b>
-          <time>${escapeHtml(fmtTime(event.created_at))}</time>
-          ${event.payload && Object.keys(event.payload).length ? `<p>${escapeHtml(safeJson(event.payload))}</p>` : ""}
-        </article>`).join("")}</div>` : `<div class="empty-state">尚无事件记录。</div>`}
-    </section>`;
+      <section class="module-verification">
+        <div class="module-subhead"><span>PROOF</span><h4>如何确认它工作正常</h4></div>
+        <div class="module-verification-grid">${verificationCards || '<p class="module-empty-copy">尚未声明验证方法。</p>'}</div>
+      </section>
+    </article>
+
+    <aside class="module-technical-card">
+      <div class="module-subhead"><span>CONTRACT</span><h4>接口与装配</h4></div>
+      <div class="module-interface">
+        <span>INTERFACE</span>
+        <code>${escapeHtml(module.interface?.id || "—")} · v${escapeHtml(module.interface?.version || "—")}</code>
+      </div>
+      <div class="module-contracts">
+        <div class="module-contract-group"><small>INPUT</small>${contractEntries(module.inputs)}</div>
+        <div class="module-contract-group"><small>OUTPUT</small>${contractEntries(module.outputs)}</div>
+      </div>
+      <div class="module-relations">
+        <small>ARCHITECTURE RELATIONS · ${relations.length}</small>
+        ${relationRows ? `<ul>${relationRows}</ul>` : "<p>无架构关系，作为独立模块显示。</p>"}
+      </div>
+      <div class="module-dependencies">
+        <small>EXACT DEPENDENCIES · ${(module.dependencies || []).length}</small>
+        ${dependencyRows ? `<ul>${dependencyRows}</ul>` : "<p>无内部依赖，可独立装载。</p>"}
+      </div>
+      ${(module.conflicts || []).map(conflict => `<div class="module-conflict"><b>${escapeHtml(conflict.type)}</b><span>${escapeHtml(conflict.message)}</span></div>`).join("")}
+      <footer class="module-agent-contract">
+        <div><span>AGENT CONTRACT</span><b>schema v${escapeHtml(agentContract.schema_version || "—")}</b></div>
+        <p>智能体应读取结构化的 <code>can</code>、<code>cannot</code>、<code>verify</code> 和 <code>dependencies</code> 字段；依赖冲突时执行策略固定为 <code>${escapeHtml(agentContract.conflict_policy || "block_execution")}</code>。</p>
+      </footer>
+    </aside>
+  `;
+  if (selectionChanged) detail.scrollTop = 0;
+  state.renderedModuleId = module.module_id;
+}
+function moduleTestSelection(data) {
+  const faults = Array.isArray(data?.faults) ? data.faults : [];
+  return faults.filter(fault => state.selectedModuleTestFaultIds.has(String(fault.id)));
+}
+
+function renderModuleTests(data = {}) {
+  const agentContract = data.agent_contract || {};
+  const faults = Array.isArray(data.faults) ? data.faults : [];
+  const suites = Array.isArray(data.suites) ? data.suites : [];
+  const runs = Array.isArray(data.runs) ? data.runs : [];
+  const modules = Array.isArray(data.modules) ? data.modules : [];
+  const validFaultIds = new Set(faults.map(item => String(item.id)));
+  [...state.selectedModuleTestFaultIds].forEach(id => {
+    if (!validFaultIds.has(id)) state.selectedModuleTestFaultIds.delete(id);
+  });
+  const supported = modules.filter(module => module.regression_supported);
+  const completedRuns = runs.filter(run => ["passed", "failed"].includes(run.status));
+  const latest = completedRuns[0];
+  $("#module-test-summary").innerHTML = [
+    ["故障样本", fmt(faults.length), "生产故障库"],
+    ["黄金样例", fmt(suites.reduce((total, suite) => total + Number(suite.case_count || 0), 0)), `${suites.length} 个测试集`],
+    ["可隔离模块", `${supported.length} / ${modules.length}`, "真实回放适配器"],
+    ["最近回归", latest ? `${Math.round(Number(latest.summary?.pass_rate || 0) * 100)}%` : "—", latest ? `#${shortId(latest.id)}` : "尚未运行"],
+  ].map(([label, value, note]) => `<article><small>${escapeHtml(label)}</small><strong>${escapeHtml(value)}</strong><span>${escapeHtml(note)}</span></article>`).join("");
+
+  const clearance = $("#module-test-clearance");
+  clearance.classList.toggle("ready", supported.length > 0);
+  clearance.innerHTML = `<i></i><span><small>ISOLATION GATE</small><strong>${supported.length ? `${supported.length} 个模块可安全回放` : "没有可用适配器"}</strong></span>`;
+
+  const moduleIdsWithFaults = [...new Set(faults.map(fault => fault.module_id))];
+  const filter = $("#module-test-filter");
+  filter.innerHTML = `<option value="all">全部模块 · ${faults.length}</option>${moduleIdsWithFaults.map(moduleId => {
+    const module = modules.find(item => item.module_id === moduleId);
+    const count = faults.filter(item => item.module_id === moduleId).length;
+    return `<option value="${escapeHtml(moduleId)}">${escapeHtml(module?.display_name || moduleId)} · ${count}</option>`;
+  }).join("")}`;
+  filter.value = moduleIdsWithFaults.includes(state.moduleTestFilter) ? state.moduleTestFilter : "all";
+  state.moduleTestFilter = filter.value;
+
+  const visibleFaults = faults.filter(fault => state.moduleTestFilter === "all" || fault.module_id === state.moduleTestFilter);
+  const selected = moduleTestSelection(data);
+  const selectedModules = [...new Set(selected.map(item => item.module_id))];
+  $("#fault-selection-count").textContent = `${selected.length} SELECTED`;
+  const createButton = $("#module-test-create-suite");
+  createButton.disabled = !selected.length || selectedModules.length !== 1;
+  createButton.title = selectedModules.length > 1 ? "一个黄金测试集只能绑定一个模块" : "冻结所选故障的输入和历史失败证据";
+
+  const faultList = $("#module-test-faults");
+  if (!visibleFaults.length) {
+    faultList.className = "fault-filmstrip empty-state";
+    faultList.textContent = "当前模块没有故障样本。";
+  } else {
+    faultList.className = "fault-filmstrip";
+    faultList.innerHTML = visibleFaults.map((fault, index) => {
+      const module = modules.find(item => item.module_id === fault.module_id);
+      const checked = state.selectedModuleTestFaultIds.has(String(fault.id));
+      return `<label class="fault-frame${checked ? " selected" : ""}">
+        <input type="checkbox" data-module-test-fault="${escapeHtml(fault.id)}" ${checked ? "checked" : ""}>
+        <span class="fault-frame-index">${String(index + 1).padStart(2, "0")}</span>
+        <span class="fault-frame-copy"><small>${escapeHtml(module?.display_name || fault.module_id)} · ${escapeHtml(fault.failed_stage || "unknown")} · ${fault.fixture_ready ? "FIXTURE READY" : `MISSING ${escapeHtml((fault.fixture_missing || []).join(", "))}`}</small><strong>${escapeHtml(fault.candidate_title || fault.candidate_id)}</strong><em title="${escapeHtml(fault.error)}">${escapeHtml(fault.error)}</em></span>
+        <span class="pill ${escapeHtml(fault.status)}">${escapeHtml(fault.status)}</span>
+      </label>`;
+    }).join("");
+  }
+
+  const activeModuleId = selectedModules.length === 1 ? selectedModules[0] : state.moduleTestFilter;
+  const activeModule = modules.find(module => module.module_id === activeModuleId);
+  const agentCommands = agentContract.cli || {};
+  const machineEntrypoints = [
+    agentCommands.inspect,
+    agentCommands.create_suite,
+    agentCommands.run_suite,
+    agentCommands.show_run,
+  ].filter(Boolean).join("\n");
+  $("#module-test-adapter").innerHTML = activeModule ? `
+    <div><span>MODULE</span><code>${escapeHtml(activeModule.module_id)}@${escapeHtml(activeModule.version)}</code></div>
+    <p>${escapeHtml(activeModule.regression_mode)}</p>
+    <small>${activeModule.regression_supported ? "隔离目录 · 不写生产候选 · 不触发发布" : "可以先构建样本；运行按钮会保持禁用，直到该模块接入回放适配器。"}</small>
+    <div><span>AGENT SCHEMA</span><code>v${escapeHtml(agentContract.schema_version || "—")}</code></div>
+    <pre>${escapeHtml(machineEntrypoints || "GET /module-tests")}</pre>
+  ` : `<p>选择一个模块的故障样本，查看可供编码智能体调用的稳定测试入口。</p>`;
+
+  $("#module-test-suite-count").textContent = String(suites.length);
+  const suiteList = $("#module-test-suites");
+  if (!suites.length) {
+    suiteList.className = "module-test-suites empty-state";
+    suiteList.textContent = "尚未构建黄金测试集。";
+  } else {
+    suiteList.className = "module-test-suites";
+    suiteList.innerHTML = suites.map(suite => {
+      const module = modules.find(item => item.module_id === suite.module_id);
+      const versionDrift = module && module.version !== suite.module_version;
+      return `<article class="golden-suite"><div><small>${escapeHtml(suite.module_id)}@${escapeHtml(suite.module_version)}${versionDrift ? ` → CURRENT ${escapeHtml(module.version)}` : ""}</small><strong>${escapeHtml(suite.name)}</strong><span>${fmt(suite.case_count)} 个黄金样例 · #${escapeHtml(shortId(suite.id))}</span><code>${escapeHtml(suite.agent_commands?.run || `transfer-hub module-test-run ${suite.id} --execute`)}</code></div><button class="button small" type="button" data-module-test-run="${escapeHtml(suite.id)}" ${module?.regression_supported ? "" : "disabled"}>运行模块回归</button></article>`;
+    }).join("");
+  }
+
+  $("#module-test-run-count").textContent = String(runs.length);
+  const runList = $("#module-test-runs");
+  if (!runs.length) {
+    runList.className = "module-test-runs empty-state";
+    runList.textContent = "尚未运行模块回归。";
+  } else {
+    runList.className = "module-test-runs";
+    runList.innerHTML = runs.slice(0, 12).map(run => `<article class="module-test-run"><i class="${escapeHtml(run.status)}"></i><div><small>${escapeHtml(run.module_id)}@${escapeHtml(run.module_version)}</small><strong>${escapeHtml(run.status)}</strong><span>${run.summary?.total ? `${fmt(run.summary.passed)} / ${fmt(run.summary.total)} 通过` : `Job #${escapeHtml(shortId(run.job_id))}`}</span><code>${escapeHtml(run.agent_commands?.show || `transfer-hub module-test-show ${run.id}`)}</code></div><time>${escapeHtml(fmtTime(run.finished_at || run.created_at))}</time></article>`).join("");
+  }
+}
+
+async function createModuleTestSuite() {
+  const selected = moduleTestSelection(state.moduleTests || {});
+  const moduleIds = [...new Set(selected.map(item => item.module_id))];
+  if (moduleIds.length !== 1) return toast("请选择同一个模块的故障样例", true);
+  const name = $("#module-test-suite-name").value.trim();
+  try {
+    await request("/module-tests/suites", {
+      method: "POST",
+      body: JSON.stringify({ name, module_id: moduleIds[0], fault_ids: selected.map(item => item.id) }),
+    });
+    state.selectedModuleTestFaultIds.clear();
+    $("#module-test-suite-name").value = "";
+    toast("黄金测试集已冻结");
+    await refresh();
+  } catch (error) {
+    toast(`构建测试集失败：${error.message}`, true);
+  }
+}
+
+async function runModuleTestSuite(suiteId) {
+  try {
+    const result = await request(`/module-tests/suites/${encodeURIComponent(suiteId)}/runs`, { method: "POST" });
+    toast(`模块回归已入队：#${shortId(result.id)}`);
+    await refresh();
+  } catch (error) {
+    toast(`启动回归失败：${error.message}`, true);
+  }
 }
 async function act(url, body = null, success = "操作完成") {
   if (state.busy) return;
@@ -919,16 +1691,42 @@ async function act(url, body = null, success = "操作完成") {
     toast(result.kind ? `任务已入队：${result.kind}` : success);
     await refresh();
   } catch (error) {
-    toast(`${error.message}。可打开任务详情核对状态后重试。`, true);
+    toast(`操作失败：${error.message}`, true);
   } finally {
     state.busy = false;
   }
 }
 
+async function startFullPipeline() {
+  if (state.busy) return;
+  state.busy = true;
+  try {
+    const result = await request("/jobs/production-campaigns", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    toast(result.already_active ? "持续产出循环已经在运行" : "持续产出循环已启动");
+    await refresh();
+  } catch (error) {
+    toast(`流水线启动失败：${error.message}`, true);
+  } finally {
+    state.busy = false;
+  }
+}
+
+async function toggleProductionPause() {
+  const paused = Boolean(state.data?.production_control?.paused);
+  await act(paused ? "/production/resume" : "/production/pause", null, paused ? "生产运作已继续" : "生产运作已暂停");
+}
+
+async function clearProductionPipeline() {
+  if (!window.confirm("这会暂停调度并取消所有正在运行、排队和阻塞的生产任务。候选视频、成品文件和历史记录不会删除。确定清空吗？")) return;
+  await act("/production/clear", null, "生产管线已清空并暂停");
+}
+
 $("#refresh-button").addEventListener("click", refresh);
 $("#alert-retry").addEventListener("click", refresh);
-$("#drawer-close").addEventListener("click", closeDrawer);
-$("#drawer-scrim").addEventListener("click", closeDrawer);
+$("#module-test-create-suite").addEventListener("click", createModuleTestSuite);
 $("#youtube-radar-form").addEventListener("submit", event => {
   event.preventDefault();
   const categories = $("#youtube-categories").value.split(",").map(x => x.trim()).filter(Boolean);
@@ -937,6 +1735,16 @@ $("#youtube-radar-form").addEventListener("submit", event => {
     include_followed: $("#include-followed").checked,
     dedupe: $("#radar-dedupe").checked,
   });
+});
+$("#radar-shuffle").addEventListener("click", () => {
+  state.radarShuffleSeed = `${Date.now()}-${Math.random()}`;
+  renderYouTubeRadar(
+    Array.isArray(state.data?.candidates) ? state.data.candidates : [],
+    Array.isArray(state.data?.creators) ? state.data.creators : [],
+    state.data?.youtube_radar || {},
+    Array.isArray(state.data?.jobs) ? state.data.jobs : [],
+  );
+  toast("已换一批未关注频道视频");
 });
 $("#bilibili-auth-start").addEventListener("click", () => act("/settings/bilibili-auth/start", null, "登录二维码正在生成"));
 $("#publisher-probe").addEventListener("click", () => act("/bilibili/publisher/probe", null, "B 站发布组件检测通过"));
@@ -956,13 +1764,76 @@ $("#creator-add-form").addEventListener("submit", event => {
   addCreator(creator, topics).then(() => event.target.reset());
 });
 document.addEventListener("keydown", event => {
-  if (event.key === "Escape" && state.selectedJobId) closeDrawer();
+  const moduleOption = event.target.closest?.("[data-module-select]");
+  if (moduleOption && ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+    const options = $$('[data-module-select]');
+    const current = options.indexOf(moduleOption);
+    const nextIndex = event.key === "Home"
+      ? 0
+      : event.key === "End"
+      ? options.length - 1
+      : event.key === "ArrowDown"
+      ? Math.min(options.length - 1, current + 1)
+      : Math.max(0, current - 1);
+    event.preventDefault();
+    options[nextIndex]?.focus();
+    options[nextIndex]?.click();
+  }
+});
+document.addEventListener("input", event => {
+  if (event.target.id !== "playback-search") return;
+  state.playbackQuery = event.target.value;
+  state.playbackPage = 1;
+  renderPlaybackLedger(state.playback || state.data?.playback || {});
+});
+document.addEventListener("change", event => {
+  if (event.target.id === "playback-sort") {
+    state.playbackSort = event.target.value;
+    state.playbackPage = 1;
+    renderPlaybackLedger(state.playback || state.data?.playback || {});
+  }
+  if (event.target.id === "module-test-filter") {
+    state.moduleTestFilter = event.target.value;
+    renderModuleTests(state.moduleTests || {});
+  }
+  const faultId = event.target.dataset?.moduleTestFault;
+  if (faultId) {
+    if (event.target.checked) state.selectedModuleTestFaultIds.add(faultId);
+    else state.selectedModuleTestFaultIds.delete(faultId);
+    renderModuleTests(state.moduleTests || {});
+  }
 });
 document.addEventListener("click", event => {
   const action = event.target.closest("[data-action]")?.dataset.action;
-  if (action === "worker") act("/jobs/run-once");
+  if (action === "pipeline-start") startFullPipeline();
+  if (action === "pipeline-pause") toggleProductionPause();
+  if (action === "pipeline-clear") clearProductionPipeline();
+  if (action === "playback-backfill") act("/playback/collection/backfill?limit=25", null, "已为历史投稿建立分批采集计划");
+  if (action === "playback-analysis") runPlaybackAnalysis();
   if (action === "discover") act("/jobs/discover-followed");
   if (action === "dedupe") act("/jobs/dedupe");
+  const moduleSelect = event.target.closest("[data-module-select]")?.dataset.moduleSelect;
+  if (moduleSelect) {
+    state.selectedModuleId = moduleSelect;
+    renderModules(state.moduleReport || state.data?.modules || {});
+  }
+  const playbackMetric = event.target.closest("[data-playback-metric]")?.dataset.playbackMetric;
+  if (playbackMetric) {
+    state.playbackMetric = playbackMetric;
+    renderPlayback(state.playback || state.data?.playback || {});
+  }
+  const playbackFilter = event.target.closest("[data-playback-filter]")?.dataset.playbackFilter;
+  if (playbackFilter) {
+    state.playbackFilter = playbackFilter;
+    state.playbackPage = 1;
+    renderPlaybackLedger(state.playback || state.data?.playback || {});
+  }
+  const playbackPage = event.target.closest("[data-playback-page]")?.dataset.playbackPage;
+  if (playbackPage) {
+    state.playbackPage += playbackPage === "next" ? 1 : -1;
+    renderPlaybackLedger(state.playback || state.data?.playback || {});
+    $("#playback-video-list")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
   const addCreatorIndex = event.target.closest("[data-add-creator-index]")?.dataset.addCreatorIndex;
   if (addCreatorIndex != null) {
     const creator = state.creatorSearchResults[Number(addCreatorIndex)];
@@ -989,32 +1860,44 @@ document.addEventListener("click", event => {
       })
       .catch(error => toast(`授权状态更新失败：${error.message}`, true));
   }
+  const radarQueue = event.target.closest("[data-radar-queue]")?.dataset.radarQueue;
+  if (radarQueue) {
+    act(
+      `/candidates/${encodeURIComponent(radarQueue)}/queue`,
+      null,
+      "已加入候选制作队列",
+    );
+  }
+  const radarFollow = event.target.closest("[data-radar-follow]")?.dataset.radarFollow;
+  if (radarFollow) {
+    act(
+      `/candidates/${encodeURIComponent(radarFollow)}/follow-and-authorize`,
+      null,
+      "已关注该频道并授予制作权限",
+    );
+  }
   const candidate = event.target.closest("[data-preprocess]")?.dataset.preprocess;
   if (candidate) act(`/jobs/candidates/${encodeURIComponent(candidate)}/preprocess`, { require_dedupe: true });
   const productionCandidate = event.target.closest("[data-production]")?.dataset.production;
   if (productionCandidate) act(`/jobs/candidates/${encodeURIComponent(productionCandidate)}/production`);
   const publishPlan = event.target.closest("[data-publish-plan]")?.dataset.publishPlan;
   if (publishPlan) act(`/candidates/${encodeURIComponent(publishPlan)}/publish`, { execute: false });
-  const retry = event.target.closest("[data-retry]")?.dataset.retry;
-  if (retry) act(`/jobs/${encodeURIComponent(retry)}/retry`, null, "任务已重新入队");
-  const cancel = event.target.closest("[data-cancel]")?.dataset.cancel;
-  if (cancel) act(`/jobs/${encodeURIComponent(cancel)}/cancel`, null, "任务已取消");
-  const jobId = event.target.closest("[data-job-open]")?.dataset.jobOpen;
-  if (jobId) openJob(jobId);
-  const filter = event.target.closest("[data-job-filter]")?.dataset.jobFilter;
-  if (filter) {
-    state.jobFilter = filter;
-    $$("[data-job-filter]").forEach(button => button.classList.toggle("active", button.dataset.jobFilter === filter));
-    renderJobs(Array.isArray(state.data?.jobs) ? state.data.jobs : []);
-  }
+  const moduleTestSuite = event.target.closest("[data-module-test-run]")?.dataset.moduleTestRun;
+  if (moduleTestSuite) runModuleTestSuite(moduleTestSuite);
   const pipelineStage = event.target.closest("[data-pipeline-stage]")?.dataset.pipelineStage;
   if (pipelineStage) {
-    state.pipelineStageFilter = state.pipelineStageFilter === pipelineStage && pipelineStage !== "all" ? "all" : pipelineStage;
+    state.pipelineStageFilter = pipelineStage;
+    state.pipelineDetailKey = null;
+    state.pipelineDetail = null;
     renderPipeline(state.data?.pipeline);
   }
-  const pipelineEventsScope = event.target.closest("[data-pipeline-events-scope]")?.dataset.pipelineEventsScope;
-  if (pipelineEventsScope) {
-    state.pipelineEventScope = state.pipelineEventScope === "all" ? "focus" : "all";
+  const pipelineCandidate = event.target.closest("[data-pipeline-candidate]")?.dataset.pipelineCandidate;
+  if (pipelineCandidate) {
+    state.pipelineCandidateId = pipelineCandidate;
+    const project = pipelineQueueData(state.data?.pipeline).find(item => item.candidate_id === pipelineCandidate);
+    state.pipelineStageFilter = project?.current_stage || "acquire";
+    state.pipelineDetailKey = null;
+    state.pipelineDetail = null;
     renderPipeline(state.data?.pipeline);
   }
 });
@@ -1026,7 +1909,13 @@ window.addEventListener("hashchange", activatePageFromLocation);
 window.addEventListener("resize", () => {
   if (state.activePage !== "pipeline-monitor") return;
   const stages = Array.isArray(state.data?.pipeline?.stages) ? state.data.pipeline.stages : [];
-  const stageByKey = Object.fromEntries(stages.map(stage => [stage.key, stage]));
+  const queue = pipelineQueueData(state.data?.pipeline);
+  const project = queue.find(item => item.candidate_id === state.pipelineCandidateId) || null;
+  const scoped = stages.map(stage => {
+    const row = project ? pipelineStageForCandidate(stage, project.candidate_id) : stage;
+    return { ...row, project: row.project || project };
+  });
+  const stageByKey = Object.fromEntries(scoped.map(stage => [stage.key, stage]));
   window.requestAnimationFrame(() => renderPipelineEdges(stageByKey));
 });
 activatePageFromLocation();

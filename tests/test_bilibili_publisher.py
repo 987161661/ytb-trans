@@ -3,6 +3,7 @@ import subprocess
 
 from transfer_hub.adapters.social_upload import (
     BilibiliRateLimitError,
+    BilibiliTransportError,
     SocialAutoUploadAdapter,
 )
 from transfer_hub.config import Settings, load_settings
@@ -18,7 +19,7 @@ def _settings(tmp_path):
     )
 
 
-def test_publish_plan_marks_repost_source_and_redacts_session_path(tmp_path, monkeypatch):
+def test_publish_plan_marks_original_and_redacts_session_path(tmp_path, monkeypatch):
     settings = _settings(tmp_path)
     video = tmp_path / "video.mp4"
     cover = tmp_path / "cover.jpg"
@@ -38,16 +39,17 @@ def test_publish_plan_marks_repost_source_and_redacts_session_path(tmp_path, mon
 
     command = result["command"]
     assert command[0] == "bilibili"
-    assert command[command.index("--copyright") + 1] == "2"
-    assert command[command.index("--source") + 1].startswith("https://www.youtube.com/")
-    assert command[command.index("--title") + 1] == "【中译】Science"
+    assert command[command.index("--copyright") + 1] == "1"
+    assert "--source" not in command
+    assert command[command.index("--title") + 1] == "Science"
+    assert result["copyright"] == "original"
     assert command[command.index("--line") + 1] == "cnbd"
     assert command[command.index("--limit") + 1] == "1"
     assert command[command.index("--submit") + 1] == "web"
     assert str(adapter.account_file) not in command
 
 
-def test_publish_title_prefix_is_idempotent_and_respects_limit(
+def test_publish_title_removes_legacy_prefix_and_respects_limit(
     tmp_path, monkeypatch
 ):
     settings = _settings(tmp_path)
@@ -68,8 +70,7 @@ def test_publish_title_prefix_is_idempotent_and_respects_limit(
     )
 
     final_title = result["command"][result["command"].index("--title") + 1]
-    assert final_title.startswith("【中译】")
-    assert not final_title.startswith("【中译】【中译】")
+    assert not final_title.startswith("【中译】")
     assert len(final_title) == 80
 
 
@@ -456,6 +457,39 @@ def test_live_publish_retries_transient_tls_and_redacts_tokens(
     assert result["transport_attempts"] == 3
     assert len(calls) == 3
     assert "do-not-expose" not in repr(result)
+
+
+def test_exhausted_bilibili_tls_retries_defer_the_same_artifact(
+    tmp_path, monkeypatch
+):
+    adapter = SocialAutoUploadAdapter(_settings(tmp_path))
+    monkeypatch.setattr(
+        "transfer_hub.adapters.social_upload.time.sleep", lambda _delay: None
+    )
+    calls = 0
+
+    def run(command, **_kwargs):
+        nonlocal calls
+        calls += 1
+        return subprocess.CompletedProcess(
+            command,
+            1,
+            "",
+            "client error (Connect): tls handshake eof",
+        )
+
+    monkeypatch.setattr(
+        "transfer_hub.adapters.social_upload.subprocess.run", run
+    )
+
+    try:
+        adapter._run_upload(["biliup", "upload", "video.mp4"])
+    except BilibiliTransportError as exc:
+        assert exc.retry_after_seconds == 60
+    else:
+        raise AssertionError("expected BilibiliTransportError")
+
+    assert calls == 4
 
 
 def test_bilibili_windows_connection_reset_is_transient() -> None:

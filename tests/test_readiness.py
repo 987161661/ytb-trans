@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from transfer_hub.config import Settings
+from transfer_hub.dubbing.voxcpm import VOXCPM_REFERENCE_PROTOCOL
 from transfer_hub.readiness import RuntimeReadiness
 
 
@@ -56,7 +57,7 @@ def test_live_publish_requires_binary_flag_and_account(tmp_path: Path) -> None:
     assert checks["trend_radar"]["status"] == "ready"
 
 
-def test_ai_cover_is_a_live_publish_blocker_without_seedream_key(
+def test_ai_cover_is_a_live_publish_blocker_without_local_comfyui(
     tmp_path: Path,
 ) -> None:
     settings = Settings(
@@ -67,7 +68,8 @@ def test_ai_cover_is_a_live_publish_blocker_without_seedream_key(
         cover_ai_enabled=True,
         minimax_enabled=True,
         minimax_api_key="configured",
-        cover_seedream_api_key="",
+        cover_comfyui_url="http://127.0.0.1:1",
+        cover_comfyui_timeout_seconds=0.1,
     )
     settings.database.parent.mkdir()
 
@@ -78,61 +80,31 @@ def test_ai_cover_is_a_live_publish_blocker_without_seedream_key(
     assert result["live_publish_ready"] is False
 
 
-def test_minimax_tts_readiness_reuses_configured_token_plan_key(
+def test_voxcpm_readiness_uses_active_local_services(
     tmp_path: Path,
 ) -> None:
-    database = tmp_path / "data" / "transfer.db"
-    database.parent.mkdir()
-    settings = Settings(
-        root=tmp_path,
-        database=database,
-        work_dir=tmp_path / "work",
-        model_path=tmp_path / "model.json",
-        minimax_enabled=True,
-        minimax_api_key="configured-secret",
-        tts_provider="minimax-tts",
-    )
-
-    result = RuntimeReadiness(settings).inspect(
-        audio_tts_status={"available": True, "model_available": True}
-    )
-
-    checks = {check["name"]: check for check in result["checks"]}
-    assert checks["minimax_tts"]["status"] == "ready"
-    assert "configured-secret" not in str(result)
-
-
-def test_dubbing_v2_readiness_requires_primary_fallback_and_analysis(
-    tmp_path: Path,
-) -> None:
-    references = []
-    for role in ("host", "guest_1", "guest_2", "guest_3"):
-        path = tmp_path / f"{role}.wav"
-        path.write_bytes(b"synthetic")
-        references.append(str(path))
     settings = Settings(
         root=tmp_path,
         database=tmp_path / "data" / "transfer.db",
         work_dir=tmp_path / "work",
         model_path=tmp_path / "model.json",
-        minimax_api_key="configured",
-        tts_provider="minimax-tts",
-        dubbing_local_voice_refs=tuple(references),
     )
+    settings.database.parent.mkdir()
 
     result = RuntimeReadiness(settings).inspect(
         audio_tts_status={
-            "primary": {"available": True, "model_available": True},
-            "fallback": {"available": True, "models": ["index-tts2"]},
+            "voxcpm": {
+                "status": "ok",
+                "protocol": VOXCPM_REFERENCE_PROTOCOL,
+            },
             "analysis": {
                 "status": "ok",
-                "protocol": "speaker-aware-elastic-dubbing-v2",
                 "missing": [],
             },
         }
     )
 
     checks = {check["name"]: check for check in result["checks"]}
-    assert checks["minimax_tts"]["status"] == "ready"
-    assert checks["indextts2_fallback"]["status"] == "ready"
+    assert checks["voxcpm"]["status"] == "ready"
     assert checks["dubbing_analysis_v2"]["status"] == "ready"
+    assert "tool_edge-tts" not in checks

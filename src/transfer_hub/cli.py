@@ -6,20 +6,17 @@ import time
 import uuid
 
 from .config import load_settings
+from .composition import TransferHubCompositionRoot
 from .credentials import (
     delete_minimax_key,
-    delete_seedream_key,
     delete_youtube_key,
     save_minimax_key,
-    save_seedream_key,
     save_youtube_key,
 )
 from .models import Candidate, LicenseStatus
 from .presets import creator_presets
-from .radar import HotTopicRadar, TrendRadarAdapter
 from .readiness import RuntimeReadiness
-from .service import TransferService
-from .tasks import TaskExecutor, TaskQueue, Worker
+from .tasks import WorkerPool
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -98,8 +95,6 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("minimax-probe")
     commands.add_parser("minimax-save-key")
     commands.add_parser("minimax-delete-key")
-    commands.add_parser("seedream-save-key")
-    commands.add_parser("seedream-delete-key")
     commands.add_parser("youtube-status")
     commands.add_parser("youtube-probe")
     commands.add_parser("youtube-save-key")
@@ -107,6 +102,15 @@ def build_parser() -> argparse.ArgumentParser:
     localize = commands.add_parser("localize")
     localize.add_argument("candidate_id")
     localize.add_argument("--execute", action="store_true")
+    localize.add_argument(
+        "--engine", choices=("youtome", "youdub")
+    )
+    localize.add_argument("--profile")
+    acceptance = commands.add_parser("accept-localization-engines")
+    acceptance.add_argument(
+        "--report",
+        default="work/acceptance/localization-acceptance.json",
+    )
     publish = commands.add_parser("publish")
     publish.add_argument("candidate_id")
     publish.add_argument("--execute", action="store_true")
@@ -124,6 +128,27 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("train")
     jobs = commands.add_parser("list-jobs")
     jobs.add_argument("--status")
+    module_test_list = commands.add_parser("module-test-list")
+    module_test_list.add_argument("--module")
+    module_test_list.add_argument("--status")
+    module_test_build = commands.add_parser("module-test-build")
+    module_test_build.add_argument("--module", required=True)
+    module_test_build.add_argument("--fault", action="append", required=True)
+    module_test_build.add_argument("--name", default="")
+    module_test_build.add_argument(
+        "--profile",
+        choices=("standard", "preflight", "full-audio"),
+        default="standard",
+    )
+    module_test_suite = commands.add_parser("module-test-suite")
+    module_test_suite.add_argument("suite_id")
+    module_test_run = commands.add_parser("module-test-run")
+    module_test_run.add_argument("suite_id")
+    module_test_run.add_argument("--execute", action="store_true")
+    module_test_show = commands.add_parser("module-test-show")
+    module_test_show.add_argument("run_id")
+    module_test_resume = commands.add_parser("module-test-resume")
+    module_test_resume.add_argument("run_id")
     radar_job = commands.add_parser("enqueue-radar")
     radar_job.add_argument("--topics", default="")
     radar_job.add_argument("--limit", type=int, default=100)
@@ -137,20 +162,16 @@ def build_parser() -> argparse.ArgumentParser:
     worker_parser = commands.add_parser("worker")
     worker_parser.add_argument("--once", action="store_true")
     worker_parser.add_argument("--poll-seconds", type=float, default=2)
+    worker_parser.add_argument("--concurrency", type=int)
     return parser
 
 
 def main() -> None:
     args = build_parser().parse_args()
-    service = TransferService(load_settings(args.config))
-    service.initialize()
-    radar = HotTopicRadar(
-        service.store,
-        TrendRadarAdapter(
-            service.settings.root, service.settings.trendradar_database_glob
-        ),
-    )
-    queue = TaskQueue(service.store)
+    composition = TransferHubCompositionRoot(load_settings(args.config))
+    service = composition.service
+    radar = composition.radar
+    queue = composition.queue
     command = args.command
     if command == "init":
         result = {"ok": True, "database": str(service.settings.database)}
@@ -165,11 +186,11 @@ def main() -> None:
     elif command == "list-creator-presets":
         result = creator_presets()
     elif command == "seed-creator-presets":
-        result = service.seed_creator_presets()
+        result = service.discovery_application.seed_creator_presets()
     elif command == "list-candidates":
         result = service.store.list_candidates(args.state)
     elif command == "add-creator":
-        result = service.add_creator(
+        result = service.creator_watchlist.add(
             args.name,
             args.url,
             args.channel_id,
@@ -178,7 +199,7 @@ def main() -> None:
             args.authorization_ref,
         )
     elif command == "discover-followed":
-        result = service.discover_followed()
+        result = service.discovery_application.discover_followed()
     elif command == "select-topic-batch":
         result = service.create_topic_selection_batch(seed=args.seed)
     elif command == "list-selection-batches":
@@ -186,15 +207,17 @@ def main() -> None:
     elif command == "list-selection-scores":
         result = service.store.list_selection_scores()
     elif command == "dedupe-all":
-        result = service.dedupe_all()
+        result = service.duplicate_screening.dedupe_all()
     elif command == "dedupe-creator":
-        result = service.check_creator_duplicate(args.creator_id)
+        result = service.duplicate_screening.check_creator_duplicate(args.creator_id)
     elif command == "dedupe-candidate":
-        result = service.check_candidate_duplicate(args.candidate_id)
+        result = service.duplicate_screening.check_candidate_duplicate(
+            args.candidate_id
+        )
     elif command == "list-dedupe-checks":
         result = service.store.list_dedupe_checks()
     elif command == "discover-topic":
-        result = service.discover_topic(args.topic)
+        result = service.discovery_application.discover_topic(args.topic)
     elif command == "ingest":
         candidate = Candidate(
             id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"youtube:{args.source_id}")),
@@ -215,7 +238,7 @@ def main() -> None:
         )
         result = {"candidate": candidate.to_dict(), "prediction": service.ingest(candidate)}
     elif command == "prepare":
-        result = service.prepare(
+        result = service.candidate_packaging.prepare(
             args.candidate_id,
             args.intro,
             args.cover_prompt,
@@ -243,10 +266,6 @@ def main() -> None:
             service.settings.minimax_region,
             service.settings.minimax_credential_product,
         )
-    elif command == "seedream-save-key":
-        result = save_seedream_key()
-    elif command == "seedream-delete-key":
-        result = delete_seedream_key()
     elif command == "youtube-status":
         result = service.youtube_status()
     elif command == "youtube-probe":
@@ -256,9 +275,22 @@ def main() -> None:
     elif command == "youtube-delete-key":
         result = delete_youtube_key()
     elif command == "approve":
-        result = service.approve(args.candidate_id)
+        result = service.candidate_approval.approve(args.candidate_id)
     elif command == "localize":
-        result = service.localize(args.candidate_id, dry_run=not args.execute)
+        if args.execute:
+            result = service.localization_workflow.localize_with_engine(
+                args.candidate_id,
+                engine_id=args.engine,
+                profile=args.profile,
+            )
+        else:
+            result = service.localization_workflow.localize(
+                args.candidate_id, dry_run=not args.execute
+            )
+    elif command == "accept-localization-engines":
+        result = service.localization_workflow.run_localization_acceptance(
+            report_path=args.report,
+        )
     elif command == "publish":
         result = service.publish(
             args.candidate_id, execute=args.execute, schedule=args.schedule
@@ -277,6 +309,38 @@ def main() -> None:
         result = service.train()
     elif command == "list-jobs":
         result = service.store.list_jobs(args.status)
+    elif command == "module-test-list":
+        result = service.module_regression.dashboard(
+            module_id=args.module,
+            status=args.status,
+        )
+    elif command == "module-test-build":
+        result = service.module_regression.create_suite(
+            name=args.name,
+            module_id=args.module,
+            fault_ids=args.fault,
+            profile=args.profile,
+        )
+    elif command == "module-test-suite":
+        result = service.module_regression.suite(args.suite_id)
+    elif command == "module-test-run":
+        run = service.module_regression.create_run(args.suite_id)
+        if args.execute:
+            result = service.module_regression.run(run["id"])
+        else:
+            job = queue.enqueue(
+                "module.regression.run",
+                {"run_id": run["id"], "suite_id": args.suite_id},
+                idempotency_key=f"module-regression:{run['id']}",
+                priority=30,
+                max_attempts=1,
+            )
+            service.store.bind_module_test_run_job(run["id"], job["id"])
+            result = {**run, "job_id": job["id"]}
+    elif command == "module-test-show":
+        result = service.module_regression.run_receipt(args.run_id)
+    elif command == "module-test-resume":
+        result = service.module_regression.run(args.run_id)
     elif command == "enqueue-radar":
         topics = [item.strip() for item in args.topics.split(",") if item.strip()]
         result = queue.enqueue(
@@ -301,26 +365,39 @@ def main() -> None:
     elif command == "enqueue-dedupe":
         result = queue.enqueue("dedupe.all", {})
     elif command == "worker":
-        runner = Worker(
-            service.store,
-            TaskExecutor(service, radar),
-            lease_seconds=service.settings.worker_lease_seconds,
-        )
+        runner = composition.worker()
         if args.once:
             result = runner.run_once()
         else:
+            concurrency = (
+                args.concurrency
+                if args.concurrency is not None
+                else service.settings.worker_concurrency
+            )
+            pool = WorkerPool(
+                lambda worker_id: composition.worker(worker_id=worker_id),
+                concurrency=concurrency,
+                poll_seconds=args.poll_seconds,
+            )
+            pool.start()
             try:
                 while True:
-                    current = runner.run_once()
-                    if current.get("claimed"):
-                        print(json.dumps(current, ensure_ascii=False))
-                    else:
-                        time.sleep(max(0.2, min(args.poll_seconds, 30)))
+                    time.sleep(1)
             except KeyboardInterrupt:
-                result = {"stopped": True, "worker_id": runner.worker_id}
+                pool.stop(timeout=5)
+                result = {
+                    "stopped": True,
+                    "worker_ids": list(pool.worker_ids),
+                    "concurrency": pool.concurrency,
+                }
     else:
         raise AssertionError(command)
     print(json.dumps(result, ensure_ascii=False, indent=2))
+    failed_synchronous_module_test = (
+        command == "module-test-run" and args.execute
+    ) or command == "module-test-resume"
+    if failed_synchronous_module_test and result.get("status") != "passed":
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
