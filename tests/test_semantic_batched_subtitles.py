@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
 import pytest
 
-from transfer_hub.adapters.minimax import MiniMaxBatchLengthError
+from transfer_hub.adapters.krillinai import SourceCaptionUnavailableError
 from transfer_hub.config import Settings
 from transfer_hub.models import Candidate, LicenseStatus
 from transfer_hub.service import SourceNotLocalizableError, TransferService
@@ -91,6 +92,9 @@ def _approved_service(root: Path) -> TransferService:
         )
     )
     service.store.update_candidate("candidate-batched", state="approved")
+    service.krillin.prepare_in_media_source_subtitle = (
+        lambda _source_url, _comparison_dir, source_path: source_path
+    )
     return service
 
 
@@ -239,7 +243,7 @@ def test_missing_youtube_captions_fall_back_to_source_audio_asr(
     service.krillin.download_official_subtitle = (
         lambda *_args, **_kwargs: (_ for _ in ()).throw(FileNotFoundError())
     )
-    service.minimax.plan_subtitle_translation = lambda *_args, **_kwargs: {
+    service.minimax.plan_subtitle_translation_fast = lambda *_args, **_kwargs: {
         "summary": "Two source sentences.",
         "terminology": [],
         "speaker_tone": "Natural.",
@@ -313,6 +317,109 @@ def test_empty_source_asr_is_classified_as_not_localizable(
         )
 
 
+def test_missing_source_captions_bypass_localization_with_original_video(
+    tmp_path: Path,
+) -> None:
+    service = _approved_service(tmp_path)
+    origin_video = (
+        tmp_path
+        / "work"
+        / "candidate-batched"
+        / "localization"
+        / "origin_video.mp4"
+    )
+    origin_video.parent.mkdir(parents=True, exist_ok=True)
+    origin_video.write_bytes(b"source-video")
+
+    def no_source_captions(*_args, **_kwargs):
+        raise SourceCaptionUnavailableError(
+            "YouTube exposes no identifiable native-language subtitle track"
+        )
+
+    service.krillin.download_english_subtitle = no_source_captions
+    service.krillin.ensure_origin_video = lambda *_args, **_kwargs: origin_video
+
+    result = service.localize_or_bypass_missing_captions(
+        "candidate-batched"
+    )
+    artifacts = service.store.artifacts("candidate-batched")
+
+    assert result["protocol"] == "source-video-no-caption-passthrough-v1"
+    assert result["translation_bypassed"] is True
+    assert result["dubbing_bypassed"] is True
+    assert result["render_bypassed"] is True
+    assert artifacts["final_video"] == str(origin_video)
+    assert artifacts["source_passthrough_video"] == str(origin_video)
+    assert Path(artifacts["localization_bypass_receipt"]).is_file()
+    cover = tmp_path / "cover.png"
+    description = tmp_path / "description.txt"
+    cover.write_bytes(b"cover")
+    description.write_text("description", encoding="utf-8")
+    service.store.save_artifact("candidate-batched", "cover", cover)
+    service.store.save_artifact(
+        "candidate-batched", "description", description
+    )
+
+    quality = service.quality_gate("candidate-batched")
+
+    assert quality["ok"] is True
+    assert quality["dubbing_evidence"]["mode"] == "source_video_passthrough"
+
+
+def test_source_asr_accepts_non_latin_language_and_records_routing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service = _approved_service(tmp_path)
+    subtitle_dir = tmp_path / "candidate" / "subtitle-comparison"
+    localization_dir = subtitle_dir.parent / "localization"
+    localization_dir.mkdir(parents=True)
+    origin_video = localization_dir / "origin_video.mp4"
+    origin_video.write_bytes(b"video")
+    (localization_dir / "source_audio_for_asr.wav").write_bytes(b"wav")
+    service.krillin.ensure_origin_video = (
+        lambda *_args, **_kwargs: origin_video
+    )
+    observed = {}
+
+    class RussianTranscriptClient:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def transcribe(self, _audio, *, language):
+            observed["language"] = language
+            return {
+                "transcript": "Привет мир",
+                "language": "Russian",
+                "words": [
+                    {"text": "Привет", "start_ms": 0, "end_ms": 500},
+                    {"text": "мир", "start_ms": 500, "end_ms": 900},
+                ],
+                "model_versions": {"asr": "fixture"},
+            }
+
+    monkeypatch.setattr(
+        "transfer_hub.service.LocalAudioAnalysisClient",
+        RussianTranscriptClient,
+    )
+
+    subtitle, source = service._transcribe_source_english_audio(
+        "https://youtube.test/russian",
+        subtitle_dir,
+        source_language="ru",
+    )
+
+    assert observed["language"] == "Russian"
+    assert source == "local_qwen3_asr_ru"
+    assert "Привет" in subtitle.read_text(encoding="utf-8")
+    receipt = json.loads(
+        (subtitle_dir / "source_audio_asr_receipt.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert receipt["source_language_requested"] == "ru"
+    assert receipt["source_language_detected"] == "Russian"
+
+
 def test_non_speech_source_cue_is_excluded_before_minimax_contract(
     tmp_path: Path,
 ) -> None:
@@ -363,7 +470,7 @@ def test_non_speech_source_cue_is_excluded_before_minimax_contract(
             for cue in core_cues
         ]
 
-    service.minimax.plan_subtitle_translation = plan
+    service.minimax.plan_subtitle_translation_fast = plan
     service.minimax.translate_subtitle_batch = translate
 
     result = service.translate_subtitles_once("candidate-batched")
@@ -421,7 +528,7 @@ def test_modified_closing_music_cue_is_excluded_before_translation(
             ],
         }
 
-    service.minimax.plan_subtitle_translation = plan
+    service.minimax.plan_subtitle_translation_fast = plan
     service.minimax.translate_subtitle_batch = (
         lambda core_cues, **_kwargs: [
             {"id": cue["id"], "text": "谢谢。"} for cue in core_cues
@@ -438,277 +545,3 @@ def test_modified_closing_music_cue_is_excluded_before_translation(
             "reason": "non_speech_event",
         }
     ]
-
-
-def test_long_translation_resumes_failed_semantic_batch_and_preserves_238_ids(
-    tmp_path: Path,
-) -> None:
-    service = _approved_service(tmp_path)
-    english = _write_cues(tmp_path / "english.srt", 238)
-    service.krillin.download_english_subtitle = (
-        lambda *_args, **_kwargs: (english, "youtube_official_en")
-    )
-    service.krillin.download_official_subtitle = (
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(FileNotFoundError())
-    )
-    workdir = (
-        service.settings.work_dir
-        / "candidate-batched"
-        / "subtitle-comparison"
-    )
-    workdir.mkdir(parents=True, exist_ok=True)
-    (workdir / "minimax_raw_completion.txt").write_text(
-        '{"translations":[{"id":1,"text":"第一条"},{"id":202,"text":"未完成',
-        encoding="utf-8",
-    )
-
-    plan_calls = []
-    batch_calls = []
-    whole_calls = []
-    failed_once = False
-    plan = {
-        "summary": "A complete biology explainer.",
-        "terminology": [{"source": "cell", "target": "细胞"}],
-        "speaker_tone": "Fast, conversational science narration.",
-        "style_rules": ["Use concise natural Chinese."],
-        "semantic_sections": [
-            {
-                "start_id": start,
-                "end_id": min(start + 29, 238),
-                "summary": f"Section beginning at {start}.",
-            }
-            for start in (1, 31, 61, 91, 121, 151, 181, 211)
-        ],
-        "semantic_sentences": [
-            {
-                "start_id": start,
-                "end_id": min(start + 11, 238),
-            }
-            for start in range(1, 239, 12)
-        ],
-    }
-
-    def plan_translation(cues, *, target_locale):
-        plan_calls.append((cues, target_locale))
-        service.minimax.last_translation_generation_calls = 1
-        return plan
-
-    def translate_batch(
-        core_cues,
-        *,
-        context_before,
-        context_after,
-        global_plan,
-        target_locale,
-    ):
-        nonlocal failed_once
-        core_ids = [cue["id"] for cue in core_cues]
-        batch_calls.append(
-            {
-                "core_ids": core_ids,
-                "before_ids": [cue["id"] for cue in context_before],
-                "after_ids": [cue["id"] for cue in context_after],
-                "plan": global_plan,
-                "target_locale": target_locale,
-            }
-        )
-        service.minimax.last_translation_generation_calls = 1
-        if core_ids[0] == 31 and not failed_once:
-            failed_once = True
-            raise RuntimeError("batch 2 contract failure")
-        return [
-            {"id": cue_id, "text": f"第{cue_id}条。"}
-            for cue_id in core_ids
-        ]
-
-    service.minimax.plan_subtitle_translation = plan_translation
-    service.minimax.translate_subtitle_batch = translate_batch
-    def whole_transcript(*_args, **_kwargs):
-        whole_calls.append(1)
-        raise RuntimeError("whole transcript contract failure")
-
-    service.minimax.translate_subtitles_once = whole_transcript
-
-    with pytest.raises(RuntimeError, match="batch 2 contract failure"):
-        service.translate_subtitles_once("candidate-batched")
-
-    first_batch = workdir / "semantic_batches" / "batch-001.json"
-    assert first_batch.is_file()
-
-    result = service.translate_subtitles_once("candidate-batched")
-
-    assert len(whole_calls) == 2
-    assert len(plan_calls) == 1
-    assert len(plan_calls[0][0]) == 238
-    starts = [call["core_ids"][0] for call in batch_calls]
-    assert starts.count(1) == 1
-    assert starts.count(31) == 2
-    assert starts.count(61) == 1
-    assert starts.count(91) == 1
-    assert starts.count(121) == 1
-    assert starts.count(151) == 1
-    assert starts.count(181) == 1
-    assert starts.count(211) == 1
-    resumed_batch = next(
-        call for call in batch_calls if call["core_ids"][0] == 31
-    )
-    assert resumed_batch["before_ids"] == [28, 29, 30]
-    assert resumed_batch["after_ids"] == [61, 62, 63]
-    assert resumed_batch["plan"] == plan
-    assert result["cue_count"] == 238
-    assert result["batch_count"] == 8
-    assert result["batch_cache_hits"] == 1
-    assert (
-        result["fallback_reason"]
-        == "legacy_whole_response_truncated_missing_tail"
-    )
-    translated = Path(result["translated_subtitle"]).read_text(
-        encoding="utf-8"
-    )
-    assert translated.count(" --> ") == 238
-    assert "第238条。" in translated
-
-
-def test_16k_length_failure_alone_activates_persisted_smaller_parts(
-    tmp_path: Path,
-) -> None:
-    service = _approved_service(tmp_path)
-    english = _write_cues(tmp_path / "english.srt", 70)
-    service.krillin.download_english_subtitle = (
-        lambda *_args, **_kwargs: (english, "youtube_official_en")
-    )
-    service.krillin.download_official_subtitle = (
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(FileNotFoundError())
-    )
-    plan = {
-        "summary": "A complete explainer.",
-        "terminology": [],
-        "speaker_tone": "Conversational.",
-        "style_rules": ["Natural Chinese."],
-        "semantic_sections": [
-            {"start_id": 1, "end_id": 40, "summary": "Opening."},
-            {"start_id": 41, "end_id": 70, "summary": "Conclusion."},
-        ],
-        "semantic_sentences": [
-            {
-                "start_id": start,
-                "end_id": min(start + 9, 70),
-            }
-            for start in range(1, 71, 10)
-        ],
-    }
-
-    def plan_translation(_cues, *, target_locale):
-        service.minimax.last_translation_generation_calls = 1
-        return plan
-
-    service.minimax.plan_subtitle_translation = plan_translation
-    calls: list[list[int]] = []
-
-    def translate(
-        core_cues,
-        *,
-        context_before,
-        context_after,
-        global_plan,
-        target_locale,
-    ):
-        ids = [int(cue["id"]) for cue in core_cues]
-        calls.append(ids)
-        if len(ids) > 32:
-            service.minimax.last_translation_generation_calls = 2
-            raise MiniMaxBatchLengthError("16K length exhausted")
-        service.minimax.last_translation_generation_calls = 1
-        return [{"id": cue_id, "text": f"译文{cue_id}。"} for cue_id in ids]
-
-    service.minimax.translate_subtitle_batch = translate
-
-    result = service.translate_subtitles_once("candidate-batched")
-
-    assert [len(ids) for ids in calls] == [40, 32, 8, 30]
-    assert result["batch_count"] == 2
-    assert result["fallback_batch_count"] == 1
-    assert len(result["fallback_part_receipts"]) == 2
-    assert all(Path(path).is_file() for path in result["fallback_part_receipts"])
-    assert result["cue_count"] == 70
-
-
-def test_tail_change_reuses_unaffected_translation_batch_despite_new_global_plan(
-    tmp_path: Path,
-) -> None:
-    service = _approved_service(tmp_path)
-    workdir = tmp_path / "subtitle-comparison"
-    legacy_raw = workdir / "minimax_raw_completion.txt"
-    prompt_cues = [
-        {
-            "id": cue_id,
-            "start_ms": cue_id * 1_000,
-            "end_ms": cue_id * 1_000 + 900,
-            "duration_ms": 900,
-            "text": f"Source cue {cue_id}.",
-        }
-        for cue_id in range(1, 71)
-    ]
-    plan_calls = 0
-
-    def plan_translation(_cues, *, target_locale):
-        nonlocal plan_calls
-        plan_calls += 1
-        service.minimax.last_translation_generation_calls = 1
-        return {
-            "summary": f"Plan version {plan_calls}.",
-            "terminology": [],
-            "speaker_tone": "Conversational.",
-            "style_rules": [f"Style version {plan_calls}."],
-                "semantic_sections": [
-                    {"start_id": 1, "end_id": 40, "summary": "Opening."},
-                    {"start_id": 41, "end_id": 70, "summary": "Conclusion."},
-                ],
-                "semantic_sentences": [
-                    {
-                        "start_id": start,
-                        "end_id": min(start + 9, 70),
-                    }
-                    for start in range(1, 71, 10)
-                ],
-        }
-
-    translated_batches: list[list[int]] = []
-
-    def translate_batch(
-        core_cues,
-        *,
-        context_before,
-        context_after,
-        global_plan,
-        target_locale,
-    ):
-        ids = [int(cue["id"]) for cue in core_cues]
-        translated_batches.append(ids)
-        service.minimax.last_translation_generation_calls = 1
-        return [{"id": cue_id, "text": f"译文{cue_id}。"} for cue_id in ids]
-
-    service.minimax.plan_subtitle_translation = plan_translation
-    service.minimax.translate_subtitle_batch = translate_batch
-
-    _first, first_receipt = service._translate_subtitles_in_semantic_batches(
-        prompt_cues,
-        target_locale="zh-CN",
-        workdir=workdir,
-        input_hash="first-full-input",
-        legacy_raw_path=legacy_raw,
-    )
-    changed = [dict(cue) for cue in prompt_cues]
-    changed[-1]["text"] = "Changed tail cue."
-    _second, second_receipt = service._translate_subtitles_in_semantic_batches(
-        changed,
-        target_locale="zh-CN",
-        workdir=workdir,
-        input_hash="second-full-input",
-        legacy_raw_path=legacy_raw,
-    )
-
-    assert first_receipt["batch_cache_hits"] == 0
-    assert second_receipt["global_plan_cache_hit"] is False
-    assert second_receipt["batch_cache_hits"] == 1
-    assert [ids[0] for ids in translated_batches] == [1, 41, 41]

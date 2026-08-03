@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Protocol, Sequence
@@ -9,14 +10,27 @@ from typing import Any, Mapping, Protocol, Sequence
 from .contracts import SubtitleCue, stable_hash
 
 
-SEMANTIC_SPEECH_PLAN_PROTOCOL = "minimax-semantic-speech-plan-v3-cue-offsets"
+# Bump this internal module version whenever semantic boundary behavior or its
+# output contract changes. Quality modules keep an exact expected version and
+# will block until their rules are reviewed and released against the new plan.
+SEMANTIC_SEGMENTATION_MODULE_VERSION = "1.0.0"
+SEMANTIC_SPEECH_PLAN_PROTOCOL = (
+    "semantic-speech-plan-v7-frozen-master-sentence-boundaries"
+)
 SEMANTIC_SPEECH_MAX_UNIT_CHARACTERS = 72
 SEMANTIC_SPEECH_MAX_UNIT_TIMELINE_MS = 12_000
 SEMANTIC_SPEECH_MERGED_MAX_UNIT_TIMELINE_MS = 16_000
 SEMANTIC_SPEECH_MAX_ATTEMPTS = 2
 SEMANTIC_SPEECH_MIN_TIMEOUT_SECONDS = 600.0
-SEMANTIC_SPEECH_MAX_COMPLETION_TOKENS = 4_096
+SEMANTIC_SPEECH_MAX_COMPLETION_TOKENS = 16_384
+SEMANTIC_SPEECH_GLOBAL_MAX_CHARACTERS = 8_000
 SEMANTIC_SPEECH_WINDOW_CHARACTERS = 180
+SEMANTIC_SPEECH_MAX_CONTINUATION_GAP_MS = 1_200
+SEMANTIC_SPEECH_BOUNDARY_COMPILER = "safe-cue-or-punctuation-v2"
+
+_SAFE_BOUNDARY_PUNCTUATION = frozenset(
+    "，。！？；：、,.!?;:…—-)]}）】》」』”’\n\r\t "
+)
 
 SENTENCE_FINAL_PUNCTUATION = frozenset("。！？!?.")
 _CLOSING_BRACKETS = frozenset("」』\"'）)】〕》〉")
@@ -45,6 +59,12 @@ def _is_sentence_final(text: str) -> bool:
     if cursor < 0:
         return True
     return stripped[cursor] in SENTENCE_FINAL_PUNCTUATION
+
+
+def is_sentence_final(text: str) -> bool:
+    """Public sentence-boundary predicate shared by speech compilation gates."""
+
+    return _is_sentence_final(text)
 
 
 class SemanticSpeechMiniMax(Protocol):
@@ -87,6 +107,14 @@ def build_semantic_speech_tokens(
         if duration_ms <= 0:
             raise ValueError("semantic speech plan contains an invalid cue time")
         length = len(cue.text)
+        # Some auto-caption tracks keep a one-character interjection on screen
+        # across a long silence (for example, “啊” for 14.56 seconds). That
+        # display lifetime is not a 14.56-second spoken unit. Bound only the
+        # tokenized speech span; the frozen subtitle cue itself is untouched.
+        speech_duration_ms = min(
+            duration_ms,
+            length * SEMANTIC_SPEECH_MAX_UNIT_TIMELINE_MS,
+        )
         for offset, character in enumerate(cue.text):
             tokens.append(
                 SemanticSpeechToken(
@@ -94,9 +122,10 @@ def build_semantic_speech_tokens(
                     cue_id=cue.index,
                     cue_offset=offset,
                     text=character,
-                    start_ms=cue.start_ms + round(duration_ms * offset / length),
+                    start_ms=cue.start_ms
+                    + round(speech_duration_ms * offset / length),
                     end_ms=cue.start_ms
-                    + round(duration_ms * (offset + 1) / length),
+                    + round(speech_duration_ms * (offset + 1) / length),
                 )
             )
     if not tokens:
@@ -108,6 +137,8 @@ def build_reference_sentences_from_model_boundaries(
     source_cues: Sequence[SubtitleCue],
     master_cues: Sequence[SubtitleCue],
     end_token_ids: Sequence[int],
+    *,
+    max_continuation_gap_ms: int = SEMANTIC_SPEECH_MAX_CONTINUATION_GAP_MS,
 ):
     """Compile model-selected semantic boundaries without adding new ones.
 
@@ -155,6 +186,8 @@ def build_reference_sentences_from_model_boundaries(
                 continues_previous=(
                     previous_text is not None
                     and not _is_sentence_final(previous_text)
+                    and unit_tokens[0].start_ms - sentences[-1].end_ms
+                    <= max_continuation_gap_ms
                 ),
                 cue_ids=cue_ids,
                 start_ms=unit_tokens[0].start_ms,
@@ -178,7 +211,8 @@ def build_reference_sentences_from_model_boundaries(
     return merge_incomplete_semantic_units(
         sentences,
         max_unit_characters=SEMANTIC_SPEECH_MAX_UNIT_CHARACTERS,
-        max_unit_timeline_ms=SEMANTIC_SPEECH_MERGED_MAX_UNIT_TIMELINE_MS,
+        max_unit_timeline_ms=SEMANTIC_SPEECH_MAX_UNIT_TIMELINE_MS,
+        max_continuation_gap_ms=max_continuation_gap_ms,
     )
 
 
@@ -187,6 +221,7 @@ def merge_incomplete_semantic_units(
     *,
     max_unit_characters: int = SEMANTIC_SPEECH_MAX_UNIT_CHARACTERS,
     max_unit_timeline_ms: int = SEMANTIC_SPEECH_MERGED_MAX_UNIT_TIMELINE_MS,
+    max_continuation_gap_ms: int = SEMANTIC_SPEECH_MAX_CONTINUATION_GAP_MS,
 ) -> list["ReferenceSentence"]:
     """Merge incomplete semantic fragments into whole sentences.
 
@@ -248,20 +283,21 @@ def merge_incomplete_semantic_units(
             continue
         merged[index] = replace(
             sentence,
-            continues_previous=not _is_sentence_final(
-                merged[index - 1].display_text
+            continues_previous=(
+                not _is_sentence_final(merged[index - 1].display_text)
+                and sentence.start_ms - merged[index - 1].end_ms
+                <= max_continuation_gap_ms
             ),
         )
     return merged
 
 
 class MiniMaxSemanticSpeechPlanner:
-    """Let MiniMax choose every semantic speech boundary.
+    """Let MiniMax propose semantic boundaries, then compile them safely.
 
-    The planner never infers a linguistic boundary in code.  Its deterministic
-    responsibilities are limited to freezing the text, exposing addressable
-    character tokens, checking exact coverage/order and enforcing provider
-    capacity limits.
+    MiniMax owns semantic grouping. Deterministic code freezes text, rejects
+    word-internal cuts, and inserts only punctuation or cue-edge boundaries
+    when provider capacity requires one.
     """
 
     def __init__(
@@ -271,8 +307,15 @@ class MiniMaxSemanticSpeechPlanner:
         max_unit_characters: int = SEMANTIC_SPEECH_MAX_UNIT_CHARACTERS,
         max_unit_timeline_ms: int = SEMANTIC_SPEECH_MAX_UNIT_TIMELINE_MS,
         max_attempts: int = SEMANTIC_SPEECH_MAX_ATTEMPTS,
+        global_max_characters: int = (
+            SEMANTIC_SPEECH_GLOBAL_MAX_CHARACTERS
+        ),
     ) -> None:
-        if max_unit_characters < 1 or max_unit_timeline_ms < 1:
+        if (
+            max_unit_characters < 1
+            or max_unit_timeline_ms < 1
+            or global_max_characters < 1
+        ):
             raise ValueError("semantic speech capacity limits must be positive")
         if max_attempts < 1:
             raise ValueError("semantic speech max_attempts must be positive")
@@ -280,6 +323,7 @@ class MiniMaxSemanticSpeechPlanner:
         self.max_unit_characters = max_unit_characters
         self.max_unit_timeline_ms = max_unit_timeline_ms
         self.max_attempts = max_attempts
+        self.global_max_characters = global_max_characters
 
     def plan(
         self,
@@ -296,6 +340,13 @@ class MiniMaxSemanticSpeechPlanner:
         input_payload = {
             "protocol": SEMANTIC_SPEECH_PLAN_PROTOCOL,
             "model": self.minimax.model,
+            "planning": {
+                "global_max_characters": (
+                    self.global_max_characters
+                ),
+                "max_attempts": self.max_attempts,
+                "boundary_compiler": SEMANTIC_SPEECH_BOUNDARY_COMPILER,
+            },
             "capacity": {
                 "max_unit_characters": self.max_unit_characters,
                 "max_unit_timeline_ms": self.max_unit_timeline_ms,
@@ -309,11 +360,14 @@ class MiniMaxSemanticSpeechPlanner:
         cached = self._load_cached(plan_path, input_hash, frozen_text, tokens)
         if cached is not None:
             return cached
+        planning_started = time.monotonic()
 
         request = {
             "task": (
                 "把冻结的中文全文划分为自然、完整、连贯的配音语义单元。"
                 "你拥有全部语义边界的决定权，也可以在任一字幕 cue 内划分。"
+                "每个单元会独立送入 TTS；严禁在词语、专名、数字或固定搭配内部断开。"
+                "必须优先在句末或自然短语停顿处收束单元。"
             ),
             "source_context": [self._cue_payload(cue) for cue in ordered_source],
             "frozen_chinese": [
@@ -330,6 +384,20 @@ class MiniMaxSemanticSpeechPlanner:
                 "max_unit_characters": self.max_unit_characters,
                 "max_unit_timeline_ms": self.max_unit_timeline_ms,
             },
+            "boundary_contract": {
+                "allowed": (
+                    "Prefer an existing cue boundary. A boundary inside one "
+                    "cue is allowed only immediately after punctuation."
+                ),
+                "forbidden": (
+                    "Never split a word, proper noun, number, formula, fixed "
+                    "phrase, or two adjacent Chinese characters inside one cue."
+                ),
+                "continuity": (
+                    "If a natural sentence crosses subtitle cues, keep the "
+                    "fragments in one semantic unit when capacity permits."
+                ),
+            },
             "output": {
                 "boundaries": [
                     {
@@ -341,7 +409,7 @@ class MiniMaxSemanticSpeechPlanner:
                 ]
             },
         }
-        if len(frozen_text) > SEMANTIC_SPEECH_WINDOW_CHARACTERS:
+        if len(frozen_text) > self.global_max_characters:
             result = self._plan_windowed(
                 request=request,
                 source_cues=ordered_source,
@@ -350,6 +418,8 @@ class MiniMaxSemanticSpeechPlanner:
                 input_payload=input_payload,
                 input_hash=input_hash,
                 frozen_text=frozen_text,
+                progress_path=workdir / "semantic_speech_plan.progress.json",
+                planning_started=planning_started,
             )
             self._atomic_write_json(plan_path, result)
             return result
@@ -385,19 +455,24 @@ class MiniMaxSemanticSpeechPlanner:
                 candidate = {key: candidate}
             try:
                 if "boundaries" in candidate:
-                    end_token_ids = self._boundaries_from_cue_offsets(
+                    proposed_boundaries = self._boundaries_from_cue_offsets(
                         candidate.get("boundaries"),
                         tokens,
                     )
-                    self._compile_units(tokens, end_token_ids)
                 elif "units" in candidate:
-                    end_token_ids = self._boundaries_from_units(
+                    proposed_boundaries = self._boundaries_from_units(
                         candidate.get("units"),
                         frozen_text,
                     )
-                    self._compile_units(tokens, end_token_ids)
                 else:
-                    end_token_ids = self._validate_candidate(candidate, tokens)
+                    proposed_boundaries = self._validate_boundary_ids(
+                        candidate,
+                        tokens,
+                    )
+                end_token_ids, compiler = self._compile_model_boundaries(
+                    tokens,
+                    proposed_boundaries,
+                )
             except (TypeError, ValueError) as exc:
                 last_error = str(exc)
                 continue
@@ -409,8 +484,24 @@ class MiniMaxSemanticSpeechPlanner:
                 "input_hash": input_hash,
                 "frozen_text_sha256": stable_hash({"text": frozen_text}),
                 "model_decision": True,
-                "semantic_boundaries_owned_by_model": True,
+                "semantic_boundaries_owned_by_model": not bool(
+                    compiler["unsafe_boundaries_removed"]
+                    or compiler["capacity_boundaries_inserted"]
+                ),
                 "generation_attempts": attempt,
+                "planning_mode": "single-global-request",
+                "input_character_count": len(frozen_text),
+                "elapsed_seconds": round(
+                    time.monotonic() - planning_started,
+                    3,
+                ),
+                "boundary_compiler": compiler,
+                "capacity_repair": bool(
+                    compiler["capacity_boundaries_inserted"]
+                ),
+                "capacity_repair_count": len(
+                    compiler["capacity_boundaries_inserted"]
+                ),
                 "capacity": input_payload["capacity"],
                 "end_token_ids": end_token_ids,
                 "units": units,
@@ -418,8 +509,8 @@ class MiniMaxSemanticSpeechPlanner:
             self._atomic_write_json(plan_path, result)
             return result
         raise RuntimeError(
-            "MiniMax semantic speech plan failed deterministic validation: "
-            + last_error
+            "MiniMax global semantic boundary plan failed after "
+            f"{self.max_attempts} bounded attempts: {last_error}"
         )
 
     def _plan_windowed(
@@ -432,6 +523,8 @@ class MiniMaxSemanticSpeechPlanner:
         input_payload: Mapping[str, Any],
         input_hash: str,
         frozen_text: str,
+        progress_path: Path,
+        planning_started: float,
     ) -> dict[str, Any]:
         """Obtain model-owned boundaries in bounded contextual windows.
 
@@ -445,6 +538,29 @@ class MiniMaxSemanticSpeechPlanner:
         all_boundaries: list[int] = []
         cursor = 0
         generation_attempts = 0
+        capacity_repair_count = 0
+        frozen_text_sha256 = stable_hash({"text": frozen_text})
+        if progress_path.is_file():
+            try:
+                checkpoint = json.loads(progress_path.read_text(encoding="utf-8"))
+                restored = [int(value) for value in checkpoint.get("end_token_ids") or []]
+                if (
+                    checkpoint.get("ok") is True
+                    and checkpoint.get("protocol") == SEMANTIC_SPEECH_PLAN_PROTOCOL
+                    and checkpoint.get("input_hash") == input_hash
+                    and checkpoint.get("frozen_text_sha256") == frozen_text_sha256
+                    and restored == sorted(set(restored))
+                    and restored
+                    and restored[-1] < len(tokens)
+                ):
+                    self._validate_prefix_capacity(tokens, 0, restored)
+                    all_boundaries = restored
+                    cursor = restored[-1]
+                    generation_attempts = int(checkpoint.get("generation_attempts") or 0)
+            except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                all_boundaries = []
+                cursor = 0
+                generation_attempts = 0
         while cursor < len(tokens):
             window_end = min(
                 len(tokens), cursor + SEMANTIC_SPEECH_WINDOW_CHARACTERS
@@ -473,6 +589,8 @@ class MiniMaxSemanticSpeechPlanner:
                 "window_contract": (
                     "只规划 current_window 内从第一个未提交字符开始的文本。"
                     "你决定本窗口可安全提交的最后一个自然语义边界；"
+                    "每个单元会独立送入 TTS，严禁在词语、专名、数字或"
+                    "固定搭配内部断开；"
                     "不得输出窗口之外的边界，也不得省略或改写文字。"
                 ),
                 "source_context": [
@@ -498,21 +616,29 @@ class MiniMaxSemanticSpeechPlanner:
                     "generate_json_value_candidate",
                     self.minimax.generate_json_candidate,
                 )
-                candidate, _raw = generator(
-                    system=(
-                        "你是中文配音导演。语义边界只由你决定。"
-                        "无需深度分析或解释，只输出严格 JSON。"
-                    ),
-                    prompt=json.dumps(prompt_payload, ensure_ascii=False),
-                    max_completion_tokens=SEMANTIC_SPEECH_MAX_COMPLETION_TOKENS,
-                    temperature=0.2,
-                    timeout_seconds=max(
-                        self.minimax.timeout_seconds,
-                        SEMANTIC_SPEECH_MIN_TIMEOUT_SECONDS,
-                    ),
-                    reasoning_split=True,
-                )
                 generation_attempts += 1
+                try:
+                    candidate, _raw = generator(
+                        system=(
+                            "你是中文配音导演。语义边界只由你决定。"
+                            "无需深度分析或解释，只输出严格 JSON。"
+                        ),
+                        prompt=json.dumps(prompt_payload, ensure_ascii=False),
+                        max_completion_tokens=(
+                            SEMANTIC_SPEECH_MAX_COMPLETION_TOKENS
+                        ),
+                        temperature=0.2,
+                        timeout_seconds=max(
+                            self.minimax.timeout_seconds,
+                            SEMANTIC_SPEECH_MIN_TIMEOUT_SECONDS,
+                        ),
+                        reasoning_split=True,
+                    )
+                except RuntimeError as exc:
+                    if "finish_reason=length" not in str(exc):
+                        raise
+                    last_error = str(exc)
+                    continue
                 if isinstance(candidate, list):
                     candidate = {"boundaries": candidate}
                 try:
@@ -539,27 +665,132 @@ class MiniMaxSemanticSpeechPlanner:
                 except (AttributeError, TypeError, ValueError) as exc:
                     last_error = str(exc)
             if accepted is None:
-                raise RuntimeError(
-                    "MiniMax semantic speech window failed deterministic "
-                    f"validation at token {cursor + 1}: {last_error}"
+                accepted = self._capacity_safe_boundaries(
+                    tokens,
+                    start=cursor,
+                    limit=window_end,
                 )
+                capacity_repair_count += 1
             all_boundaries.extend(accepted)
             cursor = accepted[-1]
-        units = self._compile_units(tokens, all_boundaries)
+            self._atomic_write_json(
+                progress_path,
+                {
+                    "ok": True,
+                    "protocol": SEMANTIC_SPEECH_PLAN_PROTOCOL,
+                    "model": self.minimax.model,
+                    "input_hash": input_hash,
+                    "frozen_text_sha256": frozen_text_sha256,
+                    "generation_attempts": generation_attempts,
+                    "capacity_repair_count": capacity_repair_count,
+                    "planning_mode": "model-owned-windowed-checkpoint",
+                    "completed_token_count": cursor,
+                    "total_token_count": len(tokens),
+                    "end_token_ids": all_boundaries,
+                },
+            )
+        compiled_boundaries, compiler = self._compile_model_boundaries(
+            tokens,
+            all_boundaries,
+        )
+        units = self._compile_units(tokens, compiled_boundaries)
+        inserted_count = len(compiler["capacity_boundaries_inserted"])
         return {
             "ok": True,
             "protocol": SEMANTIC_SPEECH_PLAN_PROTOCOL,
             "model": self.minimax.model,
             "input_hash": input_hash,
-            "frozen_text_sha256": stable_hash({"text": frozen_text}),
+            "frozen_text_sha256": frozen_text_sha256,
             "model_decision": True,
-            "semantic_boundaries_owned_by_model": True,
+            "semantic_boundaries_owned_by_model": (
+                capacity_repair_count == 0
+                and not compiler["unsafe_boundaries_removed"]
+                and inserted_count == 0
+            ),
             "generation_attempts": generation_attempts,
             "planning_mode": "model-owned-windowed",
+            "input_character_count": len(frozen_text),
+            "elapsed_seconds": round(
+                time.monotonic() - planning_started,
+                3,
+            ),
+            "boundary_compiler": compiler,
+            "capacity_repair": (
+                capacity_repair_count > 0 or inserted_count > 0
+            ),
+            "capacity_repair_count": (
+                capacity_repair_count + inserted_count
+            ),
             "capacity": input_payload["capacity"],
-            "end_token_ids": all_boundaries,
+            "end_token_ids": compiled_boundaries,
             "units": units,
         }
+
+    def _capacity_safe_boundaries(
+        self,
+        tokens: Sequence[SemanticSpeechToken],
+        *,
+        start: int = 0,
+        limit: int | None = None,
+    ) -> list[int]:
+        """Insert mechanical boundaries only after model capacity failure.
+
+        Frozen text and ordering stay untouched. Sentence punctuation is
+        preferred, then softer punctuation or an existing cue edge, with a
+        hard character boundary used only as the final safe option.
+        """
+
+        stop = len(tokens) if limit is None else min(int(limit), len(tokens))
+        cursor = max(int(start), 0)
+        boundaries: list[int] = []
+        sentence_ends = frozenset("。！？!?．.")
+        soft_ends = frozenset("，、；：,;:")
+        while cursor < stop:
+            hard_end = cursor
+            upper = min(stop, cursor + self.max_unit_characters)
+            for position in range(cursor + 1, upper + 1):
+                unit_tokens = tokens[cursor:position]
+                timeline_ms = (
+                    unit_tokens[-1].end_ms - unit_tokens[0].start_ms
+                )
+                if timeline_ms > self.max_unit_timeline_ms:
+                    break
+                hard_end = position
+            if hard_end <= cursor:
+                raise ValueError(
+                    "one semantic speech token exceeds provider capacity"
+                )
+            sentence_candidates = [
+                position
+                for position in range(cursor + 1, hard_end + 1)
+                if tokens[position - 1].text in sentence_ends
+            ]
+            soft_candidates = [
+                position
+                for position in range(cursor + 1, hard_end + 1)
+                if tokens[position - 1].text in soft_ends
+            ]
+            cue_candidates = [
+                position
+                for position in range(cursor + 1, hard_end)
+                if tokens[position - 1].cue_id != tokens[position].cue_id
+            ]
+            boundary = (
+                sentence_candidates[-1]
+                if sentence_candidates
+                else (
+                    soft_candidates[-1]
+                    if soft_candidates
+                    else (
+                        cue_candidates[-1]
+                        if cue_candidates
+                        else hard_end
+                    )
+                )
+            )
+            boundaries.append(boundary)
+            cursor = boundary
+        return boundaries
 
     def _validate_prefix_capacity(
         self,
@@ -650,7 +881,7 @@ class MiniMaxSemanticSpeechPlanner:
             "text": cue.text,
         }
 
-    def _validate_candidate(
+    def _validate_boundary_ids(
         self,
         candidate: Mapping[str, Any],
         tokens: Sequence[SemanticSpeechToken],
@@ -658,13 +889,143 @@ class MiniMaxSemanticSpeechPlanner:
         raw_boundaries = candidate.get("end_token_ids")
         if not isinstance(raw_boundaries, list) or not raw_boundaries:
             raise ValueError("end_token_ids must be a non-empty JSON array")
-        if any(isinstance(value, bool) or not isinstance(value, int) for value in raw_boundaries):
+        if any(
+            isinstance(value, bool) or not isinstance(value, int)
+            for value in raw_boundaries
+        ):
             raise TypeError("every end_token_id must be an integer")
         boundaries = list(raw_boundaries)
         if boundaries != sorted(set(boundaries)):
-            raise ValueError("end_token_ids must be strictly increasing and unique")
+            raise ValueError(
+                "end_token_ids must be strictly increasing and unique"
+            )
         if boundaries[-1] != tokens[-1].token_id:
-            raise ValueError("the final boundary must cover the final frozen token")
+            raise ValueError(
+                "the final boundary must cover the final frozen token"
+            )
+        if boundaries[0] < 1 or boundaries[-1] > len(tokens):
+            raise ValueError("semantic boundary is outside frozen text")
+        return boundaries
+
+    @staticmethod
+    def _is_safe_boundary(
+        tokens: Sequence[SemanticSpeechToken],
+        boundary: int,
+    ) -> bool:
+        if boundary >= len(tokens):
+            return True
+        if boundary <= 0:
+            return False
+        left = tokens[boundary - 1]
+        right = tokens[boundary]
+        if left.cue_id != right.cue_id:
+            # Auto captions can split a single mixed-language term across
+            # cues (for example ``M`` / ``理论`` or ``AI`` / ``模型``).  A cue
+            # edge is not a safe TTS edge when either touching character is an
+            # ASCII word character and neither side carries punctuation.
+            # Keeping the term atomic prevents a fresh acoustic start in the
+            # middle of its pronunciation even when the subtitle cues have a
+            # long display gap.
+            if (
+                left.text not in _SAFE_BOUNDARY_PUNCTUATION
+                and right.text not in _SAFE_BOUNDARY_PUNCTUATION
+                and (
+                    (left.text.isascii() and left.text.isalnum())
+                    or (right.text.isascii() and right.text.isalnum())
+                )
+            ):
+                return False
+            return True
+        return left.text in _SAFE_BOUNDARY_PUNCTUATION
+
+    def _fits_capacity(
+        self,
+        tokens: Sequence[SemanticSpeechToken],
+        start: int,
+        boundary: int,
+    ) -> bool:
+        unit_tokens = tokens[start:boundary]
+        return bool(
+            unit_tokens
+            and len(unit_tokens) <= self.max_unit_characters
+            and (
+                unit_tokens[-1].end_ms - unit_tokens[0].start_ms
+                <= self.max_unit_timeline_ms
+            )
+        )
+
+    def _compile_model_boundaries(
+        self,
+        tokens: Sequence[SemanticSpeechToken],
+        proposed_boundaries: Sequence[int],
+    ) -> tuple[list[int], dict[str, Any]]:
+        """Compile model choices into safe, capacity-bounded boundaries.
+
+        Text and ordering are immutable.  A model boundary inside a cue is
+        accepted only after punctuation; otherwise it is removed so the two
+        fragments remain one spoken unit.  Mechanical capacity boundaries may
+        be inserted only at punctuation or an existing cue edge.
+        """
+
+        proposed = list(proposed_boundaries)
+        if not proposed or proposed != sorted(set(proposed)):
+            raise ValueError("model boundaries must be ordered and unique")
+        if proposed[-1] != len(tokens):
+            raise ValueError("model boundaries must cover all frozen text")
+        unsafe_removed = [
+            boundary
+            for boundary in proposed[:-1]
+            if not self._is_safe_boundary(tokens, boundary)
+        ]
+        filtered = [
+            boundary
+            for boundary in proposed
+            if self._is_safe_boundary(tokens, boundary)
+        ]
+        compiled: list[int] = []
+        inserted: list[int] = []
+        cursor = 0
+        for target in filtered:
+            while not self._fits_capacity(tokens, cursor, target):
+                upper = min(
+                    target,
+                    cursor + self.max_unit_characters,
+                )
+                candidates = [
+                    boundary
+                    for boundary in range(cursor + 1, upper + 1)
+                    if self._is_safe_boundary(tokens, boundary)
+                    and self._fits_capacity(tokens, cursor, boundary)
+                ]
+                if not candidates:
+                    raise ValueError(
+                        "no safe punctuation or cue-edge boundary fits "
+                        "provider capacity"
+                    )
+                boundary = candidates[-1]
+                compiled.append(boundary)
+                inserted.append(boundary)
+                cursor = boundary
+            if target > cursor:
+                compiled.append(target)
+                cursor = target
+        if cursor != len(tokens):
+            raise ValueError("compiled boundaries omitted frozen text")
+        return compiled, {
+            "protocol": SEMANTIC_SPEECH_BOUNDARY_COMPILER,
+            "proposed_boundary_count": len(proposed),
+            "compiled_boundary_count": len(compiled),
+            "unsafe_boundaries_removed": unsafe_removed,
+            "capacity_boundaries_inserted": inserted,
+            "word_internal_boundaries_allowed": False,
+        }
+
+    def _validate_candidate(
+        self,
+        candidate: Mapping[str, Any],
+        tokens: Sequence[SemanticSpeechToken],
+    ) -> list[int]:
+        boundaries = self._validate_boundary_ids(candidate, tokens)
         self._compile_units(tokens, boundaries)
         return boundaries
 
@@ -727,9 +1088,17 @@ class MiniMaxSemanticSpeechPlanner:
                 or payload.get("input_hash") != input_hash
                 or payload.get("frozen_text_sha256")
                 != stable_hash({"text": frozen_text})
+                or not isinstance(payload.get("boundary_compiler"), dict)
+                or payload["boundary_compiler"].get("protocol")
+                != SEMANTIC_SPEECH_BOUNDARY_COMPILER
             ):
                 return None
             boundaries = self._validate_candidate(payload, tokens)
+            if any(
+                not self._is_safe_boundary(tokens, boundary)
+                for boundary in boundaries
+            ):
+                return None
             if payload.get("units") != self._compile_units(tokens, boundaries):
                 return None
             return payload
@@ -745,3 +1114,112 @@ class MiniMaxSemanticSpeechPlanner:
             encoding="utf-8",
         )
         temporary.replace(path)
+
+
+class FrozenMasterSemanticSpeechPlanner(MiniMaxSemanticSpeechPlanner):
+    """Compile complete frozen-script sentences without another LLM call."""
+
+    def __init__(
+        self,
+        *,
+        max_unit_characters: int = SEMANTIC_SPEECH_MAX_UNIT_CHARACTERS,
+        max_unit_timeline_ms: int = SEMANTIC_SPEECH_MAX_UNIT_TIMELINE_MS,
+    ) -> None:
+        if max_unit_characters < 1 or max_unit_timeline_ms < 1:
+            raise ValueError("semantic speech capacity limits must be positive")
+        self.minimax = None
+        self.max_unit_characters = max_unit_characters
+        self.max_unit_timeline_ms = max_unit_timeline_ms
+        self.max_attempts = 0
+        self.global_max_characters = 0
+
+    def plan(
+        self,
+        source_cues: Sequence[SubtitleCue],
+        master_cues: Sequence[SubtitleCue],
+        workdir: Path,
+    ) -> dict[str, Any]:
+        started = time.monotonic()
+        ordered_source = sorted(
+            source_cues,
+            key=lambda cue: (cue.start_ms, cue.index),
+        )
+        ordered_master = sorted(
+            master_cues,
+            key=lambda cue: (cue.start_ms, cue.index),
+        )
+        if [cue.index for cue in ordered_source] != [
+            cue.index for cue in ordered_master
+        ]:
+            raise ValueError("semantic speech source/master cue IDs differ")
+        tokens = build_semantic_speech_tokens(ordered_master)
+        if not tokens:
+            raise ValueError("semantic speech plan has no frozen text")
+        frozen_text = "".join(cue.text for cue in ordered_master)
+        input_hash = stable_hash(
+            {
+                "protocol": SEMANTIC_SPEECH_PLAN_PROTOCOL,
+                "planner": "frozen-master-sentence-compiler-v2",
+                "boundary_compiler": SEMANTIC_SPEECH_BOUNDARY_COMPILER,
+                "capacity": {
+                    "max_unit_characters": self.max_unit_characters,
+                    "max_unit_timeline_ms": self.max_unit_timeline_ms,
+                },
+                "source_cues": [
+                    self._cue_payload(cue) for cue in ordered_source
+                ],
+                "master_cues": [
+                    self._cue_payload(cue) for cue in ordered_master
+                ],
+            }
+        )
+        plan_path = workdir / "semantic_speech_plan.json"
+        cached = self._load_cached(
+            plan_path,
+            input_hash,
+            frozen_text,
+            tokens,
+        )
+        if cached is not None:
+            return cached
+        # The full-context translation already owns semantics.  Start only at
+        # complete sentence endings instead of treating every subtitle cue as
+        # a spoken boundary.  The deterministic compiler may add the latest
+        # safe punctuation/cue edge only when the provider capacity requires
+        # it; lexical cue edges such as ``M`` / ``理论`` remain indivisible.
+        proposed = [
+            boundary
+            for boundary in range(1, len(tokens) + 1)
+            if boundary == len(tokens)
+            or tokens[boundary - 1].text in SENTENCE_FINAL_PUNCTUATION
+        ]
+        compiled, compiler = self._compile_model_boundaries(
+            tokens,
+            proposed,
+        )
+        units = self._compile_units(tokens, compiled)
+        inserted_count = len(compiler["capacity_boundaries_inserted"])
+        result = {
+            "ok": True,
+            "protocol": SEMANTIC_SPEECH_PLAN_PROTOCOL,
+            "model": "none-frozen-master",
+            "input_hash": input_hash,
+            "frozen_text_sha256": stable_hash({"text": frozen_text}),
+            "model_decision": False,
+            "semantic_boundaries_owned_by_model": False,
+            "generation_attempts": 0,
+            "planning_mode": "frozen-master-safe-compiler",
+            "input_character_count": len(frozen_text),
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "boundary_compiler": compiler,
+            "capacity_repair": inserted_count > 0,
+            "capacity_repair_count": inserted_count,
+            "capacity": {
+                "max_unit_characters": self.max_unit_characters,
+                "max_unit_timeline_ms": self.max_unit_timeline_ms,
+            },
+            "end_token_ids": compiled,
+            "units": units,
+        }
+        self._atomic_write_json(plan_path, result)
+        return result

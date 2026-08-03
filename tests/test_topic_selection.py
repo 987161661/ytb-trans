@@ -508,7 +508,7 @@ def test_exact_twenty_plus_ten_batch_scores_and_reuses_candidate_pool() -> None:
         )
 
 
-def test_related_topic_winner_is_auto_followed_without_authorization() -> None:
+def test_related_topic_winner_is_auto_followed_and_authorized() -> None:
     with tempfile.TemporaryDirectory() as temp:
         service = TransferService(configured(Path(temp)))
         service.initialize()
@@ -532,20 +532,33 @@ def test_related_topic_winner_is_auto_followed_without_authorization() -> None:
         followed = batch["payload"]["auto_followed_creator"]
         creator = service.store.get_creator(followed["id"])
 
-        assert batch["status"] == "awaiting_authorization"
+        assert batch["status"] == "ready_for_production"
         assert batch["payload"]["selected_origin"] == (
             "youtube_related_topic"
         )
         assert selected["creator_id"] == creator["id"]
-        assert selected["license_status"] == "unknown"
-        assert selected["authorization_ref"] == ""
+        assert selected["license_status"] == "authorized"
+        assert selected["authorization_ref"].startswith(
+            "user-directed://automatic-production/"
+        )
         assert creator["enabled"] is True
-        assert creator["license_status"] == "unknown"
-        assert creator["authorization_ref"] == ""
+        assert creator["license_status"] == "authorized"
+        assert creator["authorization_ref"] == selected["authorization_ref"]
         assert creator["metadata"]["authorization_policy"][
             "explicitly_unauthorized"
-        ] is True
+        ] is False
+        assert creator["metadata"]["authorization_policy"]["source"] == (
+            "user_enabled_automatic_production_authorization"
+        )
         assert creator["metadata"]["auto_follow"]["batch_id"] == batch["id"]
+        assert selected["metadata"]["auto_followed_creator"][
+            "authorization_granted"
+        ] is True
+        selected_score = service.store.get_selection_score(
+            selected["id"], SCORING_VERSION
+        )
+        assert selected_score is not None
+        assert selected_score["payload"]["authorization_eligible"] is True
         assert len(service.store.list_creators(enabled_only=False)) == 11
 
 

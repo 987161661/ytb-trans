@@ -13,7 +13,6 @@ from transfer_hub.config import Settings
 from transfer_hub.dubbing.contracts import (
     DubbingUtterance,
     ScheduledUtterance,
-    SourceAudioDisposition,
     SourceAudioAnalysis,
     SourceEvent,
     SynthesisResult,
@@ -145,31 +144,14 @@ def test_track_assembly_and_sidechain_mux_preserve_video_duration(
         video_duration_ms=2500,
         source_audio=source_events,
         source_analysis=analysis,
-        preserved_source_spans=(
-            SourceAudioDisposition(
-                action="preserve",
-                start_ms=1800,
-                end_ms=2200,
-                evidence="untranslated_vocal_turn",
-                confidence=1.0,
-            ),
-        ),
     )
 
     assert receipt["speech_crop"] is False
     assert receipt["duration_ms"] == 2500
     assert receipt["source_events_reinserted"] == 1
     assert receipt["source_events_skipped_english"] == 1
-    assert receipt["preserved_source_spans"] == 1
-    assert receipt["preserved_source_duration_ms"] == 400
     with wave.open(str(track), "rb") as audio:
         assert audio.getnframes() == 60_000
-        audio.setpos(round(1.9 * 24_000))
-        preserved = np.frombuffer(
-            audio.readframes(round(0.1 * 24_000)),
-            dtype="<i2",
-        )
-        assert np.sqrt(np.mean(preserved.astype(np.float64) ** 2)) > 100
 
     output = tmp_path / "video_with_tts.mp4"
     mix = assembler.mux(
@@ -201,3 +183,49 @@ def test_track_assembly_and_sidechain_mux_preserve_video_duration(
 
     assert mix["mix_mode"] == "ducked_background_plus_chinese_voice"
     assert abs(duration_ms - 2500) <= 100
+
+
+def test_assembly_trims_only_silent_sample_rounding_overrun(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    segment = tmp_path / "segment.wav"
+    sample_rate = 24_000
+    voice = np.full(round(sample_rate * 0.9), 2_000, dtype="<i2")
+    silence = np.zeros(2_432, dtype="<i2")
+    with wave.open(str(segment), "wb") as target:
+        target.setnchannels(1)
+        target.setsampwidth(2)
+        target.setframerate(sample_rate)
+        target.writeframes(np.concatenate([voice, silence]).tobytes())
+    assembler = TrackAssembler(settings(tmp_path))
+    assembler.ffmpeg = "available-for-test"
+    monkeypatch.setattr(
+        assembler,
+        "_normalize_speech",
+        lambda source, output, *, tempo: shutil.copyfile(source, output),
+    )
+    scheduled = ScheduledUtterance(
+        utterance=utterance(),
+        start_ms=0,
+        end_ms=1_000,
+        drift_ms=0,
+        tempo=1.0,
+    )
+    synthesis = SynthesisResult(
+        output=segment,
+        duration_ms=1_001,
+        provider="fake",
+        model="fake",
+        receipt={},
+    )
+
+    receipt = assembler.assemble_voice_track(
+        [scheduled],
+        [synthesis],
+        tmp_path / "voice.wav",
+        video_duration_ms=1_000,
+    )
+
+    assert receipt["placements"][0]["silent_rounding_trim_samples"] == 32
+    assert receipt["speech_crop"] is False

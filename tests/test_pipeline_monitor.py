@@ -51,6 +51,14 @@ def test_pipeline_snapshot_exposes_first_failed_stage_without_job_payload(
 
     result = pipeline_snapshot(store, settings, readiness)
 
+    assert result["parallelism"]["worker_concurrency"] == 5
+    assert result["parallelism"]["campaign_wip"] == 5
+    assert result["parallelism"]["prepared_buffer_target"] == 4
+    assert result["parallelism"]["gpu_memory_budget_gib"] == 20
+    assert result["parallelism"]["gpu_memory_in_use_gib"] == 0
+    assert result["parallelism"]["gpu_memory_available_gib"] == 20
+    assert result["parallelism"]["resource_leases"] == []
+
     assert result["overall"] == "failed"
     assert result["first_failure"]["stage"] == "acquire"
     assert result["first_failure"]["error"] == "download failed"
@@ -98,9 +106,13 @@ def test_newer_subtitle_success_supersedes_historical_failure(
     store.save_artifact("candidate-1", "minimax_contextual_subtitle", subtitle)
 
     result = pipeline_snapshot(store, settings, {"checks": []})
+    inventory = store.candidate_evidence_inventory()
 
     stages = {stage["key"]: stage for stage in result["stages"]}
     assert stages["subtitle"]["status"] == "succeeded"
+    assert inventory["artifact_kinds_by_candidate"]["candidate-1"] == {
+        "minimax_contextual_subtitle"
+    }
 
 
 def test_audio_separation_has_its_own_monitored_stage(tmp_path: Path) -> None:
@@ -590,3 +602,55 @@ def test_cover_and_description_are_independently_visible_pipeline_stages(
     stages = {stage["key"]: stage for stage in result["stages"]}
     assert stages["cover"]["status"] == "succeeded"
     assert stages["description"]["status"] == "ready"
+
+
+def test_active_candidate_jobs_populate_clickable_video_queue(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    store = Store(settings.database)
+    store.initialize()
+    store.upsert_candidate(
+        Candidate(
+            id="candidate-active",
+            source_id="video-active",
+            source_url="https://youtube.test/watch?v=active",
+            creator_id="creator-active",
+            creator_name="Physics Lab",
+            title="Active physics video",
+            topic="physics",
+            published_at="2026-01-01T00:00:00+00:00",
+            views=123456,
+            thumbnail_url="https://img.test/active.jpg",
+            license_status=LicenseStatus.AUTHORIZED,
+            authorization_ref="contract-active",
+        )
+    )
+    job = store.enqueue_job(
+        job_id="job-active-subtitle",
+        kind="candidate.production.stage.localization",
+        payload={"candidate_id": "candidate-active", "stage_id": "localization"},
+        idempotency_key="active-subtitle-monitor",
+    )
+    claimed = store.claim_job(
+        "worker-active", job["created_at"], "2099-01-01T00:00:00+00:00"
+    )
+    assert claimed
+    store.add_job_stage_event(
+        job["id"],
+        "subtitle_full_context",
+        "running",
+        {"candidate_id": "candidate-active"},
+    )
+
+    result = pipeline_snapshot(store, settings, {"checks": []})
+
+    assert result["version"] == "pipeline-monitor-v3"
+    assert len(result["video_queue"]) == 1
+    queued = result["video_queue"][0]
+    assert queued["candidate_id"] == "candidate-active"
+    assert queued["creator"] == "Physics Lab"
+    assert queued["views"] == 123456
+    assert queued["status"] == "running"
+    assert queued["current_stage"] == "subtitle"
+    assert queued["elapsed_ms"] is not None
+    assert queued["updated_at"]
+    assert queued["color"].startswith("#")

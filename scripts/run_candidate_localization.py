@@ -98,8 +98,11 @@ def main() -> int:
             "intelligence_protocol": CANDIDATE_INTELLIGENCE_PROTOCOL,
             "subtitle_model": service.settings.minimax_model,
             "tts_protocol": service.krillin.active_tts_protocol,
-            "tts_model": service.settings.minimax_tts_model,
-            "tts_voice": service.settings.minimax_tts_voice_id,
+            "tts_model": str(service.settings.voxcpm_model_dir),
+            "tts_cfg_value": service.settings.voxcpm_cfg_value,
+            "tts_inference_timesteps": (
+                service.settings.voxcpm_inference_timesteps
+            ),
             "audio_separator_preset": service.settings.audio_separator_preset,
             "cover_model": service.settings.cover_comfyui_unet,
             "cover_protocol": service.comfyui_cover.protocol,

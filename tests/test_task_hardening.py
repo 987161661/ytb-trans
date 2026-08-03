@@ -15,6 +15,10 @@ from transfer_hub.plugins.translation import SubtitleTranslatorPlugin
 from transfer_hub.storage import Store
 from transfer_hub.tasks import TaskExecutor, TaskQueue, Worker
 from transfer_hub.application.task_catalog import TransferTaskCatalog
+from transfer_hub.application.production_dag import (
+    DAG_JOB_KIND,
+    STAGE_JOB_PREFIX,
+)
 from transfer_hub.runtime.registry import PluginRegistry
 
 
@@ -42,6 +46,7 @@ class _ProductionService:
     def __init__(self, store, published=False):
         self.store = store
         self.published = published
+        self.legacy_production = self
         self.settings = SimpleNamespace(
             unattended_mode=published,
             publish_enabled=published,
@@ -59,6 +64,8 @@ class _ProductionService:
         audio_separator=None,
         intelligence_provider=None,
         cover_producer=None,
+        resource_manager=None,
+        resource_owner="",
     ):
         assert publisher is not None
         assert subtitle_translator is not None
@@ -287,6 +294,36 @@ class TaskHardeningTest(unittest.TestCase):
             self.assertEqual(
                 stage_events[0]["payload"]["stage"],
                 "subtitle_full_context",
+            )
+
+    def test_production_dag_handler_materializes_registered_stage_jobs(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as directory:
+            store = self.make_store(directory)
+            root = TaskQueue(store).enqueue(
+                DAG_JOB_KIND,
+                {
+                    "candidate_id": "candidate-dag",
+                    "campaign_id": "campaign-dag",
+                    "campaign_round": 1,
+                    "parent_job_id": "campaign-job",
+                    "execute_publish": True,
+                },
+            )
+            catalog = TransferTaskCatalog(
+                _ProductionService(store), _production_registry()
+            )
+
+            result = TaskExecutor(catalog.handlers()).execute(root)
+
+            self.assertEqual(len(result["stage_jobs"]), 8)
+            self.assertTrue(
+                all(
+                    job["kind"].startswith(STAGE_JOB_PREFIX)
+                    for job in store.list_jobs(limit=20)
+                    if job["id"] != root["id"]
+                )
             )
 
     def test_published_production_skips_feedback_and_queues_next_discovery(self) -> None:

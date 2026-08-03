@@ -90,7 +90,7 @@ def test_native_engine_forwards_checkpoint_stages_and_normalizes_artifacts(
                 "dubbing_subtitle": str(subtitle),
             },
             "checkpoint": {"completed_stage": "render"},
-            "quality_evidence": {"provider": "minimax-speech-2.8"},
+            "quality_evidence": {"provider": "voxcpm"},
         }
 
     engine = NativeLocalizationEngine(
@@ -113,7 +113,7 @@ def test_native_engine_forwards_checkpoint_stages_and_normalizes_artifacts(
     assert result.engine_version == "1.2.3"
     assert result.route == "generated_localization"
     assert result.configuration_fingerprint == "config-sha256"
-    assert result.quality_evidence == {"provider": "minimax-speech-2.8"}
+    assert result.quality_evidence == {"provider": "voxcpm"}
 
     artifacts = {artifact.kind: artifact for artifact in result.artifacts}
     assert set(("final_video", "target_subtitle", "engine_receipt")) <= set(

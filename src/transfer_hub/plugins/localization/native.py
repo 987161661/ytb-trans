@@ -37,14 +37,14 @@ class NativeLocalizationRunner(Protocol):
     ) -> Mapping[str, Any]: ...
 
 
-class NativeLocalizationEngine:
-    """Normalize the existing localization pipeline behind the engine seam.
+class RunnerLocalizationEngine:
+    """Normalize a callable localization runner behind the engine seam.
 
     The injected runner owns provider-specific work. This adapter owns only
     lifecycle forwarding and conversion to the stable Transfer Hub result.
     """
 
-    engine_id = "native"
+    engine_id = "runner-localization"
 
     def __init__(
         self,
@@ -53,6 +53,8 @@ class NativeLocalizationEngine:
         engine_version: str = "1.0.0",
         profiles: tuple[str, ...] = ("default", "native-production"),
         configuration_fingerprint: str = "",
+        engine_metadata: Mapping[str, Any] | None = None,
+        artifact_schema_versions: Mapping[str, str] | None = None,
     ) -> None:
         if not engine_version.strip():
             raise ValueError("engine_version must not be empty")
@@ -61,6 +63,10 @@ class NativeLocalizationEngine:
         self._runner = runner
         self.engine_version = engine_version
         self._profiles = tuple(dict.fromkeys(profiles))
+        self._engine_metadata = self._json_safe(dict(engine_metadata or {}))
+        self._artifact_schema_versions = dict(
+            artifact_schema_versions or {"localization": "1"}
+        )
         self._configuration_fingerprint = (
             configuration_fingerprint
             or self._stable_hash(
@@ -68,6 +74,7 @@ class NativeLocalizationEngine:
                     "engine_id": self.engine_id,
                     "engine_version": engine_version,
                     "profiles": self._profiles,
+                    "engine_metadata": self._engine_metadata,
                 }
             )
         )
@@ -80,7 +87,7 @@ class NativeLocalizationEngine:
             profiles=self._profiles,
             capabilities=self.capabilities(),
             configuration_schema_version="1",
-            artifact_schema_versions={"localization": "1"},
+            artifact_schema_versions=self._artifact_schema_versions,
         )
 
     def capabilities(self) -> tuple[str, ...]:
@@ -95,7 +102,7 @@ class NativeLocalizationEngine:
     def preflight(self, request: LocalizationRequest) -> dict[str, Any]:
         if not request.source_url and request.source_video is None:
             raise InvalidLocalizationRequest(
-                "native localization requires source_url or source_video"
+                f"{self.engine_id} localization requires source_url or source_video"
             )
         if request.source_video is not None and not request.source_video.is_file():
             raise InvalidLocalizationRequest(
@@ -112,7 +119,7 @@ class NativeLocalizationEngine:
             raise InvalidLocalizationRequest("localization profile must not be empty")
         if request.profile not in self._profiles:
             raise UnsupportedLocalizationCapability(
-                f"native localization does not support profile: {request.profile}"
+                f"{self.engine_id} localization does not support profile: {request.profile}"
             )
 
         status: dict[str, Any] = {
@@ -126,7 +133,9 @@ class NativeLocalizationEngine:
             delegated = delegated_preflight(request)
             if delegated is not None:
                 if not isinstance(delegated, Mapping):
-                    raise TypeError("native runner preflight must return a mapping")
+                    raise TypeError(
+                        f"{self.engine_id} runner preflight must return a mapping"
+                    )
                 status.update(dict(delegated))
                 status.update(
                     {
@@ -144,7 +153,9 @@ class NativeLocalizationEngine:
     ) -> LocalizationResult:
         self.preflight(request)
         if runtime.is_cancelled():
-            raise LocalizationCancelled("native localization was cancelled")
+            raise LocalizationCancelled(
+                f"{self.engine_id} localization was cancelled"
+            )
 
         restored = runtime.load_checkpoint()
         restored_checkpoint = dict(restored) if restored is not None else None
@@ -179,15 +190,19 @@ class NativeLocalizationEngine:
             raise
         except Exception as exc:
             raise LocalizationTransientError(
-                f"native localization runner failed: {type(exc).__name__}: {exc}"
+                f"{self.engine_id} localization runner failed: "
+                f"{type(exc).__name__}: {exc}"
             ) from exc
 
         if not isinstance(raw, Mapping):
             raise LocalizationRunLost(
-                "native localization runner returned no result mapping"
+                f"{self.engine_id} localization runner returned no result mapping"
             )
         if not raw.get("ok", False):
-            error = str(raw.get("error") or "native localization did not succeed")
+            error = str(
+                raw.get("error")
+                or f"{self.engine_id} localization did not succeed"
+            )
             raise LocalizationTransientError(error)
 
         returned_checkpoint = raw.get("checkpoint")
@@ -195,7 +210,7 @@ class NativeLocalizationEngine:
             runtime.save_checkpoint(dict(returned_checkpoint))
         if runtime.is_cancelled():
             raise LocalizationCancelled(
-                "native localization completed after cancellation"
+                f"{self.engine_id} localization completed after cancellation"
             )
 
         route = str(raw.get("route") or raw.get("mode") or "generated_localization")
@@ -214,6 +229,7 @@ class NativeLocalizationEngine:
             "idempotency_key": request.idempotency_key,
             "input_hash": input_hash,
             "configuration_fingerprint": self._configuration_fingerprint,
+            "engine_metadata": self._engine_metadata,
             "started_at": started_at,
             "completed_at": self._utc_now(),
             "stages": stage_receipts,
@@ -226,7 +242,9 @@ class NativeLocalizationEngine:
                 for item in artifacts
             },
         }
-        receipt_path = request.workspace.resolve() / "native_engine_receipt.json"
+        receipt_path = (
+            request.workspace.resolve() / f"{self.engine_id}_engine_receipt.json"
+        )
         receipt_path.parent.mkdir(parents=True, exist_ok=True)
         self._write_json_atomic(receipt_path, receipt)
         artifacts = tuple(
@@ -412,3 +430,9 @@ class NativeLocalizationEngine:
     @staticmethod
     def _utc_now() -> str:
         return datetime.now(timezone.utc).isoformat()
+
+
+class NativeLocalizationEngine(RunnerLocalizationEngine):
+    """Retired engine identity kept only for frozen legacy-run recovery."""
+
+    engine_id = "native"

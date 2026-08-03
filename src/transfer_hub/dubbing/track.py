@@ -12,7 +12,6 @@ import numpy as np
 from ..config import Settings
 from .contracts import (
     ScheduledUtterance,
-    SourceAudioDisposition,
     SourceAudioAnalysis,
     SynthesisResult,
 )
@@ -62,7 +61,6 @@ class TrackAssembler:
         video_duration_ms: int,
         source_audio: Path | None = None,
         source_analysis: SourceAudioAnalysis | None = None,
-        preserved_source_spans: Sequence[SourceAudioDisposition] = (),
     ) -> dict[str, Any]:
         if not self.ffmpeg:
             raise FileNotFoundError("ffmpeg is required for elastic dubbing")
@@ -83,55 +81,65 @@ class TrackAssembler:
             frames = self._read_pcm(normalized)
             start_sample = round(item.start_ms * self.SAMPLE_RATE / 1000)
             end_sample = start_sample + len(frames)
+            silent_rounding_trim_samples = 0
             if end_sample > total_samples:
-                raise RuntimeError(
-                    f"{item.utterance.utterance_id} exceeds final video duration; "
-                    "speech was not cropped"
+                overrun_samples = end_sample - total_samples
+                rounding_tolerance_samples = round(
+                    self.SAMPLE_RATE * 20 / 1000
                 )
+                overrun = frames[-overrun_samples:]
+                if (
+                    overrun_samples <= rounding_tolerance_samples
+                    and not np.any(np.abs(overrun.astype(np.int32)) >= 98)
+                ):
+                    # ffmpeg's atempo filter may round a boundary by a handful
+                    # of silent PCM samples. Never classify that as cropped
+                    # speech, but keep rejecting any audible overrun.
+                    frames = frames[:-overrun_samples]
+                    end_sample = total_samples
+                    silent_rounding_trim_samples = overrun_samples
+                else:
+                    raise RuntimeError(
+                        f"{item.utterance.utterance_id} exceeds final video duration; "
+                        "speech was not cropped"
+                    )
+            audible_indices = np.flatnonzero(
+                np.abs(frames.astype(np.int32)) >= 98
+            )
+            audible_start_sample = (
+                start_sample + int(audible_indices[0])
+                if audible_indices.size
+                else start_sample
+            )
+            audible_end_sample = (
+                start_sample + int(audible_indices[-1]) + 1
+                if audible_indices.size
+                else start_sample
+            )
             mix[start_sample:end_sample] += frames.astype(np.int32)
             placements.append(
                 {
                     "utterance_id": item.utterance.utterance_id,
                     "start_ms": item.start_ms,
                     "end_ms": item.end_ms,
+                    "audio_end_ms": round(
+                        end_sample * 1000 / self.SAMPLE_RATE
+                    ),
+                    "audible_start_ms": round(
+                        audible_start_sample * 1000 / self.SAMPLE_RATE
+                    ),
+                    "audible_end_ms": round(
+                        audible_end_sample * 1000 / self.SAMPLE_RATE
+                    ),
                     "samples": len(frames),
                     "tempo": item.tempo,
+                    "silent_rounding_trim_samples": (
+                        silent_rounding_trim_samples
+                    ),
                 }
             )
         event_count = 0
         skipped_english_events = 0
-        preserved_span_count = 0
-        preserved_duration_ms = 0
-        if preserved_source_spans and (
-            source_audio is None or not source_audio.is_file()
-        ):
-            raise FileNotFoundError(
-                "source audio is required to preserve untranslated vocal spans"
-            )
-        for index, span in enumerate(preserved_source_spans, start=1):
-            if span.action != "preserve" or span.end_ms <= span.start_ms:
-                continue
-            assert source_audio is not None
-            span_path = (
-                normalized_dir / f"source-preserved-{index:04d}.wav"
-            )
-            self._extract_event(
-                source_audio,
-                span_path,
-                span.start_ms,
-                span.end_ms,
-            )
-            frames = self._read_pcm(span_path)
-            start_sample = round(span.start_ms * self.SAMPLE_RATE / 1000)
-            end_sample = min(start_sample + len(frames), total_samples)
-            if end_sample > start_sample:
-                mix[start_sample:end_sample] += frames[
-                    : end_sample - start_sample
-                ].astype(np.int32)
-                preserved_span_count += 1
-                preserved_duration_ms += round(
-                    (end_sample - start_sample) * 1000 / self.SAMPLE_RATE
-                )
         if (
             source_audio is not None
             and source_analysis is not None
@@ -177,8 +185,6 @@ class TrackAssembler:
             "segments": len(placements),
             "source_events_reinserted": event_count,
             "source_events_skipped_english": skipped_english_events,
-            "preserved_source_spans": preserved_span_count,
-            "preserved_source_duration_ms": preserved_duration_ms,
             "voice_peak_before_limiter": peak_before,
             "voice_limiter_gain": voice_gain,
             "placements": placements,
@@ -264,10 +270,10 @@ class TrackAssembler:
             command,
             capture_output=True,
             text=True,
-            timeout=max(300, int(self.settings.minimax_tts_timeout_seconds)),
+            timeout=max(300, int(self.settings.voxcpm_request_timeout_seconds)),
         )
         if result.returncode:
-            raise RuntimeError(f"dubbing V2 mux failed: {result.stderr[-2000:]}")
+            raise RuntimeError(f"VoxCPM mux failed: {result.stderr[-2000:]}")
         actual_duration_ms = self.video_duration_ms(output)
         duration_error_ms = abs(actual_duration_ms - video_duration_ms)
         if duration_error_ms > 100:

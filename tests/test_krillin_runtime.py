@@ -1,13 +1,231 @@
+import json
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from transfer_hub.adapters.krillinai import KrillinAIAdapter
+from transfer_hub.adapters.krillinai import (
+    KrillinAIAdapter,
+    SourceCaptionUnavailableError,
+    YouTubeSubtitleBackpressureError,
+)
 from transfer_hub.config import Settings
 from transfer_hub.dubbing.subtitles import SubtitleCue, format_srt, parse_srt
-from transfer_hub.dubbing.voxcpm import VOXCPM_REFERENCE_PROTOCOL
+
+
+def test_dubbing_semantic_plan_runs_before_gpu_lease_and_runtime_is_released(
+    tmp_path,
+) -> None:
+    adapter = KrillinAIAdapter(
+        Settings(
+            root=tmp_path,
+            database=tmp_path / "db.sqlite",
+            work_dir=tmp_path / "work",
+            model_path=tmp_path / "model.json",
+        )
+    )
+    events: list[str] = []
+
+    class FakeDubbing:
+        def run(self, *_args, **kwargs):
+            events.append("plan")
+            kwargs["synthesis_resource_acquire"]()
+            events.append("synthesize")
+            kwargs["synthesis_resource_release"]()
+            return {"ok": True}
+
+        def release_runtime(self):
+            events.append("release")
+            return {"ok": True, "released": True}
+
+    @contextmanager
+    def gpu_guard():
+        events.append("lease-enter")
+        try:
+            yield
+        finally:
+            events.append("lease-exit")
+
+    adapter.voxcpm_dubbing = FakeDubbing()
+    result = adapter._run_dubbing_stage(
+        tmp_path / "target.srt",
+        tmp_path / "source.srt",
+        tmp_path / "video.mp4",
+        tmp_path / "speech.wav",
+        tmp_path,
+        background_audio=None,
+        creator_id="creator",
+        stage_callback=None,
+        resource_guard=gpu_guard,
+    )
+
+    assert result["ok"] is True
+    assert events == [
+        "plan",
+        "lease-enter",
+        "synthesize",
+        "release",
+        "lease-exit",
+    ]
+
+
+def test_overlapping_dubbing_jobs_release_shared_runtime_only_once(
+    tmp_path,
+) -> None:
+    adapter = KrillinAIAdapter(
+        Settings(
+            root=tmp_path,
+            database=tmp_path / "db.sqlite",
+            work_dir=tmp_path / "work",
+            model_path=tmp_path / "model.json",
+        )
+    )
+    releases: list[str] = []
+    adapter.voxcpm_dubbing = SimpleNamespace(
+        release_runtime=lambda: releases.append("release")
+    )
+
+    adapter._retain_voxcpm_runtime()
+    adapter._retain_voxcpm_runtime()
+    adapter._release_voxcpm_runtime()
+    assert releases == []
+    adapter._release_voxcpm_runtime()
+    assert releases == ["release"]
+
+
+def test_recovery_synthesis_waits_on_the_same_reservation(
+    tmp_path, monkeypatch
+) -> None:
+    adapter = KrillinAIAdapter(
+        Settings(
+            root=tmp_path,
+            database=tmp_path / "db.sqlite",
+            work_dir=tmp_path / "work",
+            model_path=tmp_path / "model.json",
+        )
+    )
+    events: list[str] = []
+
+    class Busy(RuntimeError):
+        retry_after_seconds = 1
+
+    class Reservation:
+        attempts = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            events.append("close")
+
+        def acquire_active(self):
+            self.attempts += 1
+            events.append(f"acquire-{self.attempts}")
+            if self.attempts == 1:
+                raise Busy("gpu busy")
+
+        def release_to_idle(self):
+            events.append("idle")
+
+    reservation = Reservation()
+
+    class FakeDubbing:
+        def run(self, *_args, **kwargs):
+            kwargs["synthesis_resource_wait"]()
+            kwargs["synthesis_resource_release"]()
+            return {"ok": True}
+
+        def release_runtime(self):
+            events.append("runtime-release")
+            return {"ok": True}
+
+    adapter.voxcpm_dubbing = FakeDubbing()
+    monkeypatch.setattr(
+        "transfer_hub.adapters.krillinai.time.sleep",
+        lambda _seconds: events.append("wait"),
+    )
+
+    result = adapter._run_dubbing_stage(
+        tmp_path / "target.srt",
+        tmp_path / "source.srt",
+        tmp_path / "video.mp4",
+        tmp_path / "speech.wav",
+        tmp_path,
+        background_audio=None,
+        creator_id="creator",
+        stage_callback=None,
+        resource_guard=lambda: reservation,
+    )
+
+    assert result["ok"] is True
+    assert events == [
+        "acquire-1",
+        "wait",
+        "acquire-2",
+        "idle",
+        "runtime-release",
+        "close",
+    ]
+
+
+def test_dubbing_gpu_backpressure_is_not_wrapped_or_counted_as_failure(
+    tmp_path, monkeypatch
+) -> None:
+    executable = tmp_path / "krillin.exe"
+    executable.write_bytes(b"")
+    adapter = KrillinAIAdapter(
+        Settings(
+            root=tmp_path,
+            database=tmp_path / "db.sqlite",
+            work_dir=tmp_path / "work",
+            model_path=tmp_path / "model.json",
+            krillin_executable=executable,
+            audio_separator_enabled=True,
+        )
+    )
+    workdir = tmp_path / "candidate" / "localization"
+    (workdir / "audio_separation").mkdir(parents=True)
+    (workdir / "audio_separation" / "speech_removed.wav").write_bytes(b"wav")
+    background = workdir / "background.wav"
+    background.write_bytes(b"wav")
+
+    class DeferredGPU(RuntimeError):
+        retry_after_seconds = 15
+
+    deferred = DeferredGPU("gpu is busy")
+    monkeypatch.setattr(
+        adapter,
+        "plan",
+        lambda *_args: [["subtitle"], ["separate"], ["dubbing"]],
+    )
+    monkeypatch.setattr(
+        adapter,
+        "_prepare_contextual_caption",
+        lambda *_args: {"ok": True},
+    )
+    monkeypatch.setattr(
+        adapter,
+        "_source_subtitle_path",
+        lambda *_args: workdir / "source.srt",
+    )
+    monkeypatch.setattr(
+        adapter,
+        "_run_dubbing_stage",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(deferred),
+    )
+
+    with pytest.raises(DeferredGPU) as raised:
+        adapter.run(
+            "https://www.youtube.com/watch?v=fixture",
+            workdir,
+            dry_run=False,
+            prepared_subtitle=workdir / "translated.srt",
+            prepared_background=background,
+        )
+
+    assert raised.value is deferred
 
 
 def test_yt_dlp_runtime_discovery_is_safe_when_user_scripts_are_inaccessible(
@@ -144,7 +362,7 @@ def test_parallel_origin_video_consumers_share_one_download(
     assert len(calls) == 1
 
 
-def test_youtube_runtime_uses_discovered_node_executable(tmp_path, monkeypatch):
+def test_youtube_runtime_uses_source_neutral_metadata(tmp_path, monkeypatch):
     adapter = KrillinAIAdapter(
         Settings(
             root=tmp_path,
@@ -166,7 +384,101 @@ def test_youtube_runtime_uses_discovered_node_executable(tmp_path, monkeypatch):
     assert args[args.index("--js-runtimes") + 1] == (
         r"node:C:\Program Files\nodejs\node.exe"
     )
-    assert "lang=zh-CN" in args[args.index("--extractor-args") + 1]
+    assert "lang=" not in args[args.index("--extractor-args") + 1]
+
+
+def test_source_caption_selection_prefers_native_original_language_track():
+    plan = KrillinAIAdapter.source_caption_from_info(
+        {
+            "language": "ru",
+            "target_language": "zh_cn",
+            "subtitles": {},
+            "automatic_captions": {
+                "en": [{}],
+                "ru": [{}],
+                "ru-orig": [{}],
+                "zh-Hans": [{}],
+            },
+        }
+    )
+
+    assert plan["source_language"] == "ru"
+    assert plan["caption_language"] == "ru-orig"
+    assert plan["caption_kind"] == "automatic"
+
+
+def test_source_caption_selection_prefers_native_official_over_automatic():
+    plan = KrillinAIAdapter.source_caption_from_info(
+        {
+            "language": "ja",
+            "target_language": "zh_cn",
+            "subtitles": {"ja": [{}]},
+            "automatic_captions": {"ja-orig": [{}], "en": [{}]},
+        }
+    )
+
+    assert plan["caption_language"] == "ja"
+    assert plan["caption_kind"] == "official"
+
+
+def test_missing_native_caption_preserves_detected_language_for_asr():
+    with pytest.raises(SourceCaptionUnavailableError) as missing:
+        KrillinAIAdapter.source_caption_from_info(
+            {
+                "language": "es",
+                "target_language": "zh_cn",
+                "subtitles": {},
+                "automatic_captions": {},
+            }
+        )
+
+    assert missing.value.source_language == "es"
+
+
+def test_source_caption_http_429_is_deferred_without_consuming_retry(
+    tmp_path, monkeypatch
+):
+    adapter = KrillinAIAdapter(
+        Settings(
+            root=tmp_path,
+            database=tmp_path / "db.sqlite",
+            work_dir=tmp_path / "work",
+            model_path=tmp_path / "model.json",
+        )
+    )
+    adapter._yt_dlp_executable = lambda: "yt-dlp"
+    responses = iter(
+        [
+            SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "language": "ru",
+                        "subtitles": {},
+                        "automatic_captions": {"ru-orig": [{}]},
+                    }
+                ),
+                stderr="",
+            ),
+            SimpleNamespace(
+                returncode=1,
+                stdout="",
+                stderr="HTTP Error 429: Too Many Requests",
+            ),
+        ]
+    )
+    monkeypatch.setattr(
+        "transfer_hub.adapters.krillinai.subprocess.run",
+        lambda *_args, **_kwargs: next(responses),
+    )
+
+    with pytest.raises(YouTubeSubtitleBackpressureError) as deferred:
+        adapter.download_source_subtitle(
+            "https://www.youtube.com/watch?v=fixture",
+            tmp_path / "subtitles",
+        )
+
+    assert deferred.value.retry_after_seconds == 5 * 60
 
 
 def test_voxcpm_clips_official_caption_tail_before_freezing_master(
@@ -177,8 +489,7 @@ def test_voxcpm_clips_official_caption_tail_before_freezing_master(
             root=tmp_path,
             database=tmp_path / "db.sqlite",
             work_dir=tmp_path / "work",
-            model_path=tmp_path / "model.json",
-            dubbing_protocol=VOXCPM_REFERENCE_PROTOCOL,
+                model_path=tmp_path / "model.json",
         )
     )
     workdir = tmp_path / "candidate" / "localization"
@@ -296,8 +607,7 @@ def test_voxcpm_source_reference_is_reconciled_to_sparse_master_ids(
             root=tmp_path,
             database=tmp_path / "data.db",
             work_dir=tmp_path / "work",
-            model_path=tmp_path / "model.json",
-            dubbing_protocol=VOXCPM_REFERENCE_PROTOCOL,
+                model_path=tmp_path / "model.json",
         )
     )
     workdir = tmp_path / "candidate" / "localization"
@@ -365,8 +675,7 @@ def test_voxcpm_reuses_matching_in_media_subtitle_without_ffprobe(
             root=tmp_path,
             database=tmp_path / "data.db",
             work_dir=tmp_path / "work",
-            model_path=tmp_path / "model.json",
-            dubbing_protocol=VOXCPM_REFERENCE_PROTOCOL,
+                model_path=tmp_path / "model.json",
         )
     )
     comparison = tmp_path / "candidate" / "subtitle-comparison"

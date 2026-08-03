@@ -6,13 +6,12 @@ import re
 import unicodedata
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Protocol, runtime_checkable
+from typing import Any, Mapping
 
 
-PROTOCOL = "speaker-aware-elastic-dubbing-v2"
+DUBBING_SCRIPT_PROTOCOL = "voxcpm-dubbing-script-v1"
 QUALITY_GATE_VERSION = "speech-integrity-gate-v3.0"
 SEMANTIC_SEGMENTATION_VERSION = "semantic-segmentation-v9-model-boundaries"
-SOURCE_CONTENT_PLAN_VERSION = "source-content-plan-v1"
 
 
 def normalize_spoken_text(value: str) -> str:
@@ -36,34 +35,6 @@ class SourceEvent:
     end_ms: int
     contains_english: bool = False
     confidence: float = 0.0
-
-
-@dataclass(frozen=True)
-class SourceAudioDisposition:
-    action: str
-    start_ms: int
-    end_ms: int
-    evidence: str
-    confidence: float = 1.0
-
-    @property
-    def duration_ms(self) -> int:
-        return max(self.end_ms - self.start_ms, 0)
-
-
-@dataclass(frozen=True)
-class SourceContentPlan:
-    protocol: str
-    version: str
-    source_audio_sha256: str
-    input_hash: str
-    dispositions: tuple[SourceAudioDisposition, ...]
-    preserved_duration_ms: int
-    translated_duration_ms: int
-    unassigned_vocal_duration_ms: int = 0
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -274,19 +245,6 @@ class ScheduledUtterance:
 
 
 @dataclass(frozen=True)
-class SynthesisRequest:
-    utterance_id: str
-    spoken_text: str
-    voice_id: str
-    speed: float
-    pitch: int
-    volume: float
-    emotion: str
-    sound_tags: tuple[str, ...] = ()
-    local_voice_ref: str = ""
-
-
-@dataclass(frozen=True)
 class SynthesisResult:
     output: Path
     duration_ms: int
@@ -311,20 +269,6 @@ class SpeechValidation:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
-
-
-@runtime_checkable
-class TTSProvider(Protocol):
-    provider_name: str
-    model_name: str
-
-    def preflight(self, voice_ids: tuple[str, ...]) -> Mapping[str, Any]:
-        ...
-
-    def synthesize_request(
-        self, request: SynthesisRequest, output: Path
-    ) -> SynthesisResult:
-        ...
 
 
 def stable_hash(payload: Mapping[str, Any]) -> str:

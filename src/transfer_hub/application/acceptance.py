@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol
 
 
-_ENGINES = ("native", "youdub")
+_ENGINES = ("youtome", "youdub")
 _AUTHORIZED_LICENSES = frozenset({"owned", "authorized", "cc_allowed"})
 _EXCLUDED_STATES = frozenset({"rejected", "published", "failed"})
 _ALLOWED_DEDUPE = frozenset({"clear", "localization_opportunity"})
@@ -112,7 +112,7 @@ class AcceptanceCriteriaNotMet(RuntimeError):
         }
         super().__init__(
             "unattended localization acceptance did not pass: "
-            f"native={counts['native']}, youdub={counts['youdub']}, "
+            f"youtome={counts['youtome']}, youdub={counts['youdub']}, "
             f"credentials_preserved="
             f"{report.credential_preservation.preserved}"
         )

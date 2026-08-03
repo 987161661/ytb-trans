@@ -6,7 +6,7 @@ from typing import Any
 
 
 OBJECTIVE_ALGORITHM_VERSION = "selection-objective-v2"
-SUBJECTIVE_AGENT_VERSION = "pi-minimax-topic-editor-v3"
+SUBJECTIVE_AGENT_VERSION = "pi-minimax-topic-editor-v4-bilibili-fit"
 SCORING_VERSION = f"{OBJECTIVE_ALGORITHM_VERSION}+{SUBJECTIVE_AGENT_VERSION}"
 TIMELINESS_POLICY_VERSION = "content-lifecycle-v1"
 
@@ -232,6 +232,8 @@ def combine_score(
     *,
     weights: dict[str, float] | None = None,
     scoring_version: str = SCORING_VERSION,
+    creator_multiplier: float = 1.0,
+    topic_multiplier: float = 1.0,
 ) -> dict[str, Any]:
     active_weights = weights or WEIGHTS
     normalized_subjective = {
@@ -268,7 +270,7 @@ def combine_score(
         **normalized_subjective,
         "timeliness": effective_timeliness,
     }
-    total = sum(
+    base_total = sum(
         components[name] * active_weights[name] for name in active_weights
     )
     political = bool(subjective.get("political_or_current_affairs"))
@@ -283,14 +285,22 @@ def combine_score(
     )
     if political:
         components["topic"] = -100.0
-        total = sum(
+        base_total = sum(
             components[name] * active_weights[name] for name in active_weights
         )
+    bounded_creator_multiplier = clamp(float(creator_multiplier), 0.85, 1.15)
+    bounded_topic_multiplier = clamp(float(topic_multiplier), 0.85, 1.15)
+    total = base_total * bounded_creator_multiplier * bounded_topic_multiplier
     return {
         "scoring_version": scoring_version,
         "weights": active_weights,
         "components": components,
         "total_score": round(total, 3),
+        "base_total_score": round(base_total, 3),
+        "strategy_multipliers": {
+            "creator": round(bounded_creator_multiplier, 6),
+            "topic": round(bounded_topic_multiplier, 6),
+        },
         "hard_block": hard_block,
         "block_reasons": [
             reason

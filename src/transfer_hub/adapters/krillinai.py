@@ -7,14 +7,13 @@ import site
 import subprocess
 import sys
 import threading
+import time
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, ContextManager
 
 from ..config import Settings
-from ..dubbing import PROTOCOL
 from ..dubbing.contracts import SubtitleCue
-from ..dubbing.fallback import IndexTTS2Provider
-from ..dubbing.pipeline import DubbingPipelineV2
 from ..dubbing.voxcpm import (
     VOXCPM_REFERENCE_PROTOCOL,
     VoxCPMReferencePipeline,
@@ -25,11 +24,30 @@ from ..dubbing.master_script import (
 )
 from ..dubbing.subtitles import format_srt, normalize_srt_layout, parse_srt
 from .audio_separator import AudioSeparatorAdapter
-from .minimax_tts import MiniMaxTTSAdapter
 
 
 LocalizationStageCallback = Callable[[str, str, dict[str, Any]], None]
+DubbingResourceGuard = Callable[[], ContextManager[Any]]
+
+
+class YouTubeSubtitleBackpressureError(RuntimeError):
+    """Defer caption retrieval when YouTube throttles the subtitle endpoint."""
+
+    def __init__(self, message: str, *, retry_after_seconds: int = 5 * 60):
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
+
+
+class SourceCaptionUnavailableError(FileNotFoundError):
+    """Carry detected source language into the ASR fallback stage."""
+
+    def __init__(self, message: str, *, source_language: str = ""):
+        super().__init__(message)
+        self.source_language = source_language
+
+
 class KrillinAIAdapter:
+    SOURCE_CAPTION_PROTOCOL = "youtube-source-caption-v1"
     ORIGIN_VIDEO_FORMAT = (
         "bv*[vcodec^=avc1][ext=mp4]+ba[acodec^=mp4a]/"
         "bv*[vcodec^=avc1]+ba/"
@@ -39,17 +57,12 @@ class KrillinAIAdapter:
 
     def __init__(self, settings: Settings):
         self.settings = settings
-        self.minimax_tts = MiniMaxTTSAdapter(settings)
-        self.index_fallback = IndexTTS2Provider(settings)
-        self.dubbing_v2 = DubbingPipelineV2(
-            settings,
-            primary_provider=self.minimax_tts,
-            fallback_provider=self.index_fallback,
-        )
         self.voxcpm_dubbing = VoxCPMReferencePipeline(settings)
         self.audio_separator = AudioSeparatorAdapter(settings)
         self._origin_video_locks_guard = threading.Lock()
         self._origin_video_locks: dict[Path, threading.Lock] = {}
+        self._voxcpm_runtime_users_guard = threading.Lock()
+        self._voxcpm_runtime_users = 0
 
     def plan(self, source_url: str, workdir: Path) -> list[list[str]]:
         executable = str(self.settings.krillin_executable)
@@ -66,40 +79,18 @@ class KrillinAIAdapter:
             "--caption-source",
             "any",
         ]
-        if self._uses_voxcpm:
-            tts = [
-                "voxcpm-reference-dubbing",
-                "run",
-                "--protocol",
-                VOXCPM_REFERENCE_PROTOCOL,
-                "--input-srt",
-                str(workdir / "target_language_srt.srt"),
-                "--source-speech",
-                str(workdir / "audio_separation" / "speech_removed.wav"),
-                "--output-subtitle",
-                str(workdir / "dubbing_subtitle.srt"),
-            ]
-        elif self.settings.dubbing_protocol == PROTOCOL:
-            tts = [
-                "dubbing-v2",
-                "run",
-                "--protocol",
-                self.active_tts_protocol,
-                "--primary-provider",
-                self.settings.dubbing_primary_provider,
-                "--fallback-provider",
-                self.settings.dubbing_fallback_provider,
-                "--input-srt",
-                str(workdir / "target_language_srt.srt"),
-                "--source-speech",
-                str(workdir / "audio_separation" / "speech_removed.wav"),
-                "--output-subtitle",
-                str(workdir / "dubbing_subtitle.srt"),
-            ]
-        else:
-            raise ValueError(
-                f"unsupported dubbing protocol: {self.settings.dubbing_protocol}"
-            )
+        tts = [
+            "voxcpm-reference-dubbing",
+            "run",
+            "--protocol",
+            VOXCPM_REFERENCE_PROTOCOL,
+            "--input-srt",
+            str(workdir / "target_language_srt.srt"),
+            "--source-speech",
+            str(workdir / "audio_separation" / "speech_removed.wav"),
+            "--output-subtitle",
+            str(workdir / "dubbing_subtitle.srt"),
+        ]
         render = [
             executable,
             "render-horizontal",
@@ -108,14 +99,7 @@ class KrillinAIAdapter:
             "--video",
             str(workdir / "video_with_tts.mp4"),
             "--subtitle",
-            str(
-                workdir
-                / (
-                    "dubbing_subtitle.srt"
-                    if self._uses_managed_dubbing
-                    else "target_language_srt.srt"
-                )
-            ),
+            str(workdir / "dubbing_subtitle.srt"),
             "--dubbed",
         ]
         commands = [subtitle]
@@ -139,6 +123,7 @@ class KrillinAIAdapter:
         prepared_background: Path | None = None,
         creator_id: str = "",
         stage_callback: LocalizationStageCallback | None = None,
+        dubbing_resource_guard: DubbingResourceGuard | None = None,
     ) -> dict[str, Any]:
         commands = self.plan(source_url, workdir)
         if dry_run:
@@ -160,10 +145,6 @@ class KrillinAIAdapter:
                 f"KrillinAI CLI not built: {self.settings.krillin_executable}"
             )
         workdir.mkdir(parents=True, exist_ok=True)
-        if self.settings.audio_separator_enabled and not self._uses_managed_dubbing:
-            raise ValueError(
-                "audio separation requires MiniMax TTS or audio.cpp TTS mixing"
-            )
         responses = []
         prepared_caption = self._prepare_contextual_caption(
             source_url, workdir, prepared_subtitle
@@ -202,38 +183,37 @@ class KrillinAIAdapter:
                 continue
             if self.settings.audio_separator_enabled and index == 1:
                 continue
-            if index == tts_index and self._uses_managed_dubbing:
+            if index == tts_index:
                 try:
                     source_speech = (
                         workdir / "audio_separation" / "speech_removed.wav"
                     )
                     if not source_speech.is_file():
                         raise FileNotFoundError(
-                            "dubbing V2 requires the locally isolated source "
+                            "VoxCPM dubbing requires the locally isolated source "
                             f"speech track: {source_speech}"
                         )
-                    if self._uses_voxcpm:
-                        response = self.voxcpm_dubbing.run(
-                            workdir / "target_language_srt.srt",
-                            self._source_subtitle_path(workdir),
-                            workdir / "origin_video.mp4",
-                            source_speech,
-                            workdir,
-                            background_audio=prepared_background,
-                            creator_id=creator_id or source_url,
-                            stage_callback=report_stage,
-                        )
-                    else:
-                        response = self.dubbing_v2.run(
-                            workdir / "target_language_srt.srt",
-                            workdir / "origin_video.mp4",
-                            source_speech,
-                            workdir,
-                            background_audio=prepared_background,
-                            creator_id=creator_id or source_url,
-                            stage_callback=report_stage,
-                        )
+                    response = self._run_dubbing_stage(
+                        workdir / "target_language_srt.srt",
+                        self._source_subtitle_path(workdir),
+                        workdir / "origin_video.mp4",
+                        source_speech,
+                        workdir,
+                        background_audio=prepared_background,
+                        creator_id=creator_id or source_url,
+                        stage_callback=report_stage,
+                        resource_guard=dubbing_resource_guard,
+                    )
                 except Exception as exc:
+                    if getattr(exc, "retry_after_seconds", None):
+                        if active_stage and stage_callback:
+                            stage_callback(
+                                active_stage,
+                                "deferred",
+                                {"error": f"{type(exc).__name__}: {exc}"},
+                            )
+                        active_stage = None
+                        raise
                     if active_stage and stage_callback:
                         stage_callback(
                             active_stage,
@@ -242,7 +222,7 @@ class KrillinAIAdapter:
                         )
                     active_stage = None
                     raise RuntimeError(
-                        f"{self.settings.dubbing_protocol} stage failed: {exc}"
+                        f"{VOXCPM_REFERENCE_PROTOCOL} stage failed: {exc}"
                     ) from exc
                 responses.append(response)
                 continue
@@ -290,6 +270,102 @@ class KrillinAIAdapter:
             "manifest": str(manifest_path),
             "artifacts": self._collect_artifacts(workdir, manifest),
         }
+
+    def _run_dubbing_stage(
+        self,
+        subtitle_path: Path,
+        source_subtitle_path: Path,
+        video_path: Path,
+        source_speech_path: Path,
+        workdir: Path,
+        *,
+        background_audio: Path | None,
+        creator_id: str,
+        stage_callback: LocalizationStageCallback | None,
+        resource_guard: DubbingResourceGuard | None,
+    ) -> dict[str, object]:
+        resources = ExitStack()
+        resource_acquired = False
+        resource_reservation: Any = None
+        runtime_retained = False
+
+        def acquire_synthesis_resource() -> None:
+            nonlocal resource_acquired, resource_reservation, runtime_retained
+            if resource_guard is not None and not resource_acquired:
+                resource_reservation = resources.enter_context(
+                    resource_guard()
+                )
+                resource_acquired = True
+                self._retain_voxcpm_runtime()
+                runtime_retained = True
+            acquire_active = getattr(
+                resource_reservation, "acquire_active", None
+            )
+            if callable(acquire_active):
+                acquire_active()
+
+        def release_synthesis_resource() -> None:
+            release_to_idle = getattr(
+                resource_reservation, "release_to_idle", None
+            )
+            if callable(release_to_idle):
+                release_to_idle()
+
+        def wait_for_synthesis_resource() -> None:
+            while True:
+                try:
+                    acquire_synthesis_resource()
+                    return
+                except Exception as exc:
+                    retry_after = getattr(exc, "retry_after_seconds", None)
+                    if retry_after is None:
+                        raise
+                    time.sleep(max(0.5, min(float(retry_after), 5.0)))
+
+        try:
+            return self.voxcpm_dubbing.run(
+                subtitle_path,
+                source_subtitle_path,
+                video_path,
+                source_speech_path,
+                workdir,
+                background_audio=background_audio,
+                creator_id=creator_id,
+                stage_callback=stage_callback,
+                synthesis_resource_acquire=(
+                    acquire_synthesis_resource
+                    if resource_guard is not None
+                    else None
+                ),
+                synthesis_resource_release=(
+                    release_synthesis_resource
+                    if resource_guard is not None
+                    else None
+                ),
+                synthesis_resource_wait=(
+                    wait_for_synthesis_resource
+                    if resource_guard is not None
+                    else None
+                ),
+            )
+        finally:
+            try:
+                if runtime_retained:
+                    self._release_voxcpm_runtime()
+            finally:
+                resources.close()
+
+    def _retain_voxcpm_runtime(self) -> None:
+        with self._voxcpm_runtime_users_guard:
+            self._voxcpm_runtime_users += 1
+
+    def _release_voxcpm_runtime(self) -> None:
+        with self._voxcpm_runtime_users_guard:
+            if self._voxcpm_runtime_users < 1:
+                raise RuntimeError("VoxCPM runtime reference count underflow")
+            self._voxcpm_runtime_users -= 1
+            if self._voxcpm_runtime_users == 0:
+                self.voxcpm_dubbing.release_runtime()
 
     def resolve_localization_route(
         self,
@@ -888,38 +964,35 @@ class KrillinAIAdapter:
         )
         all_prepared_ids = [cue.index for cue in prepared_cues]
         semantic_sentences = None
-        if self._uses_voxcpm:
-            media_duration_ms = (
-                self.voxcpm_dubbing.assembler.video_duration_ms(
-                    origin_video
-                )
-            )
-            comparison = workdir.parent / "subtitle-comparison"
-            source_path = self._source_subtitle_path(workdir)
-            source_cues = parse_srt(
-                source_path.read_text(encoding="utf-8-sig")
-            )
-            in_media_source = self._trim_cues_to_media_semantic_boundary(
-                source_cues,
-                media_duration_ms,
-            )
-            eligible_ids = {cue.index for cue in in_media_source}
-            prepared_cues = [
-                cue for cue in prepared_cues if cue.index in eligible_ids
-            ]
-            prepared_ids = {cue.index for cue in prepared_cues}
-            in_media_source = [
-                cue for cue in in_media_source if cue.index in prepared_ids
-            ]
-            semantic_sentences = self._load_semantic_sentence_map(
-                comparison,
-                all_prepared_ids,
-                prepared_ids,
-            )
-            (comparison / "english_in_media.en.srt").write_text(
-                format_srt(in_media_source, preserve_indices=True),
-                encoding="utf-8",
-            )
+        media_duration_ms = (
+            self.voxcpm_dubbing.assembler.video_duration_ms(origin_video)
+        )
+        comparison = workdir.parent / "subtitle-comparison"
+        source_path = self._source_subtitle_path(workdir)
+        source_cues = parse_srt(
+            source_path.read_text(encoding="utf-8-sig")
+        )
+        in_media_source = self._trim_cues_to_media_semantic_boundary(
+            source_cues,
+            media_duration_ms,
+        )
+        eligible_ids = {cue.index for cue in in_media_source}
+        prepared_cues = [
+            cue for cue in prepared_cues if cue.index in eligible_ids
+        ]
+        prepared_ids = {cue.index for cue in prepared_cues}
+        in_media_source = [
+            cue for cue in in_media_source if cue.index in prepared_ids
+        ]
+        semantic_sentences = self._load_semantic_sentence_map(
+            comparison,
+            all_prepared_ids,
+            prepared_ids,
+        )
+        (comparison / "english_in_media.en.srt").write_text(
+            format_srt(in_media_source, preserve_indices=True),
+            encoding="utf-8",
+        )
         master_script = workdir / "chinese_master_script.json"
         write_chinese_master_script(
             prepared_cues,
@@ -990,13 +1063,172 @@ class KrillinAIAdapter:
             )
         return matches[0]
 
-    def download_english_subtitle(
+    @classmethod
+    def source_caption_from_info(cls, payload: dict[str, Any]) -> dict[str, Any]:
+        """Select the video's native caption track, never a translated track."""
+
+        def clean_languages(value: Any) -> list[str]:
+            if not isinstance(value, dict):
+                return []
+            return [
+                str(language).strip()
+                for language in value
+                if str(language).strip()
+                and str(language).strip().casefold() != "live_chat"
+            ]
+
+        source_language = str(payload.get("language") or "").strip()
+        source_base = cls._language_prefix(source_language)
+        target_base = cls._language_prefix(
+            str(payload.get("target_language") or "zh")
+        )
+        official = clean_languages(payload.get("subtitles"))
+        automatic = clean_languages(payload.get("automatic_captions"))
+
+        def eligible(languages: list[str]) -> list[str]:
+            return [
+                language
+                for language in languages
+                if cls._language_prefix(language) != target_base
+            ]
+
+        official = eligible(official)
+        automatic = eligible(automatic)
+        preferred = []
+        if source_language:
+            preferred.extend(
+                [
+                    source_language,
+                    f"{source_language}-orig",
+                    source_base,
+                    f"{source_base}-orig",
+                ]
+            )
+        preferred = list(dict.fromkeys(item for item in preferred if item))
+
+        official_match = next(
+            (language for language in preferred if language in official),
+            None,
+        )
+        if official_match is None and len(official) == 1:
+            official_match = official[0]
+        if official_match is not None:
+            return {
+                "protocol": cls.SOURCE_CAPTION_PROTOCOL,
+                "source_language": source_language or official_match,
+                "caption_language": official_match,
+                "caption_kind": "official",
+                "available_official": official,
+                "available_automatic_original": [
+                    language
+                    for language in automatic
+                    if language.casefold().endswith("-orig")
+                ],
+            }
+
+        automatic_preferred = [
+            language
+            for language in preferred
+            if language.casefold().endswith("-orig")
+        ] + [
+            language
+            for language in preferred
+            if not language.casefold().endswith("-orig")
+        ]
+        automatic_match = next(
+            (
+                language
+                for language in automatic_preferred
+                if language in automatic
+            ),
+            None,
+        )
+        original_tracks = [
+            language
+            for language in automatic
+            if language.casefold().endswith("-orig")
+        ]
+        if automatic_match is None and len(original_tracks) == 1:
+            automatic_match = original_tracks[0]
+        if automatic_match is None:
+            raise SourceCaptionUnavailableError(
+                "YouTube exposes no identifiable native-language subtitle track",
+                source_language=source_language,
+            )
+        return {
+            "protocol": cls.SOURCE_CAPTION_PROTOCOL,
+            "source_language": source_language or automatic_match,
+            "caption_language": automatic_match,
+            "caption_kind": "automatic",
+            "available_official": official,
+            "available_automatic_original": original_tracks,
+        }
+
+    def _source_caption_plan(
+        self,
+        source_url: str,
+        workdir: Path,
+        *,
+        stem: str,
+    ) -> dict[str, Any]:
+        plan_path = workdir / f"{stem}.source-caption-plan.json"
+        if plan_path.is_file():
+            try:
+                cached = json.loads(plan_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                cached = {}
+            if (
+                cached.get("protocol") == self.SOURCE_CAPTION_PROTOCOL
+                and cached.get("source_url") == source_url
+                and cached.get("caption_language")
+            ):
+                return cached
+        yt_dlp = self._yt_dlp_executable()
+        if yt_dlp is None:
+            raise FileNotFoundError("yt-dlp is not available")
+        result = subprocess.run(
+            [
+                yt_dlp,
+                *self._youtube_args(),
+                "--skip-download",
+                "--dump-single-json",
+                source_url,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            env=self._subprocess_environment(),
+        )
+        if result.returncode != 0:
+            message = f"source subtitle inventory failed: {result.stderr[-1000:]}"
+            if "429" in result.stderr or "Too Many Requests" in result.stderr:
+                raise YouTubeSubtitleBackpressureError(message)
+            raise RuntimeError(message)
+        try:
+            payload = json.loads(result.stdout)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                "source subtitle inventory returned invalid JSON"
+            ) from exc
+        payload["target_language"] = self.settings.target_language
+        plan = {
+            **self.source_caption_from_info(payload),
+            "source_url": source_url,
+        }
+        plan_path.write_text(
+            json.dumps(plan, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return plan
+
+    def download_source_subtitle(
         self,
         source_url: str,
         workdir: Path,
         *,
         stem: str = "english_source",
     ) -> tuple[Path, str]:
+        workdir.mkdir(parents=True, exist_ok=True)
         existing = sorted(
             workdir.glob(f"{stem}*.srt"),
             key=lambda path: path.stat().st_mtime,
@@ -1004,51 +1236,76 @@ class KrillinAIAdapter:
         )
         if existing:
             return existing[0], "cached"
-        try:
-            return (
-                self.download_official_subtitle(
-                    source_url, "en", workdir, stem=stem
-                ),
-                "youtube_official_en",
-            )
-        except (FileNotFoundError, RuntimeError):
-            yt_dlp = self._yt_dlp_executable()
-            if yt_dlp is None:
-                raise FileNotFoundError("yt-dlp is not available")
-            result = subprocess.run(
-                [
-                    yt_dlp,
-                    *self._youtube_args(),
-                    "--write-auto-subs",
-                    "--sub-langs",
-                    "en",
-                    "--sub-format",
-                    "srt",
-                    "--skip-download",
-                    "-o",
-                    str(workdir / f"{stem}.%(ext)s"),
-                    source_url,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=300,
-                env=self._subprocess_environment(),
-            )
-            if result.returncode != 0:
-                raise RuntimeError(
-                    f"automatic English subtitle download failed: "
-                    f"{result.stderr[-1000:]}"
+        plan = self._source_caption_plan(source_url, workdir, stem=stem)
+        language = str(plan["caption_language"])
+        kind = str(plan["caption_kind"])
+        if kind == "official":
+            try:
+                path = self.download_official_subtitle(
+                    source_url, language, workdir, stem=stem
                 )
-            matches = sorted(
-                workdir.glob(f"{stem}*.srt"),
-                key=lambda path: path.stat().st_mtime,
-                reverse=True,
+            except RuntimeError as exc:
+                message = str(exc)
+                if "429" in message or "Too Many Requests" in message:
+                    raise YouTubeSubtitleBackpressureError(message) from exc
+                raise
+            return path, f"youtube_official_{language}"
+
+        yt_dlp = self._yt_dlp_executable()
+        if yt_dlp is None:
+            raise FileNotFoundError("yt-dlp is not available")
+        result = subprocess.run(
+            [
+                yt_dlp,
+                *self._youtube_args(),
+                "--write-auto-subs",
+                "--sub-langs",
+                language,
+                "--sub-format",
+                "srt",
+                "--skip-download",
+                "-o",
+                str(workdir / f"{stem}.%(ext)s"),
+                source_url,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=300,
+            env=self._subprocess_environment(),
+        )
+        if result.returncode != 0:
+            message = (
+                f"automatic {language} source subtitle download failed: "
+                f"{result.stderr[-1000:]}"
             )
-            if not matches:
-                raise FileNotFoundError(
-                    "YouTube produced no official or automatic English SRT"
-                )
-            return matches[0], "youtube_auto_en"
+            if "429" in result.stderr or "Too Many Requests" in result.stderr:
+                raise YouTubeSubtitleBackpressureError(message)
+            raise RuntimeError(message)
+        matches = sorted(
+            workdir.glob(f"{stem}*.srt"),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+        if not matches:
+            raise FileNotFoundError(
+                f"YouTube produced no {language} source-language SRT"
+            )
+        return matches[0], f"youtube_auto_{language}"
+
+    def download_english_subtitle(
+        self,
+        source_url: str,
+        workdir: Path,
+        *,
+        stem: str = "english_source",
+    ) -> tuple[Path, str]:
+        """Compatibility alias for native-language source caption retrieval."""
+
+        return self.download_source_subtitle(
+            source_url,
+            workdir,
+            stem=stem,
+        )
 
     def _origin_video_lock(self, workdir: Path) -> threading.Lock:
         key = (workdir / "origin_video.mp4").resolve()
@@ -1130,12 +1387,6 @@ class KrillinAIAdapter:
         return None
 
     def _youtube_args(self) -> list[str]:
-        target_language = self.settings.target_language.replace("_", "-")
-        language_parts = target_language.split("-", 1)
-        if len(language_parts) == 2 and len(language_parts[1]) == 2:
-            target_language = (
-                f"{language_parts[0].lower()}-{language_parts[1].upper()}"
-            )
         node = shutil.which("node")
         runtime = f"node:{node}" if node else "node"
         return [
@@ -1156,18 +1407,8 @@ class KrillinAIAdapter:
             "--http-chunk-size",
             "10M",
             "--extractor-args",
-            (
-                "youtube:player_client=web_embedded;"
-                f"formats=duplicate;lang={target_language}"
-            ),
+            "youtube:player_client=web_embedded;formats=duplicate",
         ]
-
-    @property
-    def _uses_managed_dubbing(self) -> bool:
-        return self.settings.dubbing_protocol in {
-            PROTOCOL,
-            VOXCPM_REFERENCE_PROTOCOL,
-        }
 
     @staticmethod
     def _load_semantic_sentence_map(
@@ -1234,8 +1475,6 @@ class KrillinAIAdapter:
         comparison_dir: Path,
         source_path: Path,
     ) -> Path:
-        if not self._uses_voxcpm:
-            return source_path
         output = comparison_dir / "english_in_media.en.srt"
         source_cues = parse_srt(source_path.read_text(encoding="utf-8-sig"))
         if output.is_file():
@@ -1286,18 +1525,8 @@ class KrillinAIAdapter:
         ]
 
     @property
-    def _uses_voxcpm(self) -> bool:
-        return self.settings.dubbing_protocol == VOXCPM_REFERENCE_PROTOCOL
-
-    @property
     def active_tts_protocol(self) -> str:
-        if self._uses_voxcpm:
-            return VOXCPM_REFERENCE_PROTOCOL
-        if self._uses_managed_dubbing:
-            return PROTOCOL
-        raise ValueError(
-            f"unsupported dubbing protocol: {self.settings.dubbing_protocol}"
-        )
+        return VOXCPM_REFERENCE_PROTOCOL
 
     @staticmethod
     def _source_subtitle_path(workdir: Path) -> Path:
@@ -1341,13 +1570,9 @@ class KrillinAIAdapter:
             "background_audio": "audio_separation/background_preserved.wav",
             "removed_speech": "audio_separation/speech_removed.wav",
             "source_audio_analysis": "source_audio_analysis.json",
-            "source_content_plan": "source_content_plan.json",
-            "speaker_cast": "speaker_cast.json",
-            "dubbing_script": "dubbing_script.json",
             "chinese_master_script": "chinese_master_script.json",
             "semantic_speech_plan": "semantic_speech_plan.json",
             "spoken_text_plan": "spoken_text_plan.json",
-            "dubbing_validation": "dubbing_validation.json",
             "voxcpm_sentence_plan": "voxcpm_sentence_plan.json",
             "voxcpm_validation": "voxcpm_validation.json",
             "dubbing_subtitle": "dubbing_subtitle.srt",
@@ -1366,27 +1591,11 @@ class KrillinAIAdapter:
                 artifacts[kind] = filename
         if "final_video" not in artifacts and "dubbed_video" in artifacts:
             artifacts["final_video"] = artifacts["dubbed_video"]
-        if "voxcpm_sentence_plan" in artifacts:
-            for obsolete_kind in (
-                "source_audio_analysis",
-                "source_content_plan",
-                "speaker_cast",
-                "dubbing_script",
-                "dubbing_validation",
-            ):
-                artifacts.pop(obsolete_kind, None)
-        for receipt_name in (
-            "dubbing_run_receipt.json",
-            "minimax_tts_receipt.json",
-            "index_tts2_receipt.json",
-        ):
+        for receipt_name in ("dubbing_run_receipt.json",):
             receipt_path = workdir / receipt_name
             if receipt_path.is_file():
                 artifacts["tts_receipt"] = str(receipt_path)
                 break
-        chunk_plan = workdir / "dubbing_chunk_plan.json"
-        if chunk_plan.is_file():
-            artifacts["tts_chunk_plan"] = str(chunk_plan)
         return artifacts
 
     def _subprocess_environment(self) -> dict[str, str]:

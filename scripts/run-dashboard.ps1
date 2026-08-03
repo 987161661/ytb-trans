@@ -6,7 +6,6 @@ $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $Candidates = @(
     (Join-Path $ProjectRoot ".venv\Scripts\python.exe"),
-    "D:\tts\venv\Scripts\python.exe",
     (Join-Path $ProjectRoot ".venv-audio-separator\Scripts\python.exe")
 )
 $Python = $null

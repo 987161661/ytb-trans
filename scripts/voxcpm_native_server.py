@@ -15,7 +15,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 
-PROTOCOL = "voxcpm-reference-aligned-v2"
+PROTOCOL = "voxcpm-reference-aligned-v3-continuous-performance"
 MODEL_DIR = Path(os.environ["VOXCPM_MODEL_DIR"]).resolve()
 ALLOWED_ROOT = Path(
     os.environ.get("VOXCPM_ALLOWED_ROOT", str(Path.cwd()))
@@ -33,7 +33,7 @@ AUDIO_TOKENS_PER_SECOND = 25
 MAX_DURATION_RATIO = 2.5
 MIN_GENERATION_TOKENS = 64
 MAX_GENERATION_TOKENS = 1024
-GENERATION_POLICY = "duration-bounded-pipeline-retry-v1"
+GENERATION_POLICY = "continuous-speaker-anchor-v3"
 
 app = FastAPI(title="Native VoxCPM reference-aligned TTS")
 _MODEL = None
@@ -55,7 +55,7 @@ class SynthesisRequest(BaseModel):
     output_path: str
     target_duration_ms: int
     cfg_value: float = 2.0
-    inference_timesteps: int = 10
+    inference_timesteps: int = 20
     use_prompt_cache: bool = True
 
 
@@ -98,6 +98,17 @@ def _stable_hash(payload: Any) -> str:
             separators=(",", ":"),
         ).encode("utf-8")
     ).hexdigest()
+
+
+def _synthesis_job_id(request: SynthesisRequest) -> str:
+    """Scope in-memory idempotency to one concrete artifact target."""
+
+    return _stable_hash(
+        {
+            "input_hash": request.input_hash,
+            "output_path": str(Path(request.output_path).resolve()),
+        }
+    )
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -208,6 +219,12 @@ def _synthesize_impl(request: SynthesisRequest) -> dict[str, Any]:
                 request.target_duration_ms
             )
             reference_sha256 = _sha256(reference)
+            speaker_seed = int(reference_sha256[:16], 16) & 0x7FFF_FFFF
+            import torch
+
+            torch.manual_seed(speaker_seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(speaker_seed)
             cache_key = _stable_hash(
                 {
                     "reference_sha256": reference_sha256,
@@ -270,6 +287,7 @@ def _synthesize_impl(request: SynthesisRequest) -> dict[str, Any]:
             "protocol": PROTOCOL,
             "input_hash": request.input_hash,
             "reference_sha256": reference_sha256,
+            "speaker_seed": speaker_seed,
             "prompt_text_audit_sha256": hashlib.sha256(
                 prompt_text.encode("utf-8")
             ).hexdigest(),
@@ -306,7 +324,7 @@ def _synthesize_impl(request: SynthesisRequest) -> dict[str, Any]:
 
 
 def _run_synthesis_job(request: SynthesisRequest) -> None:
-    job_id = request.input_hash
+    job_id = _synthesis_job_id(request)
     with _SYNTHESIS_JOBS_LOCK:
         _SYNTHESIS_JOBS[job_id] = {
             "ok": True,
@@ -336,9 +354,9 @@ def _run_synthesis_job(request: SynthesisRequest) -> None:
 
 @app.post("/v1/synthesis-jobs")
 def submit_synthesis_job(request: SynthesisRequest) -> dict[str, Any]:
-    job_id = request.input_hash
-    if not job_id.strip():
+    if not request.input_hash.strip():
         raise HTTPException(status_code=400, detail="input_hash is required")
+    job_id = _synthesis_job_id(request)
     with _SYNTHESIS_JOBS_LOCK:
         existing = _SYNTHESIS_JOBS.get(job_id)
         if existing and existing.get("status") in {

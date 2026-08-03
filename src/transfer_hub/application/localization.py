@@ -110,6 +110,11 @@ class StoreLocalizationRuntime:
 class LocalizationApplication:
     """Own one recoverable localization attempt from engine to promotion."""
 
+    MODULE_ID = "localization.run-controller"
+    MODULE_VERSION = "1.0.0"
+    INTERFACE_ID = "localization-run-controller"
+    INTERFACE_VERSION = "1.0.0"
+
     def __init__(
         self,
         store: Store,

@@ -14,13 +14,21 @@ GenerateCover = Callable[..., Mapping[str, Any]]
 class ExistingCoverProducer(DelegatingPlugin):
     def __init__(
         self,
-        generate_cover: GenerateCover,
+        generate_cover: GenerateCover | Any,
         *,
         health_check: HealthCheck | None = None,
         plugin_version: str = "1.0.0",
         profiles: tuple[str, ...] = ("default",),
     ) -> None:
-        self.require_callable(generate_cover, "generate_cover")
+        application_generate = getattr(generate_cover, "generate_cover", None)
+        if callable(generate_cover):
+            resolved_generate = generate_cover
+        elif callable(application_generate):
+            resolved_generate = application_generate
+        else:
+            raise TypeError(
+                "generate_cover must be callable or provide generate_cover()"
+            )
         super().__init__(
             PluginDescriptor(
                 plugin_id="transfer-hub.cover-producer",
@@ -32,7 +40,7 @@ class ExistingCoverProducer(DelegatingPlugin):
             ),
             health_check=health_check,
         )
-        self._generate_cover = generate_cover
+        self._generate_cover = resolved_generate
 
     def generate_cover(
         self,

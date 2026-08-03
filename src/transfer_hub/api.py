@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+import mimetypes
 from pathlib import Path
-import threading
 import uuid
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException
@@ -15,43 +14,39 @@ from pydantic import BaseModel, Field
 from .bilibili_auth import BilibiliAuthManager
 from .composition import TransferHubCompositionRoot
 from .config import load_settings
+from .feedback import enqueue_next_metric_collection
 from .presets import creator_presets
 from .readiness import RuntimeReadiness
+from .pipeline_evidence import (
+    pipeline_media_path,
+    pipeline_segment_path,
+    pipeline_stage_detail,
+)
 from .pipeline_monitor import pipeline_snapshot
 from .service import TransferService
-from .tasks import TaskQueue, Worker
+from .tasks import TaskQueue, Worker, WorkerPool
 
 
-_worker_stop = threading.Event()
-_worker_thread: threading.Thread | None = None
-
-
-def _worker_forever() -> None:
-    while not _worker_stop.is_set():
-        try:
-            result = worker().run_once()
-            if not result.get("claimed"):
-                _worker_stop.wait(1.0)
-        except Exception:
-            _worker_stop.wait(2.0)
+_worker_pool: WorkerPool | None = None
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global _worker_thread
-    _worker_stop.clear()
+    global _worker_pool
     if service().settings.embedded_worker:
-        _worker_thread = threading.Thread(
-            target=_worker_forever, name="transfer-hub-worker", daemon=True
+        _worker_pool = WorkerPool(
+            lambda worker_id: composition().worker(worker_id=worker_id),
+            concurrency=service().settings.worker_concurrency,
+            poll_seconds=1.0,
+            pool_id="embedded",
         )
-        _worker_thread.start()
+        _worker_pool.start()
     try:
         yield
     finally:
-        _worker_stop.set()
-        if _worker_thread:
-            _worker_thread.join(timeout=5)
-            _worker_thread = None
+        if _worker_pool:
+            _worker_pool.stop(timeout=5)
+            _worker_pool = None
 
 
 app = FastAPI(
@@ -88,6 +83,20 @@ def bilibili_auth() -> BilibiliAuthManager:
 
 def worker() -> Worker:
     return composition().worker()
+
+
+def _assert_production_modules_ready(app_service: TransferService) -> None:
+    """Run the internal wiring gate; permit lightweight legacy test doubles."""
+
+    guard = getattr(app_service, "assert_production_modules_ready", None)
+    if callable(guard):
+        guard()
+
+
+def _assert_localization_modules_ready(app_service: TransferService) -> None:
+    guard = getattr(app_service, "assert_localization_modules_ready", None)
+    if callable(guard):
+        guard()
 
 
 class CreatorInput(BaseModel):
@@ -136,6 +145,14 @@ class PublicationInput(BaseModel):
     published_at: str | None = None
 
 
+class FeedbackAnalysisInput(BaseModel):
+    force: bool = False
+
+
+class StrategyReviewInput(BaseModel):
+    note: str = Field(default="", max_length=2000)
+
+
 class RadarScanInput(BaseModel):
     topics: list[str] = Field(default_factory=list)
     limit: int = Field(default=100, ge=1, le=500)
@@ -158,14 +175,25 @@ class PreprocessJobInput(BaseModel):
 class LocalizationJobInput(BaseModel):
     execute: bool = True
     engine_id: str | None = Field(
-        default=None, pattern=r"^(native|youdub)$"
+        default=None, pattern=r"^(youtome|youdub)$"
     )
     profile: str | None = Field(default=None, min_length=1, max_length=120)
 
 
+class LocalizationEngineControlInput(BaseModel):
+    engine_id: str = Field(pattern=r"^(youtome|youdub)$")
+
+
 class ProductionCampaignInput(BaseModel):
     campaign_id: str | None = Field(default=None, max_length=120)
-    target_count: int = Field(default=10, ge=1, le=100)
+    target_count: int | None = Field(default=None, ge=1, le=100)
+
+
+class ModuleTestSuiteInput(BaseModel):
+    name: str = Field(default="", max_length=160)
+    module_id: str = Field(min_length=1, max_length=160)
+    fault_ids: list[str] = Field(min_length=1, max_length=100)
+    profile: str = Field(default="standard", max_length=40)
 
 
 @app.get("/", include_in_schema=False)
@@ -181,6 +209,20 @@ def health() -> dict:
 @app.get("/status")
 def status() -> dict:
     return service().status()
+
+
+@app.get("/settings/localization-engine")
+def localization_engine_control() -> dict:
+    return service().localization_workflow.localization_engine_control()
+
+
+@app.put("/settings/localization-engine")
+def set_localization_engine_control(
+    body: LocalizationEngineControlInput,
+) -> dict:
+    return service().localization_workflow.set_localization_default_engine(
+        body.engine_id
+    )
 
 
 @app.get("/readiness")
@@ -209,6 +251,8 @@ def dashboard() -> dict:
         "candidates": candidates,
         "jobs": service().store.list_jobs(limit=100),
         "job_metrics": service().store.job_metrics(),
+        "production_control": service().store.production_control(),
+        "playback": service().store.playback_dashboard(),
         "radar": {
             "status": radar_status,
             "items": service().store.list_radar_items(limit=100),
@@ -217,10 +261,67 @@ def dashboard() -> dict:
             "categories": service().settings.youtube_radar_categories,
         },
         "publisher": service().publisher_status(),
+        "modules": service().internal_modules(),
         "readiness": RuntimeReadiness(service().settings).inspect(
             radar_status, app_status["audio_tts"]
         ),
     }
+
+
+@app.get("/modules")
+def internal_modules() -> dict:
+    return service().internal_modules()
+
+
+@app.get("/module-tests")
+def module_tests(
+    module_id: str | None = None,
+    status: str | None = None,
+) -> dict:
+    return service().module_regression.dashboard(
+        module_id=module_id,
+        status=status,
+    )
+
+
+@app.post("/module-tests/suites")
+def create_module_test_suite(body: ModuleTestSuiteInput) -> dict:
+    return _call(
+        service().module_regression.create_suite,
+        name=body.name,
+        module_id=body.module_id,
+        fault_ids=body.fault_ids,
+        profile=body.profile,
+    )
+
+
+@app.get("/module-tests/suites/{suite_id}")
+def module_test_suite(suite_id: str) -> dict:
+    return _call(service().module_regression.suite, suite_id)
+
+
+@app.post("/module-tests/suites/{suite_id}/runs")
+def run_module_test_suite(suite_id: str) -> dict:
+    run = _call(service().module_regression.create_run, suite_id)
+    job = task_queue().enqueue(
+        "module.regression.run",
+        {"run_id": run["id"], "suite_id": suite_id},
+        idempotency_key=f"module-regression:{run['id']}",
+        priority=30,
+        max_attempts=1,
+    )
+    service().store.bind_module_test_run_job(run["id"], job["id"])
+    return {**run, "job_id": job["id"]}
+
+
+@app.get("/module-tests/runs/{run_id}")
+def module_test_run(run_id: str) -> dict:
+    return _call(service().module_regression.run_receipt, run_id)
+
+
+@app.post("/module-tests/runs/{run_id}/resume")
+def resume_module_test_run(run_id: str) -> dict:
+    return _call(service().module_regression.run, run_id)
 
 
 @app.get("/pipeline/monitor")
@@ -232,6 +333,59 @@ def pipeline_monitor() -> dict:
     )
     return pipeline_snapshot(
         app_service.store, app_service.settings, runtime_readiness
+    )
+
+
+@app.get("/pipeline/candidates/{candidate_id}/stages/{stage}")
+def pipeline_candidate_stage(candidate_id: str, stage: str) -> dict:
+    app_service = service()
+    return _call(
+        pipeline_stage_detail,
+        app_service.store,
+        app_service.settings,
+        candidate_id,
+        stage,
+    )
+
+
+@app.get(
+    "/pipeline/candidates/{candidate_id}/media/{asset}",
+    include_in_schema=False,
+)
+def pipeline_candidate_media(candidate_id: str, asset: str):
+    app_service = service()
+    path = _call(
+        pipeline_media_path,
+        app_service.store,
+        app_service.settings,
+        candidate_id,
+        asset,
+    )
+    media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    return FileResponse(
+        path,
+        media_type=media_type,
+        headers={"Cache-Control": "no-store, max-age=0"},
+    )
+
+
+@app.get(
+    "/pipeline/candidates/{candidate_id}/segments/{chunk}",
+    include_in_schema=False,
+)
+def pipeline_candidate_segment(candidate_id: str, chunk: int):
+    app_service = service()
+    path = _call(
+        pipeline_segment_path,
+        app_service.store,
+        app_service.settings,
+        candidate_id,
+        chunk,
+    )
+    return FileResponse(
+        path,
+        media_type="audio/wav",
+        headers={"Cache-Control": "no-store, max-age=0"},
     )
 
 
@@ -257,12 +411,75 @@ def retry_job(job_id: str, delay_seconds: int = 0) -> dict:
 
 @app.post("/jobs/{job_id}/cancel")
 def cancel_job(job_id: str) -> dict:
-    return _call(service().store.cancel_job, job_id)
+    store = service().store
+    job = _call(store.get_job, job_id)
+    cancelled = _call(store.cancel_job, job_id)
+    cancelled_children: list[str] = []
+    if job.get("kind") == "production.campaign":
+        campaign_id = str(job.get("payload", {}).get("campaign_id") or "")
+        for child in store.list_jobs(limit=500):
+            child_payload = child.get("payload", {})
+            if (
+                (
+                    str(child.get("kind") or "").startswith(
+                        "candidate.production"
+                    )
+                    or child.get("kind") == "production.campaign.selection"
+                )
+                and child.get("status") in {"queued", "running", "blocked"}
+                and (
+                    child_payload.get("parent_job_id") == job_id
+                    or (
+                        campaign_id
+                        and child_payload.get("campaign_id") == campaign_id
+                    )
+                )
+            ):
+                store.cancel_job(child["id"])
+                cancelled_children.append(child["id"])
+    return {**cancelled, "cancelled_children": cancelled_children}
 
 
 @app.post("/jobs/run-once")
 def run_job_once() -> dict:
     return worker().run_once()
+
+
+@app.get("/production/control")
+def production_control() -> dict:
+    return service().store.production_control()
+
+
+@app.get("/production/faults")
+def production_faults(
+    status: str | None = None, limit: int = 100
+) -> list[dict]:
+    return service().store.list_production_faults(status=status, limit=limit)
+
+
+@app.post("/production/faults/{fault_id}/retry")
+def retry_production_fault(fault_id: str) -> dict:
+    app_service = service()
+    return _call(
+        app_service.store.retry_production_fault,
+        fault_id,
+        queue_limit=app_service.settings.production_campaign_queue_limit,
+    )
+
+
+@app.post("/production/pause")
+def pause_production() -> dict:
+    return service().store.set_production_paused(True)
+
+
+@app.post("/production/resume")
+def resume_production() -> dict:
+    return service().store.set_production_paused(False)
+
+
+@app.post("/production/clear")
+def clear_production_pipeline() -> dict:
+    return service().store.clear_production_pipeline()
 
 
 @app.post("/jobs/radar")
@@ -381,7 +598,7 @@ def enqueue_dedupe() -> dict:
 @app.post("/candidates/{candidate_id}/queue")
 def add_candidate_to_queue(candidate_id: str) -> dict:
     return _call(
-        service().add_candidate_to_queue,
+        service().candidate_queue.enqueue,
         candidate_id,
         source="youtube_radar",
     )
@@ -390,7 +607,7 @@ def add_candidate_to_queue(candidate_id: str) -> dict:
 @app.post("/candidates/{candidate_id}/follow-and-authorize")
 def follow_candidate_creator(candidate_id: str) -> dict:
     return _call(
-        service().follow_candidate_creator,
+        service().creator_watchlist.follow_candidate,
         candidate_id,
         authorize=True,
         source="youtube_radar",
@@ -415,9 +632,13 @@ def enqueue_localize(
     background_tasks: BackgroundTasks,
 ) -> dict:
     app_service = service()
+    try:
+        _assert_localization_modules_ready(app_service)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     candidate = _call(app_service.store.get_candidate, candidate_id)
     selected_engine = (
-        body.engine_id or app_service.settings.localization_default_engine
+        body.engine_id or app_service.localization_workflow.localization_default_engine()
     )
     job = task_queue().enqueue(
         "candidate.localize",
@@ -445,8 +666,12 @@ def enqueue_production(
     candidate_id: str,
     background_tasks: BackgroundTasks,
 ) -> dict:
+    try:
+        _assert_production_modules_ready(service())
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     candidate = _call(service().store.get_candidate, candidate_id)
-    job = task_queue().enqueue(
+    job = task_queue().enqueue_production_slot(
         "candidate.production",
         {
             "candidate_id": candidate_id,
@@ -458,7 +683,13 @@ def enqueue_production(
         ),
         priority=12,
         max_attempts=2,
+        queue_limit=service().settings.production_campaign_queue_limit,
     )
+    if job is None:
+        raise HTTPException(
+            status_code=409,
+            detail="global production queue is full",
+        )
     if job["status"] == "queued":
         background_tasks.add_task(worker().run_once)
     return job
@@ -469,6 +700,10 @@ def enqueue_production_campaign(
     body: ProductionCampaignInput,
     background_tasks: BackgroundTasks,
 ) -> dict:
+    try:
+        _assert_production_modules_ready(service())
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     requested_campaign_id = (body.campaign_id or "").strip()
     if not requested_campaign_id:
         active = next(
@@ -493,7 +728,8 @@ def enqueue_production_campaign(
             "feedback_skipped": True,
         },
         idempotency_key=(
-            f"production-campaign:v1:{campaign_id}:{body.target_count}"
+            f"production-campaign:v3-dag:{campaign_id}:"
+            f"{'continuous' if body.target_count is None else body.target_count}"
         ),
         priority=100,
         max_attempts=2,
@@ -538,7 +774,7 @@ def enqueue_subtitle_comparison(
         "candidate.subtitle_compare",
         {"candidate_id": candidate_id},
         idempotency_key=(
-            f"subtitle-comparison:full-context-once-v3:"
+            f"subtitle-comparison:parallel-semantic-m3-v3-32cue-recoverable:"
             f"{candidate_id}:{candidate.get('source_id')}:"
             f"{service().settings.minimax_model}"
         ),
@@ -562,7 +798,7 @@ def search_youtube_creators(q: str, limit: int = 8) -> list[dict]:
 
 @app.post("/creators")
 def add_creator(body: CreatorInput) -> dict:
-    return service().add_creator(
+    return service().creator_watchlist.add(
         body.name,
         body.source_url,
         body.channel_id,
@@ -586,7 +822,7 @@ def set_creator_authorization(
     creator_id: str, body: CreatorAuthorizationInput
 ) -> dict:
     return _call(
-        service().set_creator_authorization,
+        service().creator_watchlist.set_authorization,
         creator_id,
         authorized=body.authorized,
     )
@@ -594,7 +830,7 @@ def set_creator_authorization(
 
 @app.post("/creators/{creator_id}/statistics/refresh")
 def refresh_creator_statistics(creator_id: str) -> dict:
-    return _call(service().refresh_creator_statistics, creator_id)
+    return _call(service().creator_watchlist.refresh_statistics, creator_id)
 
 
 @app.get("/presets/creators")
@@ -604,7 +840,7 @@ def presets() -> list[dict]:
 
 @app.post("/presets/creators/install")
 def install_presets() -> dict:
-    return service().seed_creator_presets()
+    return service().discovery_application.seed_creator_presets()
 
 
 @app.get("/candidates")
@@ -614,7 +850,7 @@ def candidates(state: str | None = None) -> list[dict]:
 
 @app.post("/discovery/followed")
 def discover_followed() -> dict:
-    return service().discover_followed()
+    return service().discovery_application.discover_followed()
 
 
 @app.post("/selection/batches")
@@ -640,22 +876,26 @@ def selection_scores(
 
 @app.post("/discovery/topics/{topic}")
 def discover_topic(topic: str) -> dict:
-    return service().discover_topic(topic)
+    return service().discovery_application.discover_topic(topic)
 
 
 @app.post("/dedupe/run")
 def dedupe_all() -> dict:
-    return _call(service().dedupe_all)
+    return _call(service().duplicate_screening.dedupe_all)
 
 
 @app.post("/dedupe/creators/{creator_id}")
 def dedupe_creator(creator_id: str) -> dict:
-    return _call(service().check_creator_duplicate, creator_id)
+    return _call(
+        service().duplicate_screening.check_creator_duplicate, creator_id
+    )
 
 
 @app.post("/dedupe/candidates/{candidate_id}")
 def dedupe_candidate(candidate_id: str) -> dict:
-    return _call(service().check_candidate_duplicate, candidate_id)
+    return _call(
+        service().duplicate_screening.check_candidate_duplicate, candidate_id
+    )
 
 
 @app.get("/dedupe/checks")
@@ -675,7 +915,7 @@ def _call(action, *args, **kwargs):
 @app.post("/candidates/{candidate_id}/prepare")
 def prepare(candidate_id: str, body: PrepareInput) -> dict:
     return _call(
-        service().prepare,
+        service().candidate_packaging.prepare,
         candidate_id,
         body.short_intro,
         body.cover_prompt,
@@ -700,17 +940,21 @@ def enrich(candidate_id: str) -> dict:
 
 @app.post("/candidates/{candidate_id}/approve")
 def approve(candidate_id: str) -> dict:
-    return _call(service().approve, candidate_id)
+    return _call(service().candidate_approval.approve, candidate_id)
 
 
 @app.post("/candidates/{candidate_id}/localize")
 def localize(candidate_id: str, execute: bool = False) -> dict:
-    return _call(service().localize, candidate_id, dry_run=not execute)
+    return _call(
+        service().localization_workflow.localize,
+        candidate_id,
+        dry_run=not execute,
+    )
 
 
 @app.post("/candidates/{candidate_id}/subtitle")
 def prepare_contextual_subtitle(candidate_id: str) -> dict:
-    return _call(service().translate_subtitles_once, candidate_id)
+    return _call(service().subtitle_translation.translate_subtitles_once, candidate_id)
 
 
 @app.post("/candidates/{candidate_id}/publish")
@@ -741,21 +985,88 @@ def bind_publication(candidate_id: str, body: PublicationInput) -> dict:
     result = _call(
         service().bind_publication, candidate_id, body.bvid, body.published_at
     )
-    published_at = str(
-        (result.get("metadata") or {}).get("bilibili_published_at") or ""
+    metric_plan = _call(
+        enqueue_next_metric_collection,
+        task_queue(),
+        result,
+        backfill=True,
     )
-    published = datetime.fromisoformat(published_at.replace("Z", "+00:00"))
-    if published.tzinfo is None:
-        published = published.replace(tzinfo=timezone.utc)
-    task_queue().enqueue(
-        "monitor.once",
-        {"candidate_id": candidate_id},
-        idempotency_key=f"feedback-12h:v1:{candidate_id}",
-        priority=5,
-        max_attempts=5,
-        available_at=(published + timedelta(hours=12)).isoformat(),
+    return {**result, "metric_plan": metric_plan}
+
+
+@app.get("/playback")
+def playback_dashboard() -> dict:
+    return service().store.playback_dashboard()
+
+
+@app.get("/playback/analysis")
+def playback_analysis() -> dict:
+    return service().latest_feedback_analysis()
+
+
+@app.post("/playback/analysis")
+def run_playback_analysis(body: FeedbackAnalysisInput) -> dict:
+    return _call(service().run_feedback_analysis, force=body.force)
+
+
+@app.get("/playback/strategy")
+def playback_strategy() -> dict:
+    return service().feedback_strategy_status()
+
+
+@app.post("/playback/strategy/proposals/{proposal_id}/approve")
+def approve_playback_strategy(
+    proposal_id: str, body: StrategyReviewInput
+) -> dict:
+    return _call(
+        service().approve_feedback_strategy,
+        proposal_id,
+        note=body.note,
     )
-    return result
+
+
+@app.post("/playback/strategy/proposals/{proposal_id}/reject")
+def reject_playback_strategy(
+    proposal_id: str, body: StrategyReviewInput
+) -> dict:
+    return _call(
+        service().reject_feedback_strategy,
+        proposal_id,
+        note=body.note,
+    )
+
+
+@app.post("/playback/collection/backfill")
+def backfill_playback_collection(limit: int = 25) -> dict:
+    bounded_limit = max(1, min(int(limit), 100))
+    scheduled: list[dict] = []
+    skipped = 0
+    for candidate in service().store.list_candidates("published")[:bounded_limit]:
+        try:
+            job = enqueue_next_metric_collection(
+                task_queue(), candidate, backfill=True
+            )
+        except ValueError:
+            skipped += 1
+            continue
+        if job:
+            scheduled.append(
+                {
+                    "candidate_id": candidate["id"],
+                    "job_id": job["id"],
+                    "window": job["payload"]["window"],
+                    "available_at": job["available_at"],
+                    "status": job["status"],
+                }
+            )
+        else:
+            skipped += 1
+    return {
+        "protocol": "bilibili-playback-feedback-v2",
+        "scheduled": scheduled,
+        "scheduled_count": len(scheduled),
+        "skipped": skipped,
+    }
 
 
 @app.post("/monitor/run-once")

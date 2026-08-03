@@ -50,6 +50,9 @@ def _approved_service(root: Path) -> TransferService:
             }
         },
     )
+    service.krillin.prepare_in_media_source_subtitle = (
+        lambda _source_url, _comparison_dir, source_path: source_path
+    )
     return service
 
 
@@ -96,7 +99,7 @@ def _install_semantic_translation(
     ):
         return review(core_cues, target_locale=target_locale)
 
-    service.minimax.plan_subtitle_translation = plan
+    service.minimax.plan_subtitle_translation_fast = plan
     service.minimax.translate_subtitle_batch = batch
 
 
@@ -349,7 +352,7 @@ def _translation_fixture(
     "mutate",
     [
         lambda receipt: receipt.update(
-            {"protocol": "full-context-once-v1"}
+            {"protocol": "retired-translation-protocol"}
         ),
         lambda receipt: receipt.pop("english_sha256"),
         lambda receipt: receipt.update({"input_hash": "stale-input"}),
@@ -395,7 +398,7 @@ def test_translation_cache_rejects_tampered_translated_srt(
     assert "数学非常广泛。" in translated.read_text(encoding="utf-8")
 
 
-def test_invalid_failed_raw_completion_is_regenerated(
+def test_failed_parallel_batch_is_regenerated(
     tmp_path: Path,
 ) -> None:
     service = _approved_service(tmp_path)
@@ -435,8 +438,7 @@ def test_invalid_failed_raw_completion_is_regenerated(
     result = service.translate_subtitles_once("candidate-official-zh")
 
     assert calls == ["zh_cn", "zh_cn"]
-    assert result["recovered_raw_completion"] is False
-    assert result["generation_calls_this_run"] == 1
+    assert result["cache_hit"] is False
 
 
 def test_native_frozen_configuration_and_input_hash_include_subtitle_policy(
@@ -457,7 +459,7 @@ def test_native_frozen_configuration_and_input_hash_include_subtitle_policy(
 
     assert (
         frozen["subtitle_policy"]
-        == "english-source-minimax-required"
+        == "native-source-language-minimax-required"
     )
     assert (
         frozen["subtitle_protocol"]
@@ -475,7 +477,7 @@ def test_native_frozen_configuration_and_input_hash_include_subtitle_policy(
     monkeypatch.setattr(
         service_module,
         "SUBTITLE_POLICY",
-        "english-source-minimax-required-v2",
+        "native-source-language-minimax-required-v2",
     )
     service.localize("candidate-official-zh", dry_run=True)
     second = service.store.latest_stage_receipt(

@@ -24,6 +24,17 @@ _ENCLOSED_ANNOTATION = re.compile(
     r"\[[^\[\]\r\n]+\]|【[^【】\r\n]+】"
     r")\s*$"
 )
+_ENCLOSED_ANNOTATION_SEQUENCE = re.compile(
+    r"^\s*(?:(?:"
+    r"\([^()\r\n]+\)|（[^（）\r\n]+）|"
+    r"\[[^\[\]\r\n]+\]|【[^【】\r\n]+】"
+    r")\s*)+$"
+)
+_INLINE_ENCLOSED_ANNOTATION = re.compile(
+    r"(?:\([^()\r\n]+\)|（[^（）\r\n]+）|"
+    r"\[[^\[\]\r\n]+\]|【[^【】\r\n]+】)"
+)
+_SLASH_WRAPPED_ANNOTATION = re.compile(r"^\s*//[^\r\n]+//\s*$")
 _DISPLAY_SPEAKER_LABEL = re.compile(
     r"^\s*[\w\u3400-\u9fff·]{1,12}[：:]\s*(?=[“\"‘'])"
 )
@@ -49,6 +60,57 @@ def is_non_speech_caption(text: str) -> bool:
         annotation
         and _NON_SPEECH_EVENT.search(annotation.group("label"))
     )
+
+
+def is_display_only_annotation(
+    text: str,
+    *,
+    include_slash_wrapped: bool = True,
+) -> bool:
+    """Return whether the complete cue is annotation syntax, not dialogue.
+
+    The pronunciation contract already declares fully enclosed annotations
+    display-only.  Classifying them before TTS prevents the model from being
+    required to return both an empty reading and a non-empty reading.
+    """
+
+    normalized = _CAPTION_SPEAKER_PREFIX.sub("", text).strip()
+    return bool(
+        _ENCLOSED_ANNOTATION_SEQUENCE.fullmatch(normalized)
+        or (
+            include_slash_wrapped
+            and _SLASH_WRAPPED_ANNOTATION.fullmatch(normalized)
+        )
+    )
+
+
+def strip_inline_display_annotations(text: str) -> str:
+    """Remove bracketed display cues from otherwise spoken subtitle text."""
+
+    stripped = _INLINE_ENCLOSED_ANNOTATION.sub("", str(text))
+    stripped = re.sub(r"[ \t]+", " ", stripped).strip()
+    return re.sub(r"\s+([，。！？；：,.!?;:])", r"\1", stripped)
+
+
+def is_non_substantive_dialogue(
+    cues: Sequence[SubtitleCue],
+    *,
+    max_lexical_characters: int = 12,
+) -> bool:
+    """Detect a lone short interjection surrounded by display-only events."""
+
+    dialogue = [
+        cue
+        for cue in cues
+        if not is_non_speech_caption(cue.text)
+        and not is_display_only_annotation(cue.text)
+    ]
+    display_only_count = len(cues) - len(dialogue)
+    if len(dialogue) != 1 or display_only_count < 1:
+        return False
+    audible = strip_inline_display_annotations(dialogue[0].text)
+    lexical = re.findall(r"[^\W_]", audible, flags=re.UNICODE)
+    return len(lexical) <= max_lexical_characters
 
 
 def parse_srt(content: str) -> list[SubtitleCue]:

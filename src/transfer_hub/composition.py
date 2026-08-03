@@ -22,6 +22,7 @@ from .plugins.performance import EngagementPerformanceModelPlugin
 from .plugins.publishing import BilibiliPublisherPlugin
 from .plugins.translation import SubtitleTranslatorPlugin
 from .radar import HotTopicRadar, TrendRadarAdapter
+from .runtime.dependencies import build_transfer_hub_dependencies
 from .runtime.registry import PluginRegistry
 from .service import TransferService
 from .tasks import TaskExecutor, TaskQueue, Worker
@@ -47,6 +48,8 @@ class TransferHubCompositionRoot:
             "bilibili-publisher",
             "bilibili-metrics",
             "engagement-performance-model",
+            "minimax.feedback-analyst",
+            "transfer-hub.feedback-data-provider",
         }
     )
 
@@ -54,7 +57,7 @@ class TransferHubCompositionRoot:
         self,
         settings: Settings,
         *,
-        service_factory: ServiceFactory = TransferService,
+        service_factory: ServiceFactory | None = None,
         radar_factory: RadarFactory | None = None,
         plugin_overrides: Mapping[str, Plugin] | None = None,
     ) -> None:
@@ -71,8 +74,39 @@ class TransferHubCompositionRoot:
     @property
     def service(self) -> TransferService:
         if self._service is None:
-            service = self._service_factory(self._settings)
+            service = (
+                self._service_factory(self._settings)
+                if self._service_factory is not None
+                else TransferService(
+                    self._settings,
+                    dependencies=build_transfer_hub_dependencies(
+                        self._settings
+                    ),
+                )
+            )
             service.initialize()
+            analyst_override = self._plugin_overrides.get(
+                "minimax.feedback-analyst"
+            )
+            if analyst_override is not None:
+                configure = getattr(service, "configure_feedback_analyst", None)
+                if not callable(configure):
+                    raise TypeError(
+                        "service does not support feedback analyst replacement"
+                    )
+                configure(analyst_override)
+            provider_override = self._plugin_overrides.get(
+                "transfer-hub.feedback-data-provider"
+            )
+            if provider_override is not None:
+                configure = getattr(
+                    service, "configure_feedback_data_provider", None
+                )
+                if not callable(configure):
+                    raise TypeError(
+                        "service does not support feedback data replacement"
+                    )
+                configure(provider_override)
             self._service = service
         return self._service
 
@@ -132,11 +166,16 @@ class TransferHubCompositionRoot:
 
     def _builtin_plugins(self) -> tuple[Any, ...]:
         service = self.service
-        return (
+        discovery = getattr(service, "discovery_application", service)
+        duplicate_screening = getattr(service, "duplicate_screening", service)
+        subtitle_translation = getattr(service, "subtitle_translation", service)
+        audio_separation = getattr(service, "audio_separation", service)
+        intelligence = getattr(service, "content_intelligence", None)
+        plugins: list[Any] = [
             YouTubeContentSource(
-                service.discover_followed,
-                service.discover_topic,
-                service.discover_related_topics,
+                discovery.discover_followed,
+                discovery.discover_topic,
+                discovery.discover_related_topics,
                 health_check=self._youtube_health,
                 plugin_version="builtin-v2",
             ),
@@ -146,35 +185,43 @@ class TransferHubCompositionRoot:
                 plugin_version="builtin-v1",
             ),
             BilibiliDuplicateDetector(
-                service.check_candidate_duplicate,
-                service.check_creator_duplicate,
-                service.dedupe_all,
+                duplicate_screening.check_candidate_duplicate,
+                duplicate_screening.check_creator_duplicate,
+                duplicate_screening.dedupe_all,
                 health_check=self._always_ready,
                 plugin_version="builtin-v1",
             ),
             LocalDuplicateDetector(
-                service.check_candidate_duplicate,
+                duplicate_screening.check_candidate_duplicate,
                 health_check=self._always_ready,
                 plugin_version="builtin-v1",
             ),
-            MiniMaxContentIntelligence(
-                service.enrich_candidate,
-                translate_titles=service.generate_radar_title_translations,
-                health_check=self._minimax_health,
-                plugin_version="builtin-v1",
+            (
+                MiniMaxContentIntelligence(
+                    intelligence,
+                    health_check=self._minimax_health,
+                    plugin_version="builtin-v1",
+                )
+                if intelligence is not None
+                else MiniMaxContentIntelligence(
+                    service.enrich_candidate,
+                    translate_titles=service.generate_radar_title_translations,
+                    health_check=self._minimax_health,
+                    plugin_version="builtin-v1",
+                )
             ),
             ExistingCoverProducer(
-                service.generate_cover,
+                getattr(service, "cover_production", service),
                 health_check=self._cover_health,
                 plugin_version="builtin-v1",
             ),
             SubtitleTranslatorPlugin(
-                service.translate_subtitles_once,
+                subtitle_translation.translate_subtitles_once,
                 health_check=self._minimax_health,
                 plugin_version="builtin-v1",
             ),
             AudioSeparatorPlugin(
-                service.separate_audio,
+                audio_separation.separate_audio,
                 health_check=self._audio_separator_health,
                 plugin_version="builtin-v1",
             ),
@@ -194,7 +241,12 @@ class TransferHubCompositionRoot:
                 service.predictor.train,
                 readiness=self._performance_health,
             ),
-        )
+        ]
+        for attribute in ("feedback_analyst", "feedback_data_provider"):
+            plugin = getattr(service, attribute, None)
+            if plugin is not None:
+                plugins.append(plugin)
+        return tuple(plugins)
 
     @staticmethod
     def _default_radar_factory(

@@ -29,7 +29,7 @@ class BilibiliMetricsCollectorPlugin:
             plugin_id="bilibili-metrics",
             plugin_version=plugin_version,
             capabilities=(Capability.METRICS_COLLECTOR,),
-            profiles=("bilibili-12h",),
+            profiles=("bilibili-12h", "playback-feedback-v2"),
             configuration_schema_version="1",
         )
 
@@ -69,7 +69,7 @@ class BilibiliMetricsCollectorPlugin:
             "plugin_version": self.descriptor.plugin_version,
         }
 
-    def collect(self, bvid: str) -> dict[str, int]:
+    def collect(self, bvid: str) -> dict[str, Any]:
         if not BVID_RE.fullmatch(bvid.strip()):
             raise ValueError("Bilibili metrics require a valid BV id")
         payload = self._fetch(bvid.strip())
@@ -79,10 +79,30 @@ class BilibiliMetricsCollectorPlugin:
                 "likes": int(payload["likes"]),
                 "comments": int(payload["comments"]),
             }
+            for key in ("coins", "favorites", "danmaku", "shares"):
+                if key in payload:
+                    normalized[key] = int(payload[key])
+            if isinstance(payload.get("creator_analytics"), Mapping):
+                normalized["creator_analytics"] = dict(
+                    payload["creator_analytics"]
+                )
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(
                 "Bilibili metrics response is missing numeric counters"
             ) from exc
-        if any(value < 0 for value in normalized.values()):
+        counter_keys = (
+            "views",
+            "likes",
+            "comments",
+            "coins",
+            "favorites",
+            "danmaku",
+            "shares",
+        )
+        if any(
+            normalized[key] < 0
+            for key in counter_keys
+            if key in normalized
+        ):
             raise ValueError("Bilibili metrics counters must be non-negative")
         return normalized

@@ -4,11 +4,9 @@ import shutil
 import sys
 import importlib.util
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
 from .config import Settings
-from .dubbing.contracts import PROTOCOL
 from .dubbing.voxcpm import VOXCPM_REFERENCE_PROTOCOL
 from .adapters.audio_separator import AudioSeparatorAdapter
 from .adapters.social_upload import SocialAutoUploadAdapter
@@ -56,25 +54,13 @@ class RuntimeReadiness:
             self._tool("yt-dlp", "YouTube fallback download/discovery"),
             self._tool("ffmpeg", "video rendering"),
         ]
-        if self._uses_voxcpm:
-            status = audio_tts_status or {}
-            checks.extend(
-                (
-                    self._voxcpm(status.get("voxcpm") or status),
-                    self._dubbing_analysis(status.get("analysis") or {}),
-                )
+        status = audio_tts_status or {}
+        checks.extend(
+            (
+                self._voxcpm(status.get("voxcpm") or status),
+                self._dubbing_analysis(status.get("analysis") or {}),
             )
-        elif self._uses_dubbing_v2:
-            status = audio_tts_status or {}
-            checks.extend(
-                (
-                    self._minimax_tts(status.get("primary") or status),
-                    self._audio_cpp(status.get("fallback") or {}),
-                    self._dubbing_analysis(status.get("analysis") or {}),
-                )
-            )
-        else:
-            checks.append(self._unsupported_dubbing_protocol())
+        )
         counts = {
             status: sum(check.status == status for check in checks)
             for status in ("ready", "degraded", "blocked")
@@ -356,47 +342,6 @@ class RuntimeReadiness:
             required_for=("localize", "live_publish"),
         )
 
-    def _audio_cpp(self, status: dict[str, Any]) -> ReadinessCheck:
-        missing_refs = [
-            value
-            for value in self.settings.dubbing_local_voice_refs
-            if not Path(value).is_file()
-        ]
-        if missing_refs:
-            return ReadinessCheck(
-                "indextts2_fallback",
-                "blocked",
-                "Synthetic IndexTTS2 references are missing: "
-                + ", ".join(missing_refs)
-                + ".",
-                "Run D:/LocalToolset/audio/runtime/"
-                "provision-synthetic-voices.ps1.",
-                ("localize", "live_publish"),
-            )
-        if status.get("available"):
-            return ReadinessCheck(
-                "indextts2_fallback",
-                "ready",
-                "IndexTTS2 fallback is serving model "
-                f"'{self.settings.audio_cpp_model}' with four synthetic voices.",
-                required_for=("localize", "live_publish"),
-            )
-        models = ", ".join(status.get("models") or [])
-        detail = (
-            f"audio.cpp is online but model '{self.settings.audio_cpp_model}' is not registered"
-            + (f" (available: {models})." if models else ".")
-            if status.get("available")
-            else "audio.cpp IndexTTS2 service is not reachable."
-        )
-        return ReadinessCheck(
-            "indextts2_fallback",
-            "blocked",
-            detail,
-            "Start D:/LocalToolset/audio/runtime/start-index-tts2.ps1, "
-            "then restart the worker.",
-            ("localize", "live_publish"),
-        )
-
     def _voxcpm(self, status: dict[str, Any]) -> ReadinessCheck:
         if (
             status.get("status") == "ok"
@@ -420,35 +365,9 @@ class RuntimeReadiness:
             ("localize", "live_publish"),
         )
 
-    def _minimax_tts(self, status: dict[str, Any]) -> ReadinessCheck:
-        if not self.settings.minimax_api_key:
-            return ReadinessCheck(
-                "minimax_tts",
-                "blocked",
-                "MiniMax TTS is selected but no Token Plan credential is configured.",
-                "Store the China Token Plan key in the OS credential manager.",
-                ("localize", "live_publish"),
-            )
-        if status.get("available") and status.get("model_available"):
-            return ReadinessCheck(
-                "minimax_tts",
-                "ready",
-                f"MiniMax TTS model '{self.settings.minimax_tts_model}' is configured.",
-                required_for=("localize", "live_publish"),
-            )
-        return ReadinessCheck(
-            "minimax_tts",
-            "blocked",
-            "MiniMax TTS configuration is incomplete.",
-            "Check the MiniMax region, Token Plan credential, model, and voice ID.",
-            ("localize", "live_publish"),
-        )
-
     def _dubbing_analysis(self, status: dict[str, Any]) -> ReadinessCheck:
         if (
             status.get("status") == "ok"
-            and status.get("protocol")
-            == PROTOCOL
             and not status.get("missing")
         ):
             return ReadinessCheck(
@@ -468,23 +387,6 @@ class RuntimeReadiness:
             f"Dubbing V2 local analysis is unavailable: {detail}.",
             "Start D:/LocalToolset/audio/runtime/start-analysis.ps1 "
             "after installing all analysis models.",
-            ("localize", "live_publish"),
-        )
-
-    @property
-    def _uses_dubbing_v2(self) -> bool:
-        return self.settings.dubbing_protocol == PROTOCOL
-
-    @property
-    def _uses_voxcpm(self) -> bool:
-        return self.settings.dubbing_protocol == VOXCPM_REFERENCE_PROTOCOL
-
-    def _unsupported_dubbing_protocol(self) -> ReadinessCheck:
-        return ReadinessCheck(
-            "dubbing_protocol",
-            "blocked",
-            f"Unsupported dubbing protocol: {self.settings.dubbing_protocol}.",
-            "Select the configured VoxCPM or speaker-aware dubbing protocol.",
             ("localize", "live_publish"),
         )
 

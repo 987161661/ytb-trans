@@ -270,17 +270,36 @@ class MiniMaxClient:
         reasoning_split: bool = False,
     ) -> tuple[Any, str]:
         """Return an untrusted JSON value plus raw content for domain validation."""
-        content = self._complete(
-            [
-                {"role": "system", "content": system},
-                {"role": "user", "content": prompt},
-            ],
-            max_completion_tokens=max_completion_tokens,
-            temperature=temperature,
-            timeout_seconds=timeout_seconds,
-            stream=self._uses_default_transport,
-            reasoning_split=reasoning_split,
-        )
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ]
+        try:
+            content = self._complete(
+                messages,
+                max_completion_tokens=max_completion_tokens,
+                temperature=temperature,
+                timeout_seconds=timeout_seconds,
+                stream=self._uses_default_transport,
+                reasoning_split=reasoning_split,
+            )
+        except MiniMaxTransientError as exc:
+            if not self._uses_default_transport or not any(
+                marker in str(exc)
+                for marker in (
+                    "stream returned no content",
+                    "stream ended before a terminal event",
+                )
+            ):
+                raise
+            content = self._complete(
+                messages,
+                max_completion_tokens=max_completion_tokens,
+                temperature=temperature,
+                timeout_seconds=timeout_seconds,
+                stream=False,
+                reasoning_split=reasoning_split,
+            )
         cleaned = strip_thinking(content)
         try:
             parsed = json.loads(cleaned)
@@ -303,6 +322,8 @@ class MiniMaxClient:
         candidate: dict[str, Any],
         *,
         source_transcript: str = "",
+        transcript_unavailable_reason: str = "",
+        strategy_guidance: list[str] | None = None,
     ) -> CandidateIntelligence:
         facts = {
             "source_title": candidate.get("title", ""),
@@ -316,6 +337,12 @@ class MiniMaxClient:
             "comments": candidate.get("comments", 0),
             "duration_seconds": candidate.get("duration_seconds", 0),
             "source_transcript": source_transcript.strip(),
+            "transcript_unavailable_reason": (
+                transcript_unavailable_reason.strip()
+            ),
+            "reviewed_title_strategy_guidance": list(
+                strategy_guidance or []
+            )[:5],
         }
         system = (
             "你是熟悉 B 站知识区观众、内容生态与标题表达方式的资深视频策划和中文编辑。"
@@ -338,10 +365,21 @@ class MiniMaxClient:
                 "tags": "3..8 unique short strings",
             },
             "rules": [
+                (
+                    "Reviewed title strategy guidance is challenger evidence, "
+                    "not a template. Apply it only when it fits the video's "
+                    "actual content; never optimize for punctuation, title "
+                    "length, question form, or numbers as proxy features."
+                ),
                 "简介只概括输入明确支持的信息",
                 (
                     "完整字幕是标题创作的第一依据，必须先通读 source_transcript 的全部内容，"
                     "再决定标题；source_title 只作为背景参考。"
+                    if source_transcript.strip()
+                    else
+                    "该视频已确认没有可用源字幕，因此只可依据 source_title、"
+                    "source_description、topic 和公开互动数据制作中文标题；"
+                    "不得假装看过字幕，不得虚构画面、观点或结论。"
                 ),
                 (
                     "chinese_title 不是对 source_title 的简单翻译，也不是对视频内容的平铺概括。"
@@ -450,8 +488,9 @@ class MiniMaxClient:
         ]
         payload = {
             "task": (
-                "逐 cue 对齐翻译英文字幕。其他 cue 只用于消歧、统一术语和理解指代，"
-                "不得用于重组句子。每个 text 只翻译同一 id 的英文片段；允许译文是半句"
+                "逐 cue 对齐翻译源语言字幕。先识别原文语言；其他 cue 只用于消歧、"
+                "统一术语和理解指代，不得用于重组句子。每个 text 只翻译同一 id 的"
+                "原语言片段；允许译文是半句"
                 "或短语。严禁合并、拆分、前移、后移或重排 cue 的语义内容。"
             ),
             "rules": [
@@ -462,7 +501,7 @@ class MiniMaxClient:
                 ),
                 (
                     "自动字幕的行切分不一定是句子边界：可以参考完整句来消歧，但"
-                    "上下文仅用于消歧和术语；每个 text 仍只翻译同一 id 的英文片段；"
+                    "上下文仅用于消歧和术语；每个 text 仍只翻译同一 id 的原语言片段；"
                     "允许输出半句或短语，但不得把后续 cue 的内容提前到当前 id，"
                     "也不得把当前 cue 的内容延后到相邻 id"
                 ),
@@ -770,341 +809,6 @@ class MiniMaxClient:
             f"{max_attempts} attempts (including in-place "
             f"rework): {last_error}"
         )
-
-    def plan_translation_segments(
-        self,
-        cues: list[dict[str, Any]],
-        *,
-        target_locale: str = "zh_cn",
-        batch_tokens: int = 1_800,
-        tolerance_ratio: float = 0.2,
-        max_segment_cues: int = 24,
-    ) -> list[dict[str, Any]]:
-        """Deterministically split a transcript near sentence boundaries.
-
-        Segment planning is intentionally local and model-free.  The model is
-        reserved for the semantic translation itself, while deterministic code
-        owns coverage, ordering and the token budget.
-        """
-
-        if not cues:
-            raise ValueError("subtitle cues are empty")
-        if not target_locale.strip():
-            raise ValueError("subtitle target locale is empty")
-        if batch_tokens < 500:
-            raise ValueError("segment batch_tokens must be at least 500")
-        if not 0 <= tolerance_ratio <= 0.5:
-            raise ValueError("segment tolerance_ratio must be between 0 and 0.5")
-        if max_segment_cues < 1:
-            raise ValueError("max_segment_cues must be positive")
-        expected_ids = [int(cue["id"]) for cue in cues]
-        compact_cues = [
-            {"id": int(cue["id"]), "text": str(cue.get("text") or "")}
-            for cue in cues
-        ]
-        per_cue_tokens = [
-            max(1, len(json.dumps(compact, ensure_ascii=False)) // 4)
-            for compact in compact_cues
-        ]
-        total_tokens = sum(per_cue_tokens)
-        segment_count = max(
-            1,
-            (total_tokens + batch_tokens - 1) // batch_tokens,
-            (len(cues) + max_segment_cues - 1) // max_segment_cues,
-        )
-        segment_count = min(segment_count, len(cues))
-        cumulative_tokens: list[int] = []
-        cumulative = 0
-        for token_count in per_cue_tokens:
-            cumulative += token_count
-            cumulative_tokens.append(cumulative)
-
-        sentence_end = re.compile(r'[.!?。！？]["”’\')\]]*\s*$')
-        end_positions: list[int] = []
-        previous_end = -1
-        tolerance = max(1, round(batch_tokens * tolerance_ratio))
-        for ordinal in range(1, segment_count):
-            target = round(total_tokens * ordinal / segment_count)
-            remaining_segments = segment_count - ordinal
-            first_allowed = max(
-                previous_end + 1,
-                len(cues) - remaining_segments * max_segment_cues - 1,
-            )
-            last_allowed = min(
-                len(cues) - remaining_segments - 1,
-                previous_end + max_segment_cues,
-            )
-            positions = range(first_allowed, last_allowed + 1)
-            nearby = [
-                position
-                for position in positions
-                if abs(cumulative_tokens[position] - target) <= tolerance
-            ]
-            candidates = nearby or list(positions)
-            semantic = [
-                position
-                for position in candidates
-                if sentence_end.search(compact_cues[position]["text"])
-            ]
-            pool = semantic or candidates
-            end_position = min(
-                pool,
-                key=lambda position: (
-                    abs(cumulative_tokens[position] - target),
-                    position,
-                ),
-            )
-            end_positions.append(end_position)
-            previous_end = end_position
-        end_positions.append(len(cues) - 1)
-
-        segments: list[dict[str, Any]] = []
-        start_position = 0
-        for index, end_position in enumerate(end_positions, start=1):
-            span = expected_ids[start_position: end_position + 1]
-            span_tokens = sum(
-                per_cue_tokens[start_position: end_position + 1]
-            )
-            segments.append(
-                {
-                    "index": index,
-                    "start_id": span[0],
-                    "end_id": span[-1],
-                    "cue_count": len(span),
-                    "estimated_tokens": span_tokens,
-                }
-            )
-            start_position = end_position + 1
-        if start_position != len(expected_ids):
-            raise ValueError(
-                "translation segments do not cover every cue exactly once"
-            )
-        return segments
-
-    def translate_subtitle_segments(
-        self,
-        cues: list[dict[str, Any]],
-        *,
-        target_locale: str = "zh_cn",
-        batch_tokens: int = 1_800,
-        max_segment_cues: int = 24,
-        max_parallel: int = 4,
-        translation_model: str | None = None,
-        segment_completion_tokens: int = 16_384,
-        segment_max_attempts: int = 1,
-        segment_timeout_seconds: float = 600,
-        transport_max_attempts: int = 1,
-        context_cues: int = 3,
-        receipt_dir: Path | None = None,
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Translate bounded local segments concurrently and recoverably."""
-
-        if max_parallel < 1:
-            raise ValueError("max_parallel must be at least 1")
-        if segment_completion_tokens < 1:
-            raise ValueError("segment_completion_tokens must be positive")
-        if segment_max_attempts < 1:
-            raise ValueError("segment_max_attempts must be at least 1")
-        if transport_max_attempts < 1:
-            raise ValueError("transport_max_attempts must be at least 1")
-        if context_cues < 0:
-            raise ValueError("context_cues cannot be negative")
-        expected_ids = [int(cue["id"]) for cue in cues]
-        positions = {
-            cue_id: position
-            for position, cue_id in enumerate(expected_ids)
-        }
-        segments = self.plan_translation_segments(
-            cues,
-            target_locale=target_locale,
-            batch_tokens=batch_tokens,
-            max_segment_cues=max_segment_cues,
-        )
-        selected_model = (translation_model or self.model).strip()
-        protocol = "parallel-token-segments-v6-cue-locked"
-        receipt_root = Path(receipt_dir) if receipt_dir is not None else None
-        if receipt_root is not None:
-            receipt_root.mkdir(parents=True, exist_ok=True)
-
-        def write_receipt(path: Path, payload: dict[str, Any]) -> None:
-            temporary = path.with_suffix(path.suffix + ".tmp")
-            temporary.write_text(
-                json.dumps(payload, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            temporary.replace(path)
-
-        def translate_segment(
-            segment: dict[str, Any],
-        ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-            start = positions[int(segment["start_id"])]
-            end = positions[int(segment["end_id"])]
-            segment_cues = cues[start : end + 1]
-            before = cues[max(0, start - context_cues):start]
-            after = cues[end + 1:end + 1 + context_cues]
-            segment_ids = [int(cue["id"]) for cue in segment_cues]
-            material = {
-                "protocol": protocol,
-                "model": selected_model,
-                "target_locale": target_locale,
-                "segment_completion_tokens": segment_completion_tokens,
-                "core": segment_cues,
-                "context_before": before,
-                "context_after": after,
-            }
-            input_hash = hashlib.sha256(
-                json.dumps(
-                    material,
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            ).hexdigest()
-            receipt_path = (
-                receipt_root / f"segment-{int(segment['index']):03d}.json"
-                if receipt_root is not None
-                else None
-            )
-            if receipt_path is not None and receipt_path.is_file():
-                try:
-                    stored = json.loads(receipt_path.read_text(encoding="utf-8"))
-                    if (
-                        stored.get("ok") is True
-                        and stored.get("protocol") == protocol
-                        and stored.get("input_hash") == input_hash
-                        and stored.get("expected_ids") == segment_ids
-                    ):
-                        cached = self.parse_subtitle_translations(
-                            json.dumps(
-                                {"translations": stored.get("translations")},
-                                ensure_ascii=False,
-                            ),
-                            segment_ids,
-                        )
-                        return cached, {
-                            **segment,
-                            "status": "succeeded",
-                            "cache_hit": True,
-                            "elapsed_seconds": 0.0,
-                            "generation_calls": 0,
-                            "generation_calls_total": int(
-                                stored.get("generation_calls") or 0
-                            ),
-                            "model": selected_model,
-                            "input_hash": input_hash,
-                            "receipt": str(receipt_path),
-                        }
-                except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                    pass
-
-            started = time.monotonic()
-            self._completion_local.content = ""
-            try:
-                translated = self.translate_subtitles_once(
-                    segment_cues,
-                    target_locale=target_locale,
-                    context_before=before,
-                    context_after=after,
-                    model=selected_model,
-                    max_completion_tokens=segment_completion_tokens,
-                    max_attempts=segment_max_attempts,
-                    transport_max_attempts=transport_max_attempts,
-                    timeout_seconds=segment_timeout_seconds,
-                    regenerate_on_contract_error=True,
-                )
-            except Exception as exc:
-                elapsed = round(time.monotonic() - started, 3)
-                raw_content = str(
-                    getattr(self._completion_local, "content", "") or ""
-                )
-                raw_path = (
-                    receipt_path.with_suffix(".raw.txt")
-                    if receipt_path is not None and raw_content
-                    else None
-                )
-                if raw_path is not None:
-                    raw_path.write_text(raw_content, encoding="utf-8")
-                if receipt_path is not None:
-                    write_receipt(
-                        receipt_path,
-                        {
-                            "ok": False,
-                            "protocol": protocol,
-                            "input_hash": input_hash,
-                            "expected_ids": segment_ids,
-                            "model": selected_model,
-                            "elapsed_seconds": elapsed,
-                            "error": f"{type(exc).__name__}: {exc}"[-2000:],
-                            "raw_completion": str(raw_path) if raw_path else "",
-                        },
-                    )
-                raise
-            elapsed = round(time.monotonic() - started, 3)
-            generation_calls = int(
-                getattr(self._translation_local, "generation_calls", 0)
-            )
-            if receipt_path is not None:
-                write_receipt(
-                    receipt_path,
-                    {
-                        "ok": True,
-                        "protocol": protocol,
-                        "input_hash": input_hash,
-                        "expected_ids": segment_ids,
-                        "model": selected_model,
-                        "elapsed_seconds": elapsed,
-                        "generation_calls": generation_calls,
-                        "translations": translated,
-                    },
-                )
-            return translated, {
-                **segment,
-                "status": "succeeded",
-                "cache_hit": False,
-                "elapsed_seconds": elapsed,
-                "generation_calls": generation_calls,
-                "generation_calls_total": generation_calls,
-                "model": selected_model,
-                "input_hash": input_hash,
-                "receipt": str(receipt_path) if receipt_path else "",
-            }
-
-        with ThreadPoolExecutor(max_workers=max_parallel) as executor:
-            futures = [
-                executor.submit(translate_segment, segment)
-                for segment in segments
-            ]
-            results = [future.result() for future in futures]
-
-        merged: dict[int, dict[str, Any]] = {}
-        completed_segments: list[dict[str, Any]] = []
-        for result, metadata in results:
-            completed_segments.append(metadata)
-            for item in result:
-                cue_id = int(item["id"])
-                if cue_id in merged:
-                    raise ValueError(
-                        f"segment translations returned duplicate cue id {cue_id}"
-                    )
-                merged[cue_id] = item
-        if set(merged) != set(expected_ids):
-            missing = sorted(set(expected_ids) - set(merged))
-            extra = sorted(set(merged) - set(expected_ids))
-            raise ValueError(
-                f"segment merge failed (missing={missing}, extra={extra})"
-            )
-        ordered = [merged[cue_id] for cue_id in expected_ids]
-        errors = _translation_quality_errors(
-            ordered,
-            expected_ids,
-            cues,
-        )
-        if errors:
-            raise RuntimeError(
-                "parallel translation failed global quality gate: "
-                + "; ".join(errors)
-            )
-        return ordered, completed_segments
 
     def translate_semantic_batches_parallel(
         self,
@@ -1521,7 +1225,8 @@ class MiniMaxClient:
                 break
         payload = {
             "task": (
-                "Read this evenly sampled English subtitle transcript and return "
+                "Read this evenly sampled source-language subtitle transcript, "
+                "detect its language, and return "
                 "only a compact Chinese translation style and terminology plan."
             ),
             "target_locale": target_locale,
@@ -1538,7 +1243,10 @@ class MiniMaxClient:
             "schema": {
                 "summary": "brief whole-video argument or narrative",
                 "terminology": [
-                    {"source": "English term", "target": "Simplified Chinese term"}
+                    {
+                        "source": "source-language term",
+                        "target": "Simplified Chinese term",
+                    }
                 ],
                 "speaker_tone": "brief voice and narrative tone",
                 "style_rules": ["brief shared translation rule"],
@@ -1608,13 +1316,13 @@ class MiniMaxClient:
 
         payload = {
             "task": (
-                "通读完整英文字幕，只生成供后续分批翻译共享的全局语义规划。"
+                "识别原文语言并通读完整源语言字幕，只生成供后续分批翻译共享的全局语义规划。"
                 "不要翻译每条字幕，不要输出长篇逐句内容。"
             ),
             "target_locale": target_locale,
             "rules": [
                 "summary 概括全文论证和叙事走向。",
-                "terminology 统一关键术语的英文原词和简体中文译法。",
+                "terminology 统一关键术语的原语言词形和简体中文译法。",
                 "speaker_tone 描述人物语气、节奏和叙述风格。",
                 "style_rules 给出后续所有批次共同遵守的中文表达规则。",
                 (
@@ -1637,7 +1345,7 @@ class MiniMaxClient:
             "schema": {
                 "summary": "whole-video semantic summary",
                 "terminology": [
-                    {"source": "English term", "target": "简体中文术语"}
+                    {"source": "source-language term", "target": "简体中文术语"}
                 ],
                 "speaker_tone": "speaker voice and narrative tone",
                 "style_rules": ["shared translation rule"],
@@ -1766,7 +1474,10 @@ class MiniMaxClient:
             "schema": {
                 "summary": "brief whole-video meaning and narrative",
                 "terminology": [
-                    {"source": "English term", "target": "Simplified Chinese term"}
+                    {
+                        "source": "source-language term",
+                        "target": "Simplified Chinese term",
+                    }
                 ],
                 "speaker_tone": "brief voice and narrative tone",
                 "style_rules": ["brief shared translation rule"],
@@ -2192,7 +1903,7 @@ class MiniMaxClient:
                     ),
                     (
                         "允许为保持句子完整而把跨块的句法成分分配到正确的字幕块"
-                        "（例如英文句子的谓语位于后续块时，中文可提前补全到前一块），"
+                        "（例如原语言句子的谓语位于后续块时，中文可提前补全到前一块），"
                         "每个 id 仍恰好返回一条译文，且相邻块不得重复同一段中文。"
                     ),
                     "术语、人物语气和中文风格必须服从 global_plan。",
@@ -2229,7 +1940,7 @@ class MiniMaxClient:
                     )
                 if "adjacent translation overlap" in str(last_error):
                     repair_instruction += (
-                        " 上次把同一段中文重复放进了相邻字幕块；请根据英文承接"
+                        " 上次把同一段中文重复放进了相邻字幕块；请根据原语言承接"
                         "关系重新分配译文，每个语义片段只出现一次。"
                     )
                 payload["contract_repair"] = {
@@ -2534,8 +2245,8 @@ class MiniMaxClient:
             else self.transport
         )
         endpoint = self.stream_endpoint if stream else self.endpoint
-        response = None
         attempt_limit = max_attempts or self.max_transient_attempts
+        last_transient_error: MiniMaxTransientError | None = None
         for attempt in range(attempt_limit):
             try:
                 response = transport(
@@ -2547,40 +2258,45 @@ class MiniMaxClient:
                     payload,
                     timeout_seconds or self.timeout_seconds,
                 )
-                break
-            except MiniMaxTransientError:
+                base_resp = response.get("base_resp") or {}
+                if int(base_resp.get("status_code", 0)) != 0:
+                    raise RuntimeError(
+                        "MiniMax provider error: "
+                        f"{base_resp.get('status_msg', 'unknown error')}"
+                    )
+                try:
+                    content = response["choices"][0]["message"]["content"]
+                except (KeyError, IndexError, TypeError) as exc:
+                    raise MiniMaxTransientError(
+                        "MiniMax response has no "
+                        "choices[0].message.content"
+                    ) from exc
+                if not isinstance(content, str) or not strip_thinking(content):
+                    choice = (
+                        response.get("choices", [{}])[0]
+                        if isinstance(response.get("choices"), list)
+                        and response.get("choices")
+                        else {}
+                    )
+                    finish_reason = choice.get("finish_reason") or "unknown"
+                    usage = response.get("usage") or {}
+                    completion_tokens = usage.get("completion_tokens")
+                    raise MiniMaxTransientError(
+                        "MiniMax response has no usable content "
+                        f"(finish_reason={finish_reason}, "
+                        f"completion_tokens={completion_tokens})"
+                    )
+                self.last_completion_content = content
+                self._completion_local.content = content
+                return content
+            except MiniMaxTransientError as exc:
+                last_transient_error = exc
                 if attempt + 1 >= attempt_limit:
                     raise
                 time.sleep(min(5.0 * (2**attempt), 60.0))
-        if response is None:
-            raise RuntimeError("MiniMax request ended without a response")
-        base_resp = response.get("base_resp") or {}
-        if int(base_resp.get("status_code", 0)) != 0:
-            raise RuntimeError(
-                f"MiniMax provider error: {base_resp.get('status_msg', 'unknown error')}"
-            )
-        try:
-            content = response["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise RuntimeError("MiniMax response has no choices[0].message.content") from exc
-        if not isinstance(content, str) or not strip_thinking(content):
-            choice = (
-                response.get("choices", [{}])[0]
-                if isinstance(response.get("choices"), list)
-                and response.get("choices")
-                else {}
-            )
-            finish_reason = choice.get("finish_reason") or "unknown"
-            usage = response.get("usage") or {}
-            completion_tokens = usage.get("completion_tokens")
-            raise RuntimeError(
-                "MiniMax response has no usable content "
-                f"(finish_reason={finish_reason}, "
-                f"completion_tokens={completion_tokens})"
-            )
-        self.last_completion_content = content
-        self._completion_local.content = content
-        return content
+        raise RuntimeError(
+            "MiniMax request ended without a response"
+        ) from last_transient_error
 
     def _http_transport(
         self,

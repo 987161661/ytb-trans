@@ -460,6 +460,31 @@ class MiniMaxAdapterTest(unittest.TestCase):
         self.assertTrue(client.probe()["generation_verified"])
         self.assertEqual(attempts, 2)
 
+    def test_missing_choices_response_is_retried_as_transient(self) -> None:
+        attempts = 0
+
+        def transport(_endpoint, _headers, _payload, _timeout):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return {"base_resp": {"status_code": 0}}
+            return {
+                "choices": [{"message": {"content": "OK"}}],
+                "base_resp": {"status_code": 0},
+            }
+
+        client = MiniMaxClient(
+            api_key="key",
+            region="cn",
+            max_transient_attempts=2,
+            transport=transport,
+        )
+        with patch("transfer_hub.adapters.minimax.time.sleep"):
+            result = client.probe()
+
+        self.assertTrue(result["generation_verified"])
+        self.assertEqual(attempts, 2)
+
     def test_json_generation_survives_a_sustained_transient_transport_burst(
         self,
     ) -> None:
@@ -566,6 +591,27 @@ class MiniMaxAdapterTest(unittest.TestCase):
             prompt="Return boundary IDs.",
         )
 
+        self.assertEqual(parsed, [7, 19, 31])
+        self.assertEqual(raw, "[7, 19, 31]")
+
+    def test_json_generation_retries_without_stream_after_empty_stream(self) -> None:
+        client = MiniMaxClient(api_key="key", region="cn")
+        transports: list[bool] = []
+
+        def complete(_messages, **kwargs):
+            streaming = bool(kwargs.get("stream"))
+            transports.append(streaming)
+            if streaming:
+                raise MiniMaxTransientError("MiniMax stream returned no content")
+            return "[7, 19, 31]"
+
+        with patch.object(client, "_complete", side_effect=complete):
+            parsed, raw = client.generate_json_value_candidate(
+                system="Return JSON.",
+                prompt="Return boundary IDs.",
+            )
+
+        self.assertEqual(transports, [True, False])
         self.assertEqual(parsed, [7, 19, 31])
         self.assertEqual(raw, "[7, 19, 31]")
 

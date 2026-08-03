@@ -19,24 +19,284 @@ from transfer_hub.dubbing.contracts import (
     SubtitleCue,
 )
 from transfer_hub.dubbing.master_script import write_chinese_master_script
-from transfer_hub.dubbing.subtitles import format_srt, parse_srt
-from transfer_hub.dubbing.voxcpm import (
-    VOXCPM_REFERENCE_PROTOCOL,
-    VoxCPMReferencePipeline,
-    VoxCPMServiceClient,
-    _phonetic_cer,
-    build_reference_sentences,
-    choose_reference_indices,
-    exclude_cues_outside_media,
-    replace_low_quality_references_same_speaker,
-    validate_semantic_continuity,
-    validate_timeline_alignment,
-)
 from transfer_hub.dubbing.semantic_speech import (
+    FrozenMasterSemanticSpeechPlanner,
     SEMANTIC_SPEECH_PLAN_PROTOCOL,
     build_semantic_speech_tokens,
     build_reference_sentences_from_model_boundaries,
 )
+from transfer_hub.dubbing.subtitles import format_srt, parse_srt
+from transfer_hub.dubbing.voxcpm import (
+    ReferenceSentence,
+    VOXCPM_REFERENCE_PROTOCOL,
+    VoxCPMReferencePipeline,
+    VoxCPMServiceClient,
+    _phonetic_cer,
+    build_continuous_performance_units,
+    build_reference_sentences,
+    choose_reference_indices,
+    exclude_display_only_reference_sentences,
+    exclude_cues_outside_media,
+    exclude_incomplete_trailing_fragment,
+    inherit_adjacent_speaker_ids,
+    reconcile_spoken_semantic_units,
+    replace_low_quality_references_same_speaker,
+    validate_assembled_semantic_continuity,
+    validate_semantic_continuity,
+    validate_timeline_alignment,
+)
+
+
+def test_continuous_performance_units_merge_same_speaker_before_tts() -> None:
+    sentences = [
+        _reference_sentence(
+            "sentence-0001", 0, 6_000, "第一句。", "第一句。"
+        ),
+        _reference_sentence(
+            "sentence-0002", 6_200, 12_500, "第二句。", "第二句。"
+        ),
+        _reference_sentence(
+            "sentence-0003", 12_700, 18_000, "第三句。", "第三句。"
+        ),
+    ]
+
+    performances, speakers, members = build_continuous_performance_units(
+        sentences,
+        ["speaker_1", "speaker_1", "speaker_1"],
+    )
+
+    assert len(performances) == 2
+    assert performances[0].display_text == "第一句。第二句。"
+    assert performances[0].spoken_text == "第一句。第二句。"
+    assert performances[0].cue_ids == (1, 2)
+    assert speakers == ["speaker_1", "speaker_1"]
+    assert members == [
+        ("sentence-0001", "sentence-0002"),
+        ("sentence-0003",),
+    ]
+
+
+def test_continuous_performance_keeps_cross_cue_m_theory_atomic(
+    tmp_path,
+) -> None:
+    source = [
+        SubtitleCue(1, 929_839, 934_880, "with eleven dimensions m"),
+        SubtitleCue(2, 938_839, 941_839, "theory"),
+    ]
+    master = [
+        SubtitleCue(1, 929_839, 934_880, "具有十一个维度的M"),
+        SubtitleCue(2, 938_839, 941_839, "理论。"),
+    ]
+    semantic_plan = FrozenMasterSemanticSpeechPlanner().plan(
+        source,
+        master,
+        tmp_path,
+    )
+
+    sentences = build_reference_sentences_from_model_boundaries(
+        source,
+        master,
+        semantic_plan["end_token_ids"],
+    )
+
+    assert len(sentences) == 1
+    assert sentences[0].spoken_text == "具有十一个维度的M理论。"
+
+
+def test_continuous_performance_units_never_cross_speakers() -> None:
+    sentences = [
+        _reference_sentence(
+            "sentence-0001", 0, 5_000, "甲。", "甲。"
+        ),
+        _reference_sentence(
+            "sentence-0002", 5_100, 10_000, "乙。", "乙。"
+        ),
+    ]
+
+    performances, speakers, members = build_continuous_performance_units(
+        sentences,
+        ["speaker_1", "speaker_2"],
+    )
+
+    assert [item.display_text for item in performances] == ["甲。", "乙。"]
+    assert speakers == ["speaker_1", "speaker_2"]
+    assert members == [("sentence-0001",), ("sentence-0002",)]
+
+
+def _reference_sentence(
+    sentence_id: str,
+    start_ms: int,
+    end_ms: int,
+    display_text: str,
+    spoken_text: str,
+    *,
+    continues_previous: bool = False,
+) -> ReferenceSentence:
+    return ReferenceSentence(
+        sentence_id=sentence_id,
+        semantic_sentence_id=sentence_id,
+        continues_previous=continues_previous,
+        cue_ids=(int(sentence_id.rsplit("-", 1)[-1]),),
+        start_ms=start_ms,
+        end_ms=end_ms,
+        source_text=f"source {sentence_id}",
+        display_text=display_text,
+        spoken_text=spoken_text,
+    )
+
+
+def test_spoken_semantic_reconciliation_merges_mid_word_fragments() -> None:
+    sentences = [
+        _reference_sentence("sentence-0001", 0, 1_000, "三个关", "三个关"),
+        _reference_sentence(
+            "sentence-0002",
+            1_000,
+            2_000,
+            "键步骤。",
+            "键步骤。",
+            continues_previous=True,
+        ),
+    ]
+
+    reconciled = reconcile_spoken_semantic_units(sentences)
+
+    assert len(reconciled) == 1
+    assert reconciled[0].display_text == "三个关键步骤。"
+    assert reconciled[0].spoken_text == "三个关键步骤。"
+    assert reconciled[0].cue_ids == (1, 2)
+
+
+def test_spoken_semantic_reconciliation_resets_stale_continuation_flags() -> None:
+    sentences = [
+        _reference_sentence("sentence-0001", 0, 1_000, "第一句", "第一句。"),
+        _reference_sentence(
+            "sentence-0002",
+            1_000,
+            2_000,
+            "第二句",
+            "第二句。",
+            continues_previous=True,
+        ),
+    ]
+
+    reconciled = reconcile_spoken_semantic_units(sentences)
+
+    assert len(reconciled) == 2
+    assert reconciled[1].continues_previous is False
+
+
+def test_spoken_semantic_reconciliation_marks_long_continuation_with_comma() -> None:
+    sentences = [
+        _reference_sentence(
+            f"sentence-{index:04d}",
+            (index - 1) * 1_000,
+            index * 1_000,
+            text,
+            text,
+            continues_previous=index > 1,
+        )
+        for index, text in enumerate(("甲", "乙", "丙", "丁。"), start=1)
+    ]
+
+    reconciled = reconcile_spoken_semantic_units(sentences)
+
+    assert [item.spoken_text for item in reconciled] == ["甲乙丙，", "丁。"]
+    assert reconciled[1].continues_previous is True
+
+
+def test_assembled_continuity_uses_actual_normalized_audio_end() -> None:
+    sentences = [
+        _reference_sentence("sentence-0001", 0, 1_000, "甲", "甲，"),
+        _reference_sentence(
+            "sentence-0002",
+            1_000,
+            2_000,
+            "乙。",
+            "乙。",
+            continues_previous=True,
+        ),
+    ]
+    utterances = [
+        DubbingUtterance(
+            utterance_id=item.sentence_id,
+            cue_ids=item.cue_ids,
+            speaker_id="technical-timeline-channel",
+            role="",
+            spoken_text=item.spoken_text,
+            subtitle_text=item.display_text,
+            original_start_ms=item.start_ms,
+            original_end_ms=item.end_ms,
+            elastic_start_ms=item.start_ms,
+            elastic_end_ms=item.end_ms,
+            emotion="",
+            speech_rate=1.0,
+            energy=0.0,
+            relative_pitch=0.0,
+            pause_ms=0,
+            cloud_voice_id="",
+            local_voice_ref="",
+            continues_previous=item.continues_previous,
+        )
+        for item in sentences
+    ]
+    scheduled = [
+        ScheduledUtterance(utterances[0], 0, 900, 0),
+        ScheduledUtterance(utterances[1], 1_000, 2_000, 0),
+    ]
+
+    violations = validate_assembled_semantic_continuity(
+        sentences,
+        scheduled,
+        {
+            "placements": [
+                {
+                    "start_ms": 0,
+                    "audio_end_ms": 900,
+                    "audible_start_ms": 0,
+                    "audible_end_ms": 500,
+                },
+                {
+                    "start_ms": 1_000,
+                    "audio_end_ms": 2_000,
+                    "audible_start_ms": 1_000,
+                    "audible_end_ms": 2_000,
+                },
+            ]
+        },
+    )
+
+    assert violations == [
+        {
+            "left": "sentence-0001",
+            "right": "sentence-0002",
+            "reason": "assembled_audio_gap",
+            "gap_ms": 500,
+            "allowed_ms": 350,
+        }
+    ]
+
+
+def test_voxcpm_json_write_retries_transient_windows_replace_denial(
+    tmp_path, monkeypatch
+) -> None:
+    output = tmp_path / "receipt.json"
+    temporary = output.with_suffix(".json.part")
+    original_replace = Path.replace
+    attempts = 0
+
+    def flaky_replace(path: Path, target: Path):
+        nonlocal attempts
+        if path == temporary and attempts < 2:
+            attempts += 1
+            raise PermissionError(5, "Access is denied", str(target))
+        return original_replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", flaky_replace)
+
+    voxcpm_module._write_json(output, {"ok": True})
+
+    assert attempts == 2
+    assert json.loads(output.read_text(encoding="utf-8")) == {"ok": True}
 
 
 def test_voxcpm_sentences_align_source_and_master_without_speaker_metadata() -> None:
@@ -315,16 +575,146 @@ def test_semantic_sentence_heads_reset_timeline_instead_of_accumulating_advance(
         2_350,
         4_761,
         7_172,
-        11_000,
-        14_000,
+        9_583,
+        11_994,
     ]
     assert (
         validate_timeline_alignment(
             overlinked_sentences,
             overlinked,
+            max_segment_advance_ms=(
+                voxcpm_module.DubbingScheduler()
+                .max_continuation_head_advance_ms
+            ),
         )
         == []
     )
+
+
+def test_drift_recovery_preserves_continuation_gap_budget() -> None:
+    def utterance(
+        utterance_id: str,
+        start_ms: int,
+        end_ms: int,
+        *,
+        continues_previous: bool,
+    ) -> DubbingUtterance:
+        return DubbingUtterance(
+            utterance_id=utterance_id,
+            cue_ids=(1,),
+            speaker_id="technical-timeline-channel",
+            role="",
+            spoken_text="测试",
+            subtitle_text="测试",
+            original_start_ms=start_ms,
+            original_end_ms=end_ms,
+            elastic_start_ms=start_ms,
+            elastic_end_ms=end_ms,
+            emotion="",
+            speech_rate=1.0,
+            energy=0.0,
+            relative_pitch=0.0,
+            pause_ms=0,
+            cloud_voice_id="",
+            local_voice_ref="",
+            continues_previous=continues_previous,
+        )
+
+    utterances = [
+        utterance("sentence-0001", 0, 1_000, continues_previous=False),
+        utterance("sentence-0002", 2_000, 3_000, continues_previous=True),
+    ]
+    scheduled = voxcpm_module.DubbingScheduler()._schedule_uniform_tempo_block(
+        [],
+        utterances,
+        [500, 500],
+        global_start=0,
+        all_utterances=utterances,
+        video_duration_ms=5_000,
+        tempo=1.0,
+        continuation_gap_limits_ms=[0, 100],
+    )
+
+    assert scheduled is not None
+    assert [item.start_ms for item in scheduled] == [0, 600]
+
+
+def test_terminal_utterance_moves_only_as_far_as_needed_before_video_end() -> None:
+    def item(utterance_id, start_ms, end_ms):
+        return DubbingUtterance(
+            utterance_id=utterance_id,
+            cue_ids=(1,),
+            speaker_id="technical-timeline-channel",
+            role="",
+            spoken_text="测试",
+            subtitle_text="测试",
+            original_start_ms=start_ms,
+            original_end_ms=end_ms,
+            elastic_start_ms=start_ms,
+            elastic_end_ms=end_ms,
+            emotion="",
+            speech_rate=1.0,
+            energy=0.0,
+            relative_pitch=0.0,
+            pause_ms=0,
+            cloud_voice_id="",
+            local_voice_ref="",
+            continues_previous=False,
+        )
+
+    scheduled = voxcpm_module.DubbingScheduler(tempo_max=1.5).schedule(
+        [item("previous", 332_360, 343_440), item("terminal", 350_800, 350_900)],
+        [10_620, 860],
+        video_duration_ms=350_900,
+    )
+
+    assert scheduled[-1].start_ms == 350_327
+    assert scheduled[-1].end_ms == 350_900
+    assert scheduled[-1].tempo == 1.5
+
+
+def test_terminal_dense_block_reclaims_same_speaker_pauses() -> None:
+    spans = [
+        (0, 1_000),
+        (1_000, 5_000),
+        (5_000, 8_000),
+        (8_000, 11_000),
+        (11_000, 12_000),
+        (12_000, 13_000),
+    ]
+    durations = [1_920, 4_805, 3_680, 2_964, 2_400, 1_174]
+    utterances = [
+        DubbingUtterance(
+            utterance_id=f"outro-{index}",
+            cue_ids=(index,),
+            speaker_id="technical-timeline-channel",
+            role="",
+            spoken_text="测试",
+            subtitle_text="测试",
+            original_start_ms=start_ms,
+            original_end_ms=end_ms,
+            elastic_start_ms=start_ms,
+            elastic_end_ms=end_ms,
+            emotion="",
+            speech_rate=1.0,
+            energy=0.0,
+            relative_pitch=0.0,
+            pause_ms=0,
+            cloud_voice_id="",
+            local_voice_ref="",
+            continues_previous=False,
+        )
+        for index, (start_ms, end_ms) in enumerate(spans)
+    ]
+
+    scheduled = voxcpm_module.DubbingScheduler(tempo_max=1.5).schedule(
+        utterances,
+        durations,
+        video_duration_ms=13_296,
+    )
+
+    assert scheduled[-1].end_ms == 13_296
+    assert max(item.tempo for item in scheduled) <= 1.5
 
 
 def test_voxcpm_excludes_modified_music_annotation_from_speech() -> None:
@@ -373,6 +763,52 @@ def test_voxcpm_excludes_cues_that_end_after_the_real_media() -> None:
     assert excluded == {2: "outside_media_duration"}
 
 
+def test_voxcpm_excludes_only_detached_unfinished_media_tail() -> None:
+    source = [
+        SubtitleCue(1, 0, 1_000, "A complete sentence."),
+        SubtitleCue(2, 20_000, 20_305, "you"),
+    ]
+    master = [
+        SubtitleCue(1, 0, 1_000, "一个完整句子。"),
+        SubtitleCue(2, 20_000, 20_305, "你"),
+    ]
+
+    kept_source, kept_master, excluded = (
+        exclude_incomplete_trailing_fragment(
+            source,
+            master,
+            media_duration_ms=20_305,
+        )
+    )
+
+    assert [cue.index for cue in kept_source] == [1]
+    assert [cue.index for cue in kept_master] == [1]
+    assert excluded == {2: "incomplete_trailing_fragment"}
+
+
+def test_voxcpm_keeps_short_complete_media_tail() -> None:
+    source = [
+        SubtitleCue(1, 0, 1_000, "A complete sentence."),
+        SubtitleCue(2, 20_000, 20_305, "Bye."),
+    ]
+    master = [
+        SubtitleCue(1, 0, 1_000, "一个完整句子。"),
+        SubtitleCue(2, 20_000, 20_305, "再见。"),
+    ]
+
+    kept_source, kept_master, excluded = (
+        exclude_incomplete_trailing_fragment(
+            source,
+            master,
+            media_duration_ms=20_305,
+        )
+    )
+
+    assert [cue.index for cue in kept_source] == [1, 2]
+    assert [cue.index for cue in kept_master] == [1, 2]
+    assert excluded == {}
+
+
 def test_voxcpm_phonetic_cer_accepts_homophones_not_different_words() -> None:
     assert _phonetic_cer("它们活了下来", "他们活了下来") == 0
     assert _phonetic_cer("形似鼩鼱", "形似贫穷") > 0.02
@@ -391,6 +827,19 @@ class _FakeVoxClient:
             "cache_hit": False,
             "prompt_cache_hit": len(self.calls) > 1,
         }
+
+
+class _PhasedVoxClient(_FakeVoxClient):
+    def __init__(self, events) -> None:
+        super().__init__()
+        self.events = events
+
+    def synthesize_batch(self, requests):
+        results = []
+        for request in requests:
+            self.events.append(("synthesize", request["target_text"]))
+            results.append(super().synthesize(**request))
+        return results
 
 
 class _TimingRetryVoxClient:
@@ -429,6 +878,40 @@ class _FakeAnalyzer:
             "clipped": False,
             "long_silence_ms": 0,
         }
+
+
+class _PhasedAnalyzer(_FakeAnalyzer):
+    def __init__(self, events) -> None:
+        self.events = events
+
+    def validate_speech(self, audio_path, expected_text):
+        self.events.append(("validate", expected_text))
+        return super().validate_speech(audio_path, expected_text)
+
+
+class _FastAnalyzer(_FakeAnalyzer):
+    def __init__(self, *, corrupt_second: bool = False) -> None:
+        self.corrupt_second = corrupt_second
+        self.transcribe_calls: list[str] = []
+        self.validation_calls: list[str] = []
+
+    def transcribe(self, audio_path, *, language="zh"):
+        del language
+        self.transcribe_calls.append(audio_path.stem)
+        is_second = audio_path.stem.endswith("0002")
+        text = "错误" if self.corrupt_second and is_second else (
+            "乙" if is_second else "甲"
+        )
+        return {
+            "transcript": text,
+            "words": [
+                {"text": text, "start_ms": 0, "end_ms": 400},
+            ],
+        }
+
+    def validate_speech(self, audio_path, expected_text):
+        self.validation_calls.append(expected_text)
+        return super().validate_speech(audio_path, expected_text)
 
 
 class _TailOnlyAnalyzer:
@@ -606,14 +1089,201 @@ def test_voxcpm_uses_model_boundaries_and_voice_only_never_muxes(tmp_path) -> No
     )
     assert semantic_planner.calls == 1
     assert [call["target_text"] for call in client.calls] == [
-        "真实位置。",
-        "下面是模拟画面。",
+        "真实位置。下面是模拟画面。",
     ]
+    assert plan["performance_plan_protocol"] == (
+        voxcpm_module.VOXCPM_PERFORMANCE_PLAN_PROTOCOL
+    )
+    assert plan["sentences"][0]["performance_unit_count"] == 2
     assert result["voice_only"] is True
     assert result["outputs"]["dubbed_video"] == ""
     assert result["mix"]["skipped"] is True
     assert not (workdir / "video_with_tts.mp4").exists()
     assert plan["semantic_source"] == SEMANTIC_SPEECH_PLAN_PROTOCOL
+
+
+def test_voxcpm_generates_first_pass_before_validation_and_reports_phases(
+    tmp_path,
+) -> None:
+    settings = replace(
+        load_settings("config.example.toml"),
+        root=tmp_path,
+        voxcpm_min_reference_ms=1,
+        voxcpm_min_reference_rms=0.0,
+    )
+    workdir = tmp_path / "localization"
+    workdir.mkdir()
+    source_srt = tmp_path / "source.srt"
+    target_srt = workdir / "target_language_srt.srt"
+    source_srt.write_text(
+        format_srt(
+            [SubtitleCue(1, 0, 4_000, "First sentence. Second sentence.")]
+        ),
+        encoding="utf-8",
+    )
+    target_srt.write_text(
+        format_srt([SubtitleCue(1, 0, 4_000, "甲。乙。")]),
+        encoding="utf-8",
+    )
+    write_chinese_master_script(
+        parse_srt(target_srt.read_text(encoding="utf-8")),
+        workdir / "chinese_master_script.json",
+    )
+    source_audio = workdir / "speech.wav"
+    video = workdir / "origin_video.mp4"
+    _write_wav(source_audio, duration_ms=4_000)
+    video.write_bytes(b"video")
+    events = []
+    client = _PhasedVoxClient(events)
+    pipeline = VoxCPMReferencePipeline(
+        settings,
+        client=client,
+        analyzer=_PhasedAnalyzer(events),
+        assembler=_NoMuxAssembler(),
+        semantic_speech_planner=_FakeSemanticSpeechPlanner(
+            lambda tokens: [tokens[1].token_id, tokens[-1].token_id]
+        ),
+    )
+
+    result = pipeline.run(
+        target_srt,
+        source_srt,
+        video,
+        source_audio,
+        workdir,
+        background_audio=None,
+        voice_only=True,
+        synthesis_resource_acquire=lambda: events.append(("acquire", "")),
+        synthesis_resource_release=lambda: events.append(("release", "")),
+    )
+
+    assert [event[0] for event in events] == [
+        "acquire",
+        "synthesize",
+        "release",
+        "validate",
+    ]
+    assert result["execution_strategy"] == (
+        "continuous-performance-blocks-first-pass-v2"
+    )
+    assert set(result["phase_timings_seconds"]) >= {
+        "reference_extraction",
+        "initial_synthesis",
+        "validation_and_recovery",
+        "assembly_and_mix",
+    }
+
+
+def test_semantic_sound_only_unit_is_removed_after_mixed_cue_split() -> None:
+    sentences = [
+        ReferenceSentence(
+            sentence_id="semantic-unit-0001",
+            semantic_sentence_id="semantic-unit-0001",
+            continues_previous=False,
+            cue_ids=(1,),
+            start_ms=0,
+            end_ms=800,
+            source_text="Enable it.",
+            display_text="开启。",
+            spoken_text="开启。",
+        ),
+        ReferenceSentence(
+            sentence_id="semantic-unit-0002",
+            semantic_sentence_id="semantic-unit-0002",
+            continues_previous=False,
+            cue_ids=(1,),
+            start_ms=800,
+            end_ms=1_500,
+            source_text="[mechanism running]",
+            display_text="[机构运转声]",
+            spoken_text="[机构运转声]",
+        ),
+    ]
+
+    kept, excluded = exclude_display_only_reference_sentences(sentences)
+
+    assert [item.sentence_id for item in kept] == ["semantic-unit-0001"]
+    assert excluded == ["semantic-unit-0002"]
+
+
+@pytest.mark.parametrize(
+    ("corrupt_second", "expected_batch", "expected_fallbacks"),
+    [(False, 2, []), (True, 1, ["乙。"])],
+)
+def test_voxcpm_fast_asr_accepts_clear_segments_and_only_falls_back_uncertain_ones(
+    tmp_path,
+    corrupt_second,
+    expected_batch,
+    expected_fallbacks,
+) -> None:
+    settings = replace(
+        load_settings("config.example.toml"),
+        root=tmp_path,
+        voxcpm_min_reference_ms=1,
+        voxcpm_min_reference_rms=0.0,
+    )
+    workdir = tmp_path / "localization"
+    workdir.mkdir()
+    source_srt = tmp_path / "source.srt"
+    target_srt = workdir / "target_language_srt.srt"
+    source_srt.write_text(
+        format_srt(
+            [
+                SubtitleCue(1, 0, 1_900, "First."),
+                SubtitleCue(2, 2_000, 4_000, ">> Second."),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    target_srt.write_text(
+        format_srt(
+            [
+                SubtitleCue(1, 0, 1_900, "甲。"),
+                SubtitleCue(2, 2_000, 4_000, "乙。"),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    write_chinese_master_script(
+        parse_srt(target_srt.read_text(encoding="utf-8")),
+        workdir / "chinese_master_script.json",
+    )
+    source_audio = workdir / "speech.wav"
+    video = workdir / "origin_video.mp4"
+    _write_wav(source_audio, duration_ms=4_000)
+    video.write_bytes(b"video")
+    analyzer = _FastAnalyzer(corrupt_second=corrupt_second)
+    pipeline = VoxCPMReferencePipeline(
+        settings,
+        client=_FakeVoxClient(),
+        analyzer=analyzer,
+        assembler=_NoMuxAssembler(),
+        semantic_speech_planner=_FakeSemanticSpeechPlanner(
+            lambda tokens: [tokens[1].token_id, tokens[-1].token_id]
+        ),
+    )
+
+    result = pipeline.run(
+        target_srt,
+        source_srt,
+        video,
+        source_audio,
+        workdir,
+        background_audio=None,
+        voice_only=True,
+    )
+
+    assert result["fast_validation_accepted_segments"] == expected_batch
+    assert result["forced_alignment_fallback_segments"] == len(
+        expected_fallbacks
+    )
+    assert result["fast_validation_asr_calls"] == 2
+    assert analyzer.transcribe_calls == [
+        "semantic-unit-0001",
+        "semantic-unit-0002",
+    ]
+    assert analyzer.validation_calls == expected_fallbacks
+    assert result["phase_timings_seconds"]["fast_asr_validation"] >= 0
 
 
 def test_voxcpm_pipeline_falls_back_and_skips_a_valid_completed_run(
@@ -629,11 +1299,11 @@ def test_voxcpm_pipeline_falls_back_and_skips_a_valid_completed_run(
     workdir.mkdir()
     source_cues = [
         SubtitleCue(1, 0, 400, "Hello."),
-        SubtitleCue(2, 1000, 3000, "World."),
+        SubtitleCue(2, 2000, 3000, "World."),
     ]
     master_cues = [
         SubtitleCue(1, 0, 400, "你好。"),
-        SubtitleCue(2, 1000, 3000, "世界。"),
+        SubtitleCue(2, 2000, 3000, "世界。"),
     ]
     source_srt = tmp_path / "source.srt"
     target_srt = workdir / "target_language_srt.srt"
@@ -709,11 +1379,11 @@ def test_voxcpm_retries_semantically_valid_audio_that_breaks_timeline(
     workdir.mkdir()
     source_cues = [
         SubtitleCue(1, 0, 1000, "First."),
-        SubtitleCue(2, 1000, 2000, "Second."),
+        SubtitleCue(2, 2300, 3300, "Second."),
     ]
     master_cues = [
         SubtitleCue(1, 0, 1000, "第一句。"),
-        SubtitleCue(2, 1000, 2000, "第二句。"),
+        SubtitleCue(2, 2300, 3300, "第二句。"),
     ]
     source_srt = tmp_path / "source.srt"
     target_srt = workdir / "target_language_srt.srt"
@@ -842,12 +1512,25 @@ def test_voxcpm_server_deduplicates_active_synthesis_jobs(
     release.set()
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
-        completed = server.synthesis_job("same-job")
+        completed = server.synthesis_job(first["job_id"])
         if completed["status"] == "succeeded":
             break
         time.sleep(0.01)
     assert completed["receipt"]["input_hash"] == "same-job"
     assert calls == 1
+
+    different_output = request.model_copy(
+        update={"output_path": str(tmp_path / "other-output.wav")}
+    )
+    third = server.submit_synthesis_job(different_output)
+    assert third["job_id"] != first["job_id"]
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        completed = server.synthesis_job(third["job_id"])
+        if completed["status"] == "succeeded":
+            break
+        time.sleep(0.01)
+    assert calls == 2
     server._SYNTHESIS_EXECUTOR.shutdown(wait=True)
 
 
@@ -920,6 +1603,66 @@ def test_voxcpm_client_polls_long_running_job_instead_of_waiting_on_request(
 
     assert result["input_hash"] == "job-hash"
     assert http_client.status_polls == 1
+
+
+class _BatchPollingHttpClient:
+    def __init__(self):
+        self.events = []
+
+    def get(self, path):
+        if path == "/health":
+            return _FakeHttpResponse(
+                {"protocol": VOXCPM_REFERENCE_PROTOCOL}
+            )
+        job_id = path.rsplit("/", 1)[-1]
+        self.events.append(("poll", job_id))
+        return _FakeHttpResponse(
+            {
+                "ok": True,
+                "job_id": job_id,
+                "status": "succeeded",
+                "receipt": {
+                    "ok": True,
+                    "protocol": VOXCPM_REFERENCE_PROTOCOL,
+                    "input_hash": job_id,
+                },
+            }
+        )
+
+    def post(self, path, *, json):
+        assert path == "/v1/synthesis-jobs"
+        job_id = json["input_hash"]
+        self.events.append(("submit", job_id))
+        return _FakeHttpResponse(
+            {"ok": True, "job_id": job_id, "status": "queued"}
+        )
+
+
+def test_voxcpm_client_queues_whole_batch_before_polling(tmp_path) -> None:
+    settings = replace(load_settings("config.example.toml"), root=tmp_path)
+    http_client = _BatchPollingHttpClient()
+    client = VoxCPMServiceClient(settings, client=http_client)
+    requests = [
+        {
+            "input_hash": f"job-{index}",
+            "target_text": f"文本{index}",
+            "prompt_text": f"prompt {index}",
+            "reference_path": tmp_path / f"reference-{index}.wav",
+            "output_path": tmp_path / f"output-{index}.wav",
+            "target_duration_ms": 1_000,
+            "use_prompt_cache": False,
+        }
+        for index in range(2)
+    ]
+
+    results = client.synthesize_batch(requests)
+
+    assert [item["input_hash"] for item in results] == ["job-0", "job-1"]
+    assert http_client.events[:2] == [
+        ("submit", "job-0"),
+        ("submit", "job-1"),
+    ]
+    assert {event[0] for event in http_client.events[2:]} == {"poll"}
 
 
 def test_voxcpm_validation_cache_is_bound_to_validation_policy(
@@ -1210,6 +1953,51 @@ def test_speaker_for_span_picks_most_overlapping_turn() -> None:
     assert (
         VoxCPMReferencePipeline._speaker_for_span(None, 0, 100) == ""
     )
+
+
+def test_missing_speaker_ids_only_inherit_unambiguous_neighbours() -> None:
+    resolved, count = inherit_adjacent_speaker_ids(
+        ["spk-a", "", "spk-a", "", ""]
+    )
+    assert resolved == ["spk-a"] * 5
+    assert count == 3
+
+    ambiguous, count = inherit_adjacent_speaker_ids(
+        ["spk-a", "", "spk-b"]
+    )
+    assert ambiguous == ["spk-a", "", "spk-b"]
+    assert count == 0
+
+
+def test_scheduler_reserves_media_end_guard_without_cropping() -> None:
+    utterance = DubbingUtterance(
+        utterance_id="tail",
+        cue_ids=(1,),
+        speaker_id="spk-a",
+        role="",
+        spoken_text="尾声",
+        subtitle_text="尾声",
+        original_start_ms=9_000,
+        original_end_ms=10_000,
+        elastic_start_ms=9_000,
+        elastic_end_ms=10_000,
+        emotion="",
+        speech_rate=1.0,
+        energy=0.0,
+        relative_pitch=0.0,
+        pause_ms=0,
+        cloud_voice_id="",
+        local_voice_ref="",
+        continues_previous=False,
+        input_hash="tail",
+    )
+
+    scheduled = voxcpm_module.DubbingScheduler(
+        tempo_max=1.5,
+        media_end_guard_ms=40,
+    ).schedule([utterance], [1_000], video_duration_ms=10_000)
+
+    assert scheduled[0].end_ms <= 9_960
 
 
 def test_speaker_analysis_caches_diarization_results(tmp_path) -> None:

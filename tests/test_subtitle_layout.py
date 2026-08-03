@@ -1,4 +1,6 @@
 from transfer_hub.dubbing.subtitles import (
+    is_display_only_annotation,
+    is_non_substantive_dialogue,
     normalize_srt_layout,
     parse_srt,
     reconcile_spoken_cues,
@@ -192,6 +194,41 @@ def test_reconcile_spoken_cues_excludes_annotation_split_across_rolling_cues():
     assert [cue.text for cue in spoken] == ["正常台词。"]
     assert [item.cue_id for item in audit] == [2, 3]
     assert all(item.mode == "non_speech_event" for item in audit)
+
+
+def test_display_only_annotation_accepts_sound_events_without_taxonomy() -> None:
+    assert is_display_only_annotation("[机械声][弹珠碰撞声]") is True
+    assert is_display_only_annotation("[弹珠滚动]") is True
+    assert is_display_only_annotation("（阴森的音乐）") is True
+    assert is_display_only_annotation("(欢快的电子打击乐)") is True
+    assert (
+        is_display_only_annotation(
+            "// 字幕翻译：Wintergatan Writers。欢迎加入 Discord。 //"
+        )
+        is True
+    )
+    assert (
+        is_display_only_annotation(
+            "// 字幕翻译：Wintergatan Writers。欢迎加入 Discord。 //",
+            include_slash_wrapped=False,
+        )
+        is False
+    )
+    assert is_display_only_annotation("括号外的正常对白") is False
+
+
+def test_lone_short_interjection_among_music_is_non_substantive() -> None:
+    cues = parse_srt(
+        "1\n00:00:00,000 --> 00:00:02,000\nHello [Music]\n\n"
+        "2\n00:00:03,000 --> 00:00:05,000\n[Music]\n"
+    )
+
+    assert is_non_substantive_dialogue(cues) is True
+    russian = parse_srt(
+        "1\n00:00:00,000 --> 00:00:02,000\nПривет [Музыка]\n\n"
+        "2\n00:00:03,000 --> 00:00:05,000\n[Музыка]\n"
+    )
+    assert is_non_substantive_dialogue(russian) is True
 
 
 def test_reconcile_spoken_cues_removes_display_only_speaker_label():

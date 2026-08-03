@@ -63,6 +63,20 @@ max_items = 100
 
 [tasks]
 lease_seconds = 900
+worker_concurrency = 5
+production_localization_concurrency = 4
+production_campaign_wip = 5
+production_campaign_queue_limit = 8
+campaign_tick_seconds = 5
+
+[resources]
+# 共享显卡按 GiB 预算调度；各阶段申报峰值估算，合计不得超过 20 GiB。
+gpu_memory_budget_gib = 20
+gpu_audio_separation_gib = 8
+gpu_dubbing_render_gib = 12
+# VoxCPM 校验阶段只保留模型常驻额度，合成时再原子扩容到上面的峰值。
+gpu_dubbing_resident_gib = 4
+gpu_cover_generation_gib = 8
 
 [minimax]
 # 中国区使用 cn，国际区使用 global；不要用同一密钥盲试两个区域。
@@ -80,12 +94,6 @@ vision_package = "minimax-coding-plan-mcp"
 vision_timeout_seconds = 120
 
 [subtitle_translation]
-# parallel-semantic uses one sampled high-speed editorial plan and translates
-# at most 32 cues per MiniMax-M3 batch with four-way recoverable parallelism.
-# recoverable-semantic keeps the legacy sequential workflow; the faster
-# token-segment-parallel experiment is retained for comparison only.
-strategy = "parallel-semantic"
-batch_tokens = 8000
 max_parallel = 4
 
 [krillinai]
@@ -93,58 +101,18 @@ repo_dir = "components/KrillinAI"
 executable = "components/KrillinAI/build/krillinai-cli.exe"
 origin_language = "en"
 target_language = "zh_cn"
-tts_voice = "male-qn-qingse"
 
-[minimax_tts]
-# 复用 [minimax] 对应区域和保存在系统凭据库中的 Token Plan Key。
-model = "speech-2.8-hd"
-voice_id = "male-qn-qingse"
-speed = 1.0
-volume = 1.0
-pitch = 0
-timeout_seconds = 120
-emotion = ""
-pronunciations = []
-
-[dubbing_v2]
-protocol = "voxcpm-reference-aligned-v2"
-# Keep V2 non-publishing until the shadow comparison and authorized blind
-# listening acceptance have passed. Change to "production" only after approval.
-rollout_mode = "shadow"
-speaker_limit = 4
+[dubbing]
 max_drift_seconds = 3.0
 post_tempo_min = 0.97
 post_tempo_max = 1.5
 asr_max_cer = 0.02
 tail_margin_ms = 80
-tts_concurrency = 4
-tts_rpm = 30
-primary_provider = "minimax-speech-2.8"
-fallback_provider = "indextts2"
 analysis_url = "http://127.0.0.1:8081"
 analysis_timeout_seconds = 360
-utterance_min_seconds = 4.0
-utterance_max_seconds = 12.0
-utterance_max_chars = 80
-join_gap_ms = 800
-quality_gate_version = "speech-integrity-gate-v2.2"
-cloud_voice_pool = [
-  "male-qn-qingse",
-  "female-shaonv",
-  "male-qn-jingying",
-  "female-yujie",
-]
-# 与 cloud_voice_pool 同序一一配对：低音男、高音女、低音男、高音女。
-local_voice_refs = [
-  "D:/LocalToolset/audio/runtime/synthetic_voices/host.wav",
-  "D:/LocalToolset/audio/runtime/synthetic_voices/guest_1.wav",
-  "D:/LocalToolset/audio/runtime/synthetic_voices/guest_2.wav",
-  "D:/LocalToolset/audio/runtime/synthetic_voices/guest_3.wav",
-]
 analysis_models = { gateway = "local-audio-analysis-v2.4-managed-bounded-asr", diarization = "sortformer-4spk-v1", asr = "qwen3-asr-0.6b", forced_aligner = "qwen3-forced-aligner-0.6b", emotion_events = "sensevoice-small" }
 sidechain_threshold = 0.08
 sidechain_ratio = 3.0
-
 [voxcpm]
 # Local reference-cloning backend. The process starts without loading the
 # model, keeps it resident after first use, and reuses prompt caches.
@@ -163,7 +131,7 @@ reference_rms_threshold = 2500.0
 # 使用音频分析服务的说话人识别结果做参考替换（失败时自动回退旧行为）。
 speaker_reference_fallback = true
 cfg_value = 2.0
-inference_timesteps = 10
+inference_timesteps = 20
 
 [audio_separator]
 # Fixed production stage: remove English narration while preserving BGM/SFX.
@@ -201,8 +169,8 @@ ai_enabled = false
 
 [localization]
 # 新任务默认使用的端到端本地化引擎。活动任务会冻结引擎、版本和配置指纹。
-default_engine = "native"
-native_profile = "native-production"
+default_engine = "youtome"
+youtome_profile = "youtome-production"
 quality_gate_version = "localization-quality-v1"
 
 [youdub]

@@ -10,12 +10,25 @@ from typing import Any, Mapping, Protocol
 
 from ..adapters.minimax import MiniMaxClient
 from .contracts import DubbingScript, stable_hash
+from .subtitles import strip_inline_display_annotations
 
 
-SPOKEN_TEXT_PROTOCOL = "minimax-pronunciation-plan-v12-master-only"
+SPOKEN_TEXT_PROTOCOL = "minimax-pronunciation-plan-v15-targeted-notation"
+SPOKEN_TEXT_NORMALIZATION_VERSION = (
+    "spoken-text-normalization-v3-inline-display-tags"
+)
 MASTER_SCRIPT_SPOKEN_TEXT_PROTOCOL = "master-script-spoken-text-v1"
-SPOKEN_TEXT_BATCH_SIZE = 32
+SPOKEN_TEXT_BATCH_SIZE = 16
 SPOKEN_TEXT_CONTEXT_SIZE = 2
+_PRONUNCIATION_NOTATION = re.compile(
+    r"[A-Za-z0-9]|[α-ωΑ-Ω]|[=+×÷*/^%<>≤≥±√∞∑∫π℃°]"
+)
+
+
+def requires_model_pronunciation(text: str) -> bool:
+    """Use the model only where written notation needs an audible reading."""
+
+    return bool(_PRONUNCIATION_NOTATION.search(str(text)))
 
 _CN_DIGITS = {
     "零": 0,
@@ -39,7 +52,8 @@ _CARDINAL_YEAR_RE = re.compile(
     r"(?:([零一二三四五六七八九])十)?"
     r"([零一二三四五六七八九]{0,2})年"
 )
-_DIGIT_YEAR_RE = re.compile(r"(\d{4})年")
+_DIGIT_YEAR_RE = re.compile(r"(?<!\d)(\d{3,4})年")
+_IDEOGRAPHIC_ZERO_YEAR_RE = re.compile(r"([一二三四五六七八九零〇]{3,4})年")
 
 
 def _parse_cardinal_year(groups: tuple[str, ...]) -> int | None:
@@ -90,7 +104,22 @@ def _normalize_year_readings(spoken_text: str) -> str:
         lambda match: f"{_digit_year_read(int(match.group(1)))}年",
         spoken_text,
     )
+    spoken_text = _IDEOGRAPHIC_ZERO_YEAR_RE.sub(
+        lambda match: f"{match.group(1).replace('〇', '零')}年",
+        spoken_text,
+    )
     return spoken_text
+
+
+def _normalize_tts_reading(spoken_text: str) -> str:
+    normalized = strip_inline_display_annotations(spoken_text)
+    normalized = _normalize_year_readings(normalized)
+    # VoxCPM can collapse an isolated 嘿 into 嗯 when the only source reference
+    # is extremely quiet.  黑 is an unambiguous, pronunciation-only carrier
+    # for the same audible syllable; the frozen display subtitle remains 嘿.
+    if normalized.strip() == "嘿":
+        return "黑"
+    return normalized
 
 
 class SpokenTextPlanner(Protocol):
@@ -322,6 +351,7 @@ class MiniMaxSpokenTextPlanner:
         input_hash = stable_hash(
             {
                 "protocol": SPOKEN_TEXT_PROTOCOL,
+                "normalization_version": SPOKEN_TEXT_NORMALIZATION_VERSION,
                 "model": self.minimax.model,
                 "script_protocol": script.protocol,
                 "semantic_segmentation_version": (
@@ -342,23 +372,32 @@ class MiniMaxSpokenTextPlanner:
         batch_dir = workdir / "spoken_text_batches"
         batch_dir.mkdir(parents=True, exist_ok=True)
         generation_calls = 0
-        reviewed: list[dict[str, str]] = []
-        batches = [
-            source[start : start + SPOKEN_TEXT_BATCH_SIZE]
-            for start in range(0, len(source), SPOKEN_TEXT_BATCH_SIZE)
+        reviewed_by_id: dict[str, str] = {}
+        model_source = [
+            item
+            for item in source
+            if requires_model_pronunciation(str(item["subtitle_text"]))
         ]
+        batches = [
+            model_source[start : start + SPOKEN_TEXT_BATCH_SIZE]
+            for start in range(0, len(model_source), SPOKEN_TEXT_BATCH_SIZE)
+        ]
+        source_positions = {
+            str(item["id"]): index for index, item in enumerate(source)
+        }
         for batch_index, batch_source in enumerate(batches, start=1):
-            batch_start = (batch_index - 1) * SPOKEN_TEXT_BATCH_SIZE
+            batch_start = source_positions[str(batch_source[0]["id"])]
             context_before = source[
                 max(0, batch_start - SPOKEN_TEXT_CONTEXT_SIZE) : batch_start
             ]
-            batch_end = batch_start + len(batch_source)
+            batch_end = source_positions[str(batch_source[-1]["id"])] + 1
             context_after = source[
                 batch_end : batch_end + SPOKEN_TEXT_CONTEXT_SIZE
             ]
             batch_hash = stable_hash(
                 {
                     "protocol": SPOKEN_TEXT_PROTOCOL,
+                    "normalization_version": SPOKEN_TEXT_NORMALIZATION_VERSION,
                     "model": self.minimax.model,
                     "script_protocol": script.protocol,
                     "quality_gate_version": script.quality_gate_version,
@@ -378,21 +417,32 @@ class MiniMaxSpokenTextPlanner:
                 batch_source,
             )
             if draft is None:
-                draft = self._generate_draft(
+                draft, calls = self._generate_draft_resilient(
                     batch_source,
                     batch_dir / f"draft-{batch_index:03d}.raw.txt",
                     context_before=context_before,
                     context_after=context_after,
                 )
-                generation_calls += 1
+                generation_calls += calls
                 self._write_batch_checkpoint(
                     draft_path,
                     batch_hash,
                     batch_source,
                     draft,
                 )
-            reviewed.extend(draft)
+            reviewed_by_id.update(
+                {str(item["id"]): str(item["spoken_text"]) for item in draft}
+            )
 
+        reviewed = [
+            {
+                "id": str(item["id"]),
+                "spoken_text": reviewed_by_id.get(
+                    str(item["id"]), str(item["subtitle_text"])
+                ),
+            }
+            for item in source
+        ]
         reviewed = self._validate({"utterances": reviewed}, source)
         canonical_script = self._apply(script, reviewed)
         canonical_readings = [
@@ -408,8 +458,8 @@ class MiniMaxSpokenTextPlanner:
             "model": self.minimax.model,
             "input_hash": input_hash,
             "utterance_count": len(canonical_readings),
-            "model_decision": True,
-            "reviewed_by_model": True,
+            "model_decision": bool(model_source),
+            "reviewed_by_model": bool(model_source),
             "semantic_rewrite": False,
             "pronunciation_only": True,
             "single_model_pass": True,
@@ -424,11 +474,58 @@ class MiniMaxSpokenTextPlanner:
             "generation_calls": generation_calls,
             "batch_count": len(batches),
             "batch_size": SPOKEN_TEXT_BATCH_SIZE,
+            "model_planned_utterance_count": len(model_source),
+            "identity_utterance_count": len(source) - len(model_source),
             "checkpoint_dir": str(batch_dir),
             "utterances": canonical_readings,
         }
         self._atomic_write_json(plan_path, receipt)
         return canonical_script
+
+    def _generate_draft_resilient(
+        self,
+        source: list[dict[str, Any]],
+        raw_path: Path,
+        *,
+        context_before: list[dict[str, Any]],
+        context_after: list[dict[str, Any]],
+    ) -> tuple[list[dict[str, str]], int]:
+        try:
+            return (
+                self._generate_draft(
+                    source,
+                    raw_path,
+                    context_before=context_before,
+                    context_after=context_after,
+                ),
+                1,
+            )
+        except RuntimeError as exc:
+            recoverable_output_error = any(
+                marker in str(exc)
+                for marker in (
+                    "finish_reason=length",
+                    "structured generation returned invalid JSON",
+                )
+            )
+            if not recoverable_output_error or len(source) < 2:
+                raise
+        midpoint = len(source) // 2
+        left_source = source[:midpoint]
+        right_source = source[midpoint:]
+        left, left_calls = self._generate_draft_resilient(
+            left_source,
+            raw_path.with_name(raw_path.stem + ".left" + raw_path.suffix),
+            context_before=context_before,
+            context_after=right_source[:SPOKEN_TEXT_CONTEXT_SIZE],
+        )
+        right, right_calls = self._generate_draft_resilient(
+            right_source,
+            raw_path.with_name(raw_path.stem + ".right" + raw_path.suffix),
+            context_before=left_source[-SPOKEN_TEXT_CONTEXT_SIZE:],
+            context_after=context_after,
+        )
+        return left + right, 1 + left_calls + right_calls
 
     def _generate_draft(
         self,
@@ -465,11 +562,12 @@ class MiniMaxSpokenTextPlanner:
                         "逐项返回，id、顺序和数量必须与输入完全一致",
                         "只处理朗读层，屏幕字幕保持原样",
                         "把书面符号、公式、数字、缩写或易误读写法转换成自然读法",
-                        "4 位年份按逐位读法（1939年 → 一九三九年），不得使用千位数值读法（一千九百三十九年）",
+                        "3 至 4 位年份按逐位读法（905年 → 九零五年；1939年 → 一九三九年），不得使用百位或千位数值读法",
                         "括号内文字不进入发音表达，但括号外内容必须完整保留",
                         "数字的值、正负号、单位、变量、上下标、公式结构和运算关系必须严格等价",
                         "否定、时态、因果、比较、转折、专名和全部事实必须严格等价",
                         "不翻译、不润色、不概括、不补解释、不跨 ID 移动内容",
+                        "每个 ID 会独立送入 TTS；必须保留自然停连。完整句以句末标点结束，未完短语以逗号、分号或冒号结束，严禁在词语、专名、数字或固定搭配内部制造停顿",
                     ],
                     "semantic_fidelity_contract": (
                         "HIGHEST PRIORITY: freeze every proposition and factual "
@@ -575,7 +673,6 @@ class MiniMaxSpokenTextPlanner:
                 payload.get("ok") is not True
                 or payload.get("protocol") != SPOKEN_TEXT_PROTOCOL
                 or payload.get("input_hash") != input_hash
-                or payload.get("model_decision") is not True
             ):
                 return None
             return cls._validate(payload, source)
@@ -607,7 +704,9 @@ class MiniMaxSpokenTextPlanner:
                 or "\r" in spoken_text
                 or "\n" in spoken_text
             ):
-                raise ValueError("spoken-text plan changed an id or returned empty text")
+                raise ValueError(
+                    "spoken-text plan changed an id or returned empty text"
+                )
             readings.append({"id": item_id, "spoken_text": spoken_text})
         return readings
 
@@ -619,9 +718,13 @@ class MiniMaxSpokenTextPlanner:
         by_id = {item["id"]: item["spoken_text"] for item in readings}
         utterances = []
         for item in script.utterances:
-            spoken_text = _normalize_year_readings(
+            spoken_text = _normalize_tts_reading(
                 by_id[item.utterance_id]
             )
+            if not spoken_text:
+                raise ValueError(
+                    "spoken-text normalization removed all audible text"
+                )
             utterances.append(
                 replace(
                     item,

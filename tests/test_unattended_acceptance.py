@@ -140,7 +140,7 @@ def test_runner_produces_two_videos_per_engine_without_publishing(
     assert {item.candidate_id for item in report.successes} == {
         call[1] for call in service.calls if call[0] == "localize"
     }
-    assert [item.engine_id for item in report.successes].count("native") == 2
+    assert [item.engine_id for item in report.successes].count("youtome") == 2
     assert [item.engine_id for item in report.successes].count("youdub") == 2
     assert len({item.candidate_id for item in report.successes}) == 4
     assert service.publish_calls == 0

@@ -255,7 +255,13 @@ def test_default_composition_builds_the_real_offline_object_graph(
     root = TransferHubCompositionRoot(settings(tmp_path))
 
     assert root.service.store.path == tmp_path / "hub.sqlite"
-    assert len(root.registry.descriptors()) == 11
+    assert len(root.registry.descriptors()) == 13
+    assert root.registry.resolve(Capability.FEEDBACK_ANALYST) is (
+        root.service.feedback_analyst
+    )
+    assert root.registry.resolve(Capability.FEEDBACK_DATA_PROVIDER) is (
+        root.service.feedback_data_provider
+    )
     assert root.queue.store is root.service.store
     assert (
         "candidate.production"

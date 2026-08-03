@@ -16,6 +16,8 @@ class Capability(StrEnum):
     PUBLISHER = "publisher"
     METRICS_COLLECTOR = "metrics_collector"
     PERFORMANCE_MODEL = "performance_model"
+    FEEDBACK_DATA_PROVIDER = "feedback_data_provider"
+    FEEDBACK_ANALYST = "feedback_analyst"
 
 
 @dataclass(frozen=True, slots=True)

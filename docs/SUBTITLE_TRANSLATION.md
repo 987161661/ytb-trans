@@ -1,81 +1,87 @@
-# Recoverable parallel semantic subtitle translation
+# 可恢复的并行语义字幕翻译
 
-## Selectable engine seam
+状态基线：**2026-08-02**。正式制作字幕与视频雷达标题翻译是两个不同功能：本文只
+描述进入本地化和配音链路的完整字幕翻译。
 
-The production default is the quality-first parallel semantic path:
+## 多语言源字幕路由
+
+正式制作不再假定源视频是英语。系统先通过 YouTube 元数据检测源语言，并遵循：
+
+1. 优先选择与源语言一致的人工字幕；
+2. 没有人工字幕时，选择原生自动字幕轨，例如俄语 `ru-orig`；
+3. 不把中文目标翻译轨或其他机器翻译轨当作源字幕；
+4. 没有可识别的原生字幕时，按检测到的源语言执行本地 ASR；
+5. YouTube 字幕端点返回 429 时延期排队，不消耗任务重试次数。
+
+字幕选择计划保存为 `*.source-caption-plan.json`，其中记录源语言、实际字幕轨、字幕
+类型和协议版本。翻译与配音仍以原始视频标题和原始语义为输入，目标语言目前为中文。
+
+## 当前生产默认策略
+
+`config.example.toml` 使用：
 
 ```toml
 [subtitle_translation]
-strategy = "parallel-semantic"
-batch_tokens = 8000
 max_parallel = 4
 ```
 
-`parallel-semantic` evenly samples at most 80 source cues for one compact
-`MiniMax-M2.7-highspeed` summary/terminology/style plan. Deterministic code
-owns cue coverage and sentence boundaries. It then translates at most 32 cues
-per batch with `MiniMax-M3`, runs up to `max_parallel` batches concurrently,
-and persists every batch independently. The fast planner is optional: a
-single failed or truncated planning call immediately falls back to a
-deterministic plan instead of blocking translation.
+`parallel-semantic` 的生产协议为
+`parallel-semantic-m3-v3-32cue-recoverable`：
 
-After merging, the global gate rejects missing, extra, duplicate or empty cue
-IDs, unjustified adjacent Chinese repetition, and TTS-unsafe rare characters.
-If repetition exists only across a parallel batch boundary, the workflow
-retranslates that two-cue boundary with English overlap context and persists a
-sparse repair receipt; completed batches are not regenerated.
+1. 从源字幕中均匀采样最多 80 个 cue，生成精简的摘要、术语和风格计划；
+2. 确定性代码覆盖所有 cue，并限制语义句最多 12 个 cue；
+3. 每个翻译批次最多 32 个 cue，携带前后最多 3 个只读上下文 cue；
+4. 默认最多 4 个 MiniMax-M3 批次并行；
+5. 每个批次独立保存成功或失败回执；
+6. 按源 cue ID 合并，再执行全局质量门禁；
+7. 只有检测到跨批边界重复时，才重译相邻两个 cue，不重跑全部成功批次。
 
-Set `strategy = "recoverable-semantic"` to retain the legacy sequential
-workflow. `token-segment-parallel` remains available as the cue-locked speed
-experiment, but it is not the production default because regression found
-semantic drift across neighboring cues.
+快速全局计划失败或截断时会使用确定性计划继续，不会让一个非必要摘要请求阻塞整条
+翻译。翻译批次本身失败时，系统保存该批回执并让任务失败；重试时只复用输入哈希
+完全一致的成功批次，不会把截断的超长 JSON 原样再次整包发送。
 
-The selected strategy, token budget, and parallelism are part of the durable
-translation input hash and receipt. A strategy change therefore starts a new
-translation run instead of reusing an incompatible cached SRT.
+## 固定策略
 
-The production parallel protocol is
-`parallel-semantic-m3-v3-32cue-recoverable`.
+YouToMe 引擎只保留 `parallel-semantic`。不再接受策略选择或 token 分段预算；YouDub
+仍是独立、可切换的完整本地化引擎。
 
-The workflow separates semantic model work from deterministic orchestration:
+## 确定性质量门禁
 
-1. The sampled fast plan supplies shared summary, terminology, tone and style.
-2. Deterministic code continuously covers every cue, caps semantic sentences
-   at 12 cues and translation batches at 32 cues.
-3. Every M3 batch receives the shared plan plus three English cues before and
-   after its core range; overlap cues are context only.
-4. Four batches run concurrently by default. Each result and failure is saved
-   under `subtitle-comparison/parallel_semantic/` for exact-hash recovery.
-5. Results merge by source cue ID and pass the global quality gate. Only a
-   detected cross-boundary overlap triggers a sparse two-cue M3 repair.
-6. A parallel-strategy failure is recorded and falls back to the established
-   sequential recoverable semantic workflow.
+全局门禁拒绝：
 
-Legacy whole-response output is never resent as another whole request. When an
-unclosed legacy JSON response also lacks the final expected cue ID, the final
-receipt records:
+- 缺失、额外或重复 cue ID；
+- 空译文或时间轴变化；
+- 无依据的相邻中文重复；
+- TTS 不安全的罕见字符；
+- 合并后源覆盖不完整。
+
+模型负责语义翻译，程序负责 ID、边界、哈希、合并和结构验证。质量门禁不能通过补
+空条、截断列表或复制邻句来“修好”指标。
+
+## 中文主脚本
+
+翻译通过后会冻结 `chinese_master_script.json`。当前协议是
+`chinese-master-script-v2-semantic-map`，旧的 v1 只用于识别历史缓存。
+
+- `target_language_srt.srt` 从主脚本确定性渲染；
+- 配音规划可以按确定性边界拆分，但不能改变事实、数字、逻辑或 cue 所有权；
+- VoxCPM 的发音计划可以把书面符号变成等价自然读法，但必须保存语义守恒证明；
+- ASR 和强制对齐只用于验证，不能反向改写已经冻结的字幕。
+
+## 产物与恢复目录
+
+候选级工作目录位于：
 
 ```text
-legacy_whole_response_truncated_missing_tail
+work/<candidate-id>/subtitle-comparison/
 ```
 
-and the workflow proceeds through semantic batches.
+主要产物包括源语言字幕及选择计划、翻译回执、并行批次回执、稀疏修复回执、目标 SRT 和中文主
+脚本。完整输入哈希匹配时直接复用；单批失败只重试该批。
 
-The global plan is intentionally a short structured output. Translation text
-is never requested as an arbitrarily long single JSON object.
+## 与视频雷达标题的边界
 
-## Frozen Chinese master script
-
-After the semantic batches merge successfully, the complete Chinese result is
-frozen as `chinese_master_script.json` using protocol
-`chinese-master-script-v1`.
-
-- `target_language_srt.srt` is rendered from this master.
-- Dubbing may join or split text only at deterministic timing boundaries.
-- The dubbing stage uses `master-script-spoken-text-v1`, makes zero model calls,
-  and records identical source/output text hashes.
-- ASR and semantic adjudication are validation only; they cannot rewrite the
-  master text.
-
-The former MiniMax spoken-text draft and review workflow is not part of the
-production path.
+雷达标题翻译使用 `youtube-radar-title-zh-cn-v1`，最多 8 个标题一批，结果写入
+`metadata.radar_title_translation.title_zh`，并标记
+`display_scope=youtube_radar_only`。它不修改候选 `title`，不进入中文主脚本，也不会
+成为 B 站制作标题的输入。

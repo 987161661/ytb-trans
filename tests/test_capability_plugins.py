@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
+from transfer_hub.composition import TransferHubCompositionRoot
+from transfer_hub.config import Settings
 from transfer_hub.core.plugins import Capability
 from transfer_hub.plugins._adapter import PluginPreflightError
 from transfer_hub.plugins.cover import ExistingCoverProducer
@@ -16,6 +19,7 @@ from transfer_hub.plugins.discovery import (
     YouTubeContentSource,
 )
 from transfer_hub.plugins.intelligence import MiniMaxContentIntelligence
+from transfer_hub.plugins.feedback import MiniMaxFeedbackAnalystPlugin
 from transfer_hub.runtime.registry import PluginRegistry
 
 
@@ -211,6 +215,57 @@ def test_intelligence_and_cover_delegate_existing_service_methods() -> None:
         Capability.CONTENT_INTELLIGENCE,
     )
     assert producer.descriptor.capabilities == (Capability.COVER_PRODUCER,)
+
+
+def test_feedback_analyst_is_a_registered_replaceable_plugin() -> None:
+    class Client:
+        model = "fixture/minimax"
+
+        def analyze(self, evidence):
+            return {"received_protocol": evidence["protocol"]}
+
+    plugin = MiniMaxFeedbackAnalystPlugin(
+        Client(), health_check=ready, plugin_version="fixture-v1"
+    )
+    registry = PluginRegistry(
+        allowed_plugin_ids={plugin.descriptor.plugin_id}
+    )
+    registry.register(plugin)
+
+    assert registry.resolve(Capability.FEEDBACK_ANALYST) is plugin
+    assert plugin.model == "fixture/minimax"
+    assert plugin.preflight({"profile": "bilibili-distribution-v3"})[
+        "ready"
+    ] is True
+    assert plugin.analyze({"protocol": "fixture"}) == {
+        "received_protocol": "fixture"
+    }
+
+
+def test_composition_override_reaches_feedback_coordinator(tmp_path: Path) -> None:
+    class Client:
+        model = "fixture/minimax"
+
+        def analyze(self, _evidence):
+            return {}
+
+    plugin = MiniMaxFeedbackAnalystPlugin(Client(), health_check=ready)
+    composition = TransferHubCompositionRoot(
+        Settings(
+            root=tmp_path,
+            database=tmp_path / "data.db",
+            work_dir=tmp_path / "work",
+            model_path=tmp_path / "model.json",
+        ),
+        plugin_overrides={plugin.descriptor.plugin_id: plugin},
+    )
+
+    assert composition.service.feedback_analyst is plugin
+    assert composition.service.feedback_analysis.analyst is plugin
+    assert composition.registry.resolve(Capability.FEEDBACK_ANALYST) is plugin
+    assert composition.registry.resolve(Capability.FEEDBACK_DATA_PROVIDER) is (
+        composition.service.feedback_data_provider
+    )
 
 
 @pytest.mark.parametrize(

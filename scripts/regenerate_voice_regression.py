@@ -4,22 +4,51 @@ import argparse
 import json
 import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 from transfer_hub.adapters.minimax import MiniMaxClient
 from transfer_hub.config import load_settings
+from transfer_hub.dubbing.contracts import DubbingScript
 from transfer_hub.dubbing.contracts import SubtitleCue
 from transfer_hub.dubbing.master_script import (
     load_chinese_master_script,
     write_chinese_master_script,
 )
-from transfer_hub.dubbing.semantic_speech import MiniMaxSemanticSpeechPlanner
+from transfer_hub.dubbing.semantic_speech import FrozenMasterSemanticSpeechPlanner
+from transfer_hub.dubbing.subtitles import format_srt, parse_srt
+from transfer_hub.dubbing.voxcpm import VoxCPMReferencePipeline
 from transfer_hub.dubbing.spoken_text import (
+    IdentitySpokenTextPlanner,
     MiniMaxSpeechEquivalenceReviewer,
     MiniMaxSpokenTextPlanner,
 )
-from transfer_hub.dubbing.subtitles import format_srt, parse_srt
-from transfer_hub.dubbing.voxcpm import VoxCPMReferencePipeline
+
+
+class FrozenSpokenTextPlanner:
+    """Replay the completed video's audited pronunciation plan verbatim."""
+
+    def plan(self, script: DubbingScript, workdir: Path) -> DubbingScript:
+        plan_path = workdir / "spoken_text_plan.json"
+        if not plan_path.is_file():
+            return IdentitySpokenTextPlanner().plan(script, workdir)
+        payload = json.loads(plan_path.read_text(encoding="utf-8"))
+        readings = {
+            str(item["id"]): str(item["spoken_text"])
+            for item in payload.get("utterances") or ()
+        }
+        expected_ids = {item.utterance_id for item in script.utterances}
+        if set(readings) != expected_ids:
+            raise ValueError(
+                "frozen pronunciation plan does not match regression sentences"
+            )
+        return replace(
+            script,
+            utterances=tuple(
+                replace(item, spoken_text=readings[item.utterance_id])
+                for item in script.utterances
+            ),
+        )
 
 
 def _candidate_inputs(root: Path, candidate_id: str) -> dict[str, Path]:
@@ -89,13 +118,65 @@ def _prepare_workdir(
     master = load_chinese_master_script(inputs["master"])
     source = parse_srt(inputs["source"].read_text(encoding="utf-8-sig"))
     if start_ms is None and end_ms is None:
-        write_chinese_master_script(master, output_dir / "chinese_master_script.json")
+        frozen_plan_path = inputs["target"].parent / "voxcpm_sentence_plan.json"
+        frozen_plan = json.loads(
+            frozen_plan_path.read_text(encoding="utf-8")
+        )
+        frozen_sentences = frozen_plan.get("sentences") or []
+        if not frozen_sentences:
+            raise ValueError("completed video has no frozen VoxCPM sentence plan")
+        master = [
+            SubtitleCue(
+                index,
+                int(item["start_ms"]),
+                int(item["end_ms"]),
+                str(item["display_text"]),
+            )
+            for index, item in enumerate(frozen_sentences, start=1)
+        ]
+        source = [
+            SubtitleCue(
+                index,
+                int(item["start_ms"]),
+                int(item["end_ms"]),
+                str(item["source_text"]),
+            )
+            for index, item in enumerate(frozen_sentences, start=1)
+        ]
+        semantic_sentences = []
+        semantic_start = 1
+        previous_semantic_id = None
+        for index, item in enumerate(frozen_sentences, start=1):
+            semantic_id = str(item["semantic_sentence_id"])
+            if (
+                previous_semantic_id is not None
+                and semantic_id != previous_semantic_id
+            ):
+                semantic_sentences.append(
+                    {"start_id": semantic_start, "end_id": index - 1}
+                )
+                semantic_start = index
+            previous_semantic_id = semantic_id
+        semantic_sentences.append(
+            {"start_id": semantic_start, "end_id": len(frozen_sentences)}
+        )
+        write_chinese_master_script(
+            master,
+            output_dir / "chinese_master_script.json",
+            semantic_sentences=semantic_sentences,
+        )
         (output_dir / "target_language_srt.srt").write_text(
             format_srt(master, preserve_indices=True), encoding="utf-8"
         )
         (output_dir / "source_language_srt.srt").write_text(
             format_srt(source, preserve_indices=True), encoding="utf-8"
         )
+        for checkpoint_name in (
+            "spoken_text_plan.json",
+        ):
+            checkpoint = inputs["target"].parent / checkpoint_name
+            if checkpoint.is_file():
+                shutil.copy2(checkpoint, output_dir / checkpoint_name)
         return (
             output_dir / "target_language_srt.srt",
             output_dir / "source_language_srt.srt",
@@ -174,6 +255,14 @@ def main() -> int:
     parser.add_argument("output_dir", type=Path)
     parser.add_argument("--start-ms", type=int)
     parser.add_argument("--end-ms", type=int)
+    parser.add_argument(
+        "--current-production-strategy",
+        action="store_true",
+        help=(
+            "run the current production semantic-boundary and pronunciation "
+            "planners instead of replaying the completed video's frozen plan"
+        ),
+    )
     args = parser.parse_args()
 
     settings = load_settings("config.toml")
@@ -193,21 +282,33 @@ def main() -> int:
         https_proxy=settings.network_https_proxy,
         max_transient_attempts=settings.minimax_max_transient_attempts,
     )
+    spoken_text_planner = (
+        MiniMaxSpokenTextPlanner(minimax)
+        if args.current_production_strategy
+        else FrozenSpokenTextPlanner()
+    )
     pipeline = VoxCPMReferencePipeline(
         settings,
-        semantic_speech_planner=MiniMaxSemanticSpeechPlanner(minimax),
-        spoken_text_planner=MiniMaxSpokenTextPlanner(minimax),
+        semantic_speech_planner=(
+            FrozenMasterSemanticSpeechPlanner()
+            if args.current_production_strategy
+            else None
+        ),
+        spoken_text_planner=spoken_text_planner,
         speech_equivalence_reviewer=MiniMaxSpeechEquivalenceReviewer(minimax),
     )
-    result = pipeline.run(
-        target,
-        source,
-        media,
-        speech,
-        output_dir,
-        background_audio=None,
-        voice_only=True,
-    )
+    try:
+        result = pipeline.run(
+            target,
+            source,
+            media,
+            speech,
+            output_dir,
+            background_audio=None,
+            voice_only=True,
+        )
+    finally:
+        pipeline.release_runtime()
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 

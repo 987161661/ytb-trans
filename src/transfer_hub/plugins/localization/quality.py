@@ -15,15 +15,19 @@ from transfer_hub.core.localization import (
     LocalizationQualityRejected,
     LocalizationResult,
 )
-from transfer_hub.dubbing.contracts import (
-    PROTOCOL,
-    SOURCE_CONTENT_PLAN_VERSION,
-)
-
-
 MediaProbe = Callable[[Path], Mapping[str, Any]]
 _REQUIRED_ARTIFACTS = frozenset(
     {"final_video", "target_subtitle", "engine_receipt"}
+)
+_YOUTOME_REQUIRED_MODULE_SLOTS = frozenset(
+    {
+        "source-input",
+        "subtitle-translation",
+        "semantic-segmentation",
+        "audio-separation",
+        "dubbing",
+        "render",
+    }
 )
 _TIMING = re.compile(
     r"^(?P<start>\d{2,}:\d{2}:\d{2},\d{3})\s+-->\s+"
@@ -53,7 +57,7 @@ class NativeLocalizationQualityChecker:
             LocalizationQualityGate._reject(
                 "native quality evidence has no localization route"
             )
-        validation = artifacts.get("dubbing_validation")
+        validation = artifacts.get("voxcpm_validation")
         if validation is not None:
             try:
                 payload = json.loads(
@@ -72,147 +76,13 @@ class NativeLocalizationQualityChecker:
                 passed = payload.get("ok")
             if passed is False:
                 LocalizationQualityGate._reject(
-                    "native Dubbing V2 validation did not pass"
+                    "native VoxCPM validation did not pass"
                 )
-        content_evidence: dict[str, Any] = {}
-        # VoxCPM records its own sentence-level preservation evidence.  It does
-        # not emit the legacy source-content-plan files, so applying that gate
-        # after a valid VoxCPM run would reject an otherwise complete manifest.
-        if (
-            result.engine_version.endswith(SOURCE_CONTENT_PLAN_VERSION)
-            and "voxcpm_sentence_plan" not in artifacts
-        ):
-            content_evidence = self._validate_source_content_plan(artifacts)
         return {
             "route": route,
-            "dubbing_validation_present": validation is not None,
+            "voxcpm_validation_present": validation is not None,
             "native_target_audio": route.startswith("native_"),
-            **content_evidence,
         }
-
-    @staticmethod
-    def _validate_source_content_plan(
-        artifacts: Mapping[str, ArtifactManifest],
-    ) -> dict[str, Any]:
-        required = (
-            "source_audio_analysis",
-            "source_content_plan",
-            "dubbing_run_receipt",
-        )
-        missing = [kind for kind in required if kind not in artifacts]
-        if missing:
-            LocalizationQualityGate._reject(
-                "native source-content plan is missing artifacts: "
-                + ", ".join(missing)
-            )
-        try:
-            analysis = json.loads(
-                artifacts["source_audio_analysis"].path.read_text(
-                    encoding="utf-8"
-                )
-            )
-            plan = json.loads(
-                artifacts["source_content_plan"].path.read_text(
-                    encoding="utf-8"
-                )
-            )
-            receipt = json.loads(
-                artifacts["dubbing_run_receipt"].path.read_text(
-                    encoding="utf-8"
-                )
-            )
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            LocalizationQualityGate._reject(
-                f"invalid native source-content evidence: {exc}"
-            )
-        if (
-            not isinstance(analysis, dict)
-            or not isinstance(plan, dict)
-            or not isinstance(receipt, dict)
-        ):
-            LocalizationQualityGate._reject(
-                "invalid native source-content evidence payload"
-            )
-        if (
-            plan.get("protocol") != PROTOCOL
-            or plan.get("version") != SOURCE_CONTENT_PLAN_VERSION
-            or plan.get("source_audio_sha256")
-            != analysis.get("audio_sha256")
-        ):
-            LocalizationQualityGate._reject(
-                "native source-content plan does not match source analysis"
-            )
-        if int(plan.get("unassigned_vocal_duration_ms") or 0) != 0:
-            LocalizationQualityGate._reject(
-                "native source-content plan has unassigned vocal content"
-            )
-        dispositions = plan.get("dispositions")
-        if not isinstance(dispositions, list):
-            LocalizationQualityGate._reject(
-                "native source-content plan has invalid dispositions"
-            )
-        preserve_spans = 0
-        preserve_duration_ms = 0
-        translated_duration_ms = 0
-        for item in dispositions:
-            if not isinstance(item, dict):
-                LocalizationQualityGate._reject(
-                    "native source-content plan has invalid disposition"
-                )
-            action = item.get("action")
-            start_ms = int(item.get("start_ms") or 0)
-            end_ms = int(item.get("end_ms") or 0)
-            if action not in {"preserve", "translate"} or end_ms <= start_ms:
-                LocalizationQualityGate._reject(
-                    "native source-content plan has invalid disposition"
-                )
-            if action == "preserve":
-                preserve_spans += 1
-                preserve_duration_ms += end_ms - start_ms
-            else:
-                translated_duration_ms += end_ms - start_ms
-        if (
-            preserve_duration_ms
-            != int(plan.get("preserved_duration_ms") or 0)
-            or translated_duration_ms
-            != int(plan.get("translated_duration_ms") or 0)
-        ):
-            LocalizationQualityGate._reject(
-                "native source-content plan duration accounting failed"
-            )
-        summary = receipt.get("source_content_plan") or {}
-        assembly = receipt.get("assembly") or {}
-        if (
-            summary.get("version") != SOURCE_CONTENT_PLAN_VERSION
-            or summary.get("input_hash") != plan.get("input_hash")
-            or int(summary.get("preserved_duration_ms") or 0)
-            != preserve_duration_ms
-            or int(summary.get("translated_duration_ms") or 0)
-            != translated_duration_ms
-            or int(summary.get("unassigned_vocal_duration_ms") or 0) != 0
-        ):
-            LocalizationQualityGate._reject(
-                "native source-content receipt does not match its plan"
-            )
-        if (
-            int(assembly.get("preserved_source_spans") or 0)
-            != preserve_spans
-            or abs(
-                int(assembly.get("preserved_source_duration_ms") or 0)
-                - preserve_duration_ms
-            )
-            > max(preserve_spans, 1)
-        ):
-            LocalizationQualityGate._reject(
-                "native source-content plan was not fully mixed"
-            )
-        return {
-            "source_content_plan_version": SOURCE_CONTENT_PLAN_VERSION,
-            "preserved_vocal_spans": preserve_spans,
-            "preserved_vocal_duration_ms": preserve_duration_ms,
-            "unassigned_vocal_duration_ms": 0,
-        }
-
 
 class YouDubLocalizationQualityChecker:
     """Require the verified manifest and recoverable external task receipt."""
@@ -244,8 +114,70 @@ class YouDubLocalizationQualityChecker:
         }
 
 
+class YoutomeLocalizationQualityChecker:
+    """Validate the common native evidence and frozen YouToMe module lock."""
+
+    def __init__(self) -> None:
+        self._native = NativeLocalizationQualityChecker()
+
+    def validate(
+        self,
+        result: LocalizationResult,
+        artifacts: Mapping[str, ArtifactManifest],
+    ) -> Mapping[str, Any]:
+        evidence = dict(self._native.validate(result, artifacts))
+        metadata = result.receipt.get("engine_metadata")
+        if not isinstance(metadata, Mapping):
+            LocalizationQualityGate._reject(
+                "YouToMe receipt has no engine metadata"
+            )
+        module_lock = metadata.get("module_lock")
+        if not isinstance(module_lock, Mapping):
+            LocalizationQualityGate._reject(
+                "YouToMe receipt has no frozen module lock"
+            )
+        bindings = module_lock.get("bindings")
+        if not isinstance(bindings, list):
+            LocalizationQualityGate._reject(
+                "YouToMe module lock has no bindings"
+            )
+        slots = {
+            str(item.get("slot") or "")
+            for item in bindings
+            if isinstance(item, Mapping)
+        }
+        if slots != _YOUTOME_REQUIRED_MODULE_SLOTS:
+            LocalizationQualityGate._reject(
+                "YouToMe module lock does not cover the required slots"
+            )
+        encoded = json.dumps(
+            module_lock,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        actual_fingerprint = hashlib.sha256(encoded).hexdigest()
+        if metadata.get("module_lock_fingerprint") != actual_fingerprint:
+            LocalizationQualityGate._reject(
+                "YouToMe module lock fingerprint mismatch"
+            )
+        evidence.update(
+            {
+                "module_lock_verified": True,
+                "module_lock_fingerprint": actual_fingerprint,
+                "module_slots": sorted(slots),
+            }
+        )
+        return evidence
+
+
 class LocalizationQualityGate:
     """Read-only structural gate shared by all localization engines."""
+
+    MODULE_ID = "quality.localization"
+    MODULE_VERSION = "1.0.0"
+    INTERFACE_ID = "localization-quality-gate"
+    INTERFACE_VERSION = "1.0.0"
 
     def __init__(
         self,
@@ -260,6 +192,7 @@ class LocalizationQualityGate:
         )
         self._engine_checkers = {
             "native": NativeLocalizationQualityChecker(),
+            "youtome": YoutomeLocalizationQualityChecker(),
             "youdub": YouDubLocalizationQualityChecker(),
             **dict(engine_checkers or {}),
         }
